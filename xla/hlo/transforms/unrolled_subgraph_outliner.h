@@ -41,7 +41,7 @@ struct UnrolledSubgraphOutlinerConfig {
   // Profitability gate: maximum exported output bytes per outlined block
   // instance. Prevents pinning excessive HBM across compilation_unit
   // boundaries. Set <= 0 to disable.
-  int64_t max_output_bytes_per_block = 128LL * 1024 * 1024;
+  int64_t max_output_bytes_per_block = 1024LL * 1024 * 1024;
   // Profitability gate: maximum number of exported outputs per outlined block
   // instance. Set <= 0 to disable.
   int max_outputs_per_block = 48;

@@ -881,7 +881,7 @@ ProfileOptions GetProfileOptions(const DebugOptions& debug_options,
   profile_options.flush_caches =
       debug_options.xla_gpu_autotune_level() > 0 &&
       debug_options.xla_gpu_autotune_flush_l2_cache();
-  if (FastAutotuneEnabled()) {
+  if (FastAutotuneEnabled() && EnvVarIsOne("XLA_FAST_AUTOTUNE_SKIP_L2_FLUSH")) {
     profile_options.flush_caches = false;
   }
   profile_options.num_timed_runs =

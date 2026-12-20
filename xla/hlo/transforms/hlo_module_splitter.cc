@@ -105,6 +105,7 @@ bool IsUnsupportedOpForSplit(const HloInstruction* inst) {
              target == "MoveToDevice" || target == "AnnotateHostCompute" ||
              target == "_collectives_group" ||
              absl::StartsWith(target, "sdy.") ||
+             absl::StartsWith(target, "xla.sdy.") ||
              absl::StartsWith(target, "sharding");
     }
     default:
@@ -1928,6 +1929,7 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
           std::string name = name_uniquer.GetUniqueName(base_name);
 
           auto sub_module = std::make_unique<HloModule>(name, module->config());
+          sub_module->set_frontend_attributes(module->frontend_attributes());
           HloCloneContext context(sub_module.get());
           HloComputation* cloned_callee =
               sub_module->DeepCloneComputation(callee, &context);

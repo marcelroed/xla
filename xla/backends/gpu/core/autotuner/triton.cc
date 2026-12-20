@@ -689,14 +689,19 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
                     dot->dot_dimension_numbers(), batch_size, m, n, k);
   const bool is_small_or_skinny =
       has_mnk && (m <= 128 || n <= 128 || k <= 128);
-  size_t target_top = 2;
+  const auto* cuda_cc =
+      target_config().device_description.gpu_compute_capability()
+          .cuda_compute_capability();
+  const bool is_hopper_plus = cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
+  size_t target_top = is_hopper_plus ? 4 : 2;
   if (cublas_competes && IsStandardGemmForTop1(dot)) {
-    target_top = 1;
+    target_top = is_hopper_plus ? 2 : 1;
   } else if (IsNarrowingFloatConvertGemm(dot)) {
-    target_top = 2;
+    target_top = is_hopper_plus ? 4 : 2;
   } else if (is_small_or_skinny) {
-    target_top = 3;
+    target_top = is_hopper_plus ? 5 : 3;
   }
+  const char* max_same_mnk = is_hopper_plus ? "3" : "1";
   if (configs.size() > target_top) {
     bool pruned_by_cost_model = false;
     absl::StatusOr<MlirContextPool::BorrowedObject> mlir_context =
@@ -708,7 +713,7 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
               .mutable_xla_gpu_experimental_cost_model_gemm_tiling_options();
       (*cm_map)["top"] = absl::StrCat(target_top);
       (*cm_map)["top_from_default"] = "1";
-      (*cm_map)["max_same_mnk"] = "1";
+      (*cm_map)["max_same_mnk"] = max_same_mnk;
       absl::StatusOr<std::vector<TritonGemmConfig>> pruned =
           OptimizeConfigsWithCostModel(dot, configs, configs,
                                        target_config().device_description,
@@ -716,7 +721,8 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
       if (pruned.ok() && !pruned->empty()) {
         VLOG(1) << "Fast autotune pruned Triton dot configs from "
                 << configs.size() << " to " << pruned->size()
-                << " (top=" << target_top << ", max_same_mnk=1).";
+                << " (top=" << target_top << ", max_same_mnk=" << max_same_mnk
+                << ").";
         configs = std::move(*pruned);
         pruned_by_cost_model = true;
       }

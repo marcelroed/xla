@@ -232,7 +232,7 @@ FissionBackend::GetSupportedConfigs(const HloInstruction& instr) {
   if (FastAutotuneEnabled()) {
     if (backend() == autotuner::Backend::CUBLASLT_FISSION &&
         debug_options().xla_gpu_blas_max_algorithms() == 0) {
-      const size_t cap = IsSmallOrSkinnyGemmFusion(instr) ? 2 : 1;
+      const size_t cap = IsSmallOrSkinnyGemmFusion(instr) ? 6 : 4;
       if (configs.size() > cap) {
         configs.resize(cap);
       }

@@ -193,14 +193,25 @@ uint64_t InstructionOpSignature(const HloInstruction* inst) {
   switch (inst->opcode()) {
     case HloOpcode::kBroadcast:
     case HloOpcode::kTranspose:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kReverse:
       h = StableHash(h, inst->dimensions());
       break;
+    case HloOpcode::kCustomCall: {
+      const auto* cc = Cast<HloCustomCallInstruction>(inst);
+      h = StableHash(h, cc->custom_call_target());
+      h = StableHash(h, cc->raw_backend_config_string());
+      h = StableHash(h, cc->opaque());
+      h = StableHash(h, static_cast<uint64_t>(cc->api_version()));
+      break;
+    }
     case HloOpcode::kDot: {
       const DotDimensionNumbers& ddn = inst->dot_dimension_numbers();
       h = StableHash(h, ddn.lhs_contracting_dimensions());
       h = StableHash(h, ddn.rhs_contracting_dimensions());
       h = StableHash(h, ddn.lhs_batch_dimensions());
       h = StableHash(h, ddn.rhs_batch_dimensions());
+      h = StableHash(h, inst->precision_config().SerializeAsString());
       break;
     }
     case HloOpcode::kConvolution:
@@ -266,6 +277,33 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
   if (a->HasSideEffect() || b->HasSideEffect()) {
     return false;
   }
+  if (a->HasControlDependencies() || b->HasControlDependencies()) {
+    return false;
+  }
+  if (a->has_sharding() || b->has_sharding()) {
+    return false;
+  }
+  if (a->has_backend_config() != b->has_backend_config() ||
+      (a->has_backend_config() &&
+       a->raw_backend_config_string() != b->raw_backend_config_string())) {
+    return false;
+  }
+  if (a->has_frontend_attributes() != b->has_frontend_attributes()) {
+    return false;
+  }
+  if (a->has_frontend_attributes()) {
+    const auto& am = a->frontend_attributes().map();
+    const auto& bm = b->frontend_attributes().map();
+    if (am.size() != bm.size()) {
+      return false;
+    }
+    for (const auto& [k, v] : am) {
+      auto it = bm.find(k);
+      if (it == bm.end() || it->second != v) {
+        return false;
+      }
+    }
+  }
   switch (a->opcode()) {
     case HloOpcode::kParameter:
     case HloOpcode::kWhile:
@@ -275,7 +313,20 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
     case HloOpcode::kSend:
     case HloOpcode::kRecv:
     case HloOpcode::kTuple:
+    case HloOpcode::kFusion:
       return false;
+    case HloOpcode::kCustomCall: {
+      const auto* ca = Cast<HloCustomCallInstruction>(a);
+      const auto* cb = Cast<HloCustomCallInstruction>(b);
+      return ca->custom_call_target() == cb->custom_call_target() &&
+             ca->raw_backend_config_string() == cb->raw_backend_config_string() &&
+             ca->opaque() == cb->opaque() &&
+             ca->api_version() == cb->api_version() &&
+             ca->custom_call_has_side_effect() ==
+                 cb->custom_call_has_side_effect() &&
+             ca->output_to_operand_aliasing() ==
+                 cb->output_to_operand_aliasing();
+    }
     case HloOpcode::kGetTupleElement:
       if (a->tuple_index() != b->tuple_index()) {
         return false;
@@ -300,7 +351,9 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
       return true;
     case HloOpcode::kDot:
       return a->dot_dimension_numbers().SerializeAsString() ==
-             b->dot_dimension_numbers().SerializeAsString();
+                 b->dot_dimension_numbers().SerializeAsString() &&
+             a->precision_config().SerializeAsString() ==
+                 b->precision_config().SerializeAsString();
     case HloOpcode::kConvolution:
       return a->convolution_dimension_numbers().SerializeAsString() ==
                  b->convolution_dimension_numbers().SerializeAsString() &&
@@ -310,6 +363,8 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
              a->batch_group_count() == b->batch_group_count();
     case HloOpcode::kBroadcast:
     case HloOpcode::kTranspose:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kReverse:
       return a->dimensions() == b->dimensions();
     case HloOpcode::kCompare:
       return a->comparison_direction() == b->comparison_direction();
@@ -325,14 +380,20 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
              b->padding_config().SerializeAsString();
     case HloOpcode::kReduce:
       return a->dimensions() == b->dimensions() &&
-             a->to_apply()->instruction_count() ==
-                 b->to_apply()->instruction_count() &&
-             a->to_apply()->root_instruction()->opcode() ==
-                 b->to_apply()->root_instruction()->opcode();
+             a->to_apply()->Equal(*b->to_apply(),
+                                  /*is_layout_sensitive=*/false);
     case HloOpcode::kConstant:
       return a->literal() == b->literal();
     default:
-      return InstructionOpSignature(a) == InstructionOpSignature(b);
+      return a->Identical(*b, /*eq_operands=*/[](const HloInstruction*,
+                                                 const HloInstruction*) {
+               return true;
+             },
+             /*eq_computations=*/
+             [](const HloComputation* ca, const HloComputation* cb) {
+               return ca->Equal(*cb, /*is_layout_sensitive=*/false);
+             },
+             /*layout_sensitive=*/false);
   }
 }
 

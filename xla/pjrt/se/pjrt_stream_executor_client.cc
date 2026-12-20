@@ -109,7 +109,9 @@ limitations under the License.
 #include "xla/fast_autotune.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -2048,11 +2050,30 @@ std::string ComputeFastModuleFingerprint128(const HloModule& module) {
     hash_shape(hash_shape, layout.result_shape());
   }
 
-  auto hash_instr = [&](const HloInstruction* instr) {
+  auto hash_instr = [&](const HloInstruction* instr,
+                        const absl::flat_hash_map<const HloInstruction*,
+                                                  uint64_t>& inst_ids) {
     const HloOpcode op = instr->opcode();
     mix((static_cast<uint64_t>(op) << 32) |
         static_cast<uint64_t>(instr->operand_count()));
     hash_shape(hash_shape, instr->shape());
+    if (instr->has_backend_config()) {
+      mix(tsl::Fingerprint64(instr->raw_backend_config_string()));
+    }
+    if (instr->has_frontend_attributes()) {
+      const auto& attrs = instr->frontend_attributes().map();
+      std::vector<std::pair<absl::string_view, absl::string_view>> sorted;
+      sorted.reserve(attrs.size());
+      for (const auto& [k, v] : attrs) {
+        sorted.emplace_back(k, v);
+      }
+      std::sort(sorted.begin(), sorted.end());
+      mix(static_cast<uint64_t>(sorted.size()) ^ 0x46524f4e54ULL);
+      for (const auto& [k, v] : sorted) {
+        mix(tsl::Fingerprint64(k));
+        mix(tsl::Fingerprint64(v));
+      }
+    }
     switch (op) {
       case HloOpcode::kParameter:
         mix(static_cast<uint64_t>(instr->parameter_number()));
@@ -2063,9 +2084,26 @@ std::string ComputeFastModuleFingerprint128(const HloModule& module) {
       case HloOpcode::kFusion:
         mix(static_cast<uint64_t>(instr->fusion_kind()));
         break;
-      case HloOpcode::kCustomCall:
-        mix(tsl::Fingerprint64(instr->custom_call_target()));
+      case HloOpcode::kCustomCall: {
+        const auto* cc = Cast<HloCustomCallInstruction>(instr);
+        mix(tsl::Fingerprint64(cc->custom_call_target()));
+        mix(tsl::Fingerprint64(cc->opaque()));
+        mix(static_cast<uint64_t>(cc->api_version()));
+        mix(cc->custom_call_has_side_effect() ? 1ULL : 0ULL);
+        for (const auto& [out_idx, op_pair] : cc->output_to_operand_aliasing()) {
+          mix(static_cast<uint64_t>(op_pair.first));
+          for (int64_t d : out_idx) mix(static_cast<uint64_t>(d));
+          mix(0xaaaaaaaaULL);
+          for (int64_t d : op_pair.second) mix(static_cast<uint64_t>(d));
+        }
         break;
+      }
+      case HloOpcode::kDot: {
+        const auto* dot = Cast<HloDotInstruction>(instr);
+        mix(tsl::Fingerprint64(dot->dot_dimension_numbers().SerializeAsString()));
+        mix(tsl::Fingerprint64(dot->precision_config().SerializeAsString()));
+        break;
+      }
       case HloOpcode::kConstant:
         if (instr->shape().IsArray() &&
             ShapeUtil::ElementsIn(instr->shape()) <= 16) {
@@ -2081,6 +2119,7 @@ std::string ComputeFastModuleFingerprint128(const HloModule& module) {
       case HloOpcode::kTranspose:
       case HloOpcode::kReduce:
       case HloOpcode::kConcatenate:
+      case HloOpcode::kReverse:
         for (int64_t d : instr->dimensions()) {
           mix(static_cast<uint64_t>(d));
         }
@@ -2103,7 +2142,10 @@ std::string ComputeFastModuleFingerprint128(const HloModule& module) {
         break;
     }
     for (int64_t i = 0; i < instr->operand_count(); ++i) {
-      mix(static_cast<uint64_t>(instr->operand(i)->opcode()));
+      const HloInstruction* opnd = instr->operand(i);
+      auto it = inst_ids.find(opnd);
+      mix(it != inst_ids.end() ? it->second
+                               : static_cast<uint64_t>(opnd->opcode()));
     }
     if (!instr->called_computations().empty()) {
       mix(static_cast<uint64_t>(instr->called_computations().size()));
@@ -2115,15 +2157,20 @@ std::string ComputeFastModuleFingerprint128(const HloModule& module) {
     mix((static_cast<uint64_t>(comp->instruction_count()) << 16) |
         (static_cast<uint64_t>(comp->num_parameters()) << 1) |
         (comp->IsFusionComputation() ? 1ULL : 0ULL));
+    absl::flat_hash_map<const HloInstruction*, uint64_t> inst_ids;
+    inst_ids.reserve(comp->instruction_count());
+    uint64_t next_id = 1;
     if (module.has_schedule() &&
         module.schedule().is_computation_scheduled(comp)) {
       for (const HloInstruction* instr :
            module.schedule().sequence(comp).instructions()) {
-        hash_instr(instr);
+        inst_ids.emplace(instr, next_id++);
+        hash_instr(instr, inst_ids);
       }
     } else {
-      for (const HloInstruction* instr : comp->instructions()) {
-        hash_instr(instr);
+      for (const HloInstruction* instr : comp->MakeInstructionPostOrder()) {
+        inst_ids.emplace(instr, next_id++);
+        hash_instr(instr, inst_ids);
       }
     }
   }

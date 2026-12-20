@@ -279,6 +279,7 @@ limitations under the License.
 #include "xla/hlo/transforms/hlo_module_splitter.h"
 #include "xla/hlo/transforms/preopt_hlo_cleanup.h"
 #include "xla/hlo/transforms/scan_tape_remat.h"
+#include "xla/hlo/transforms/sharding_remover.h"
 #include "xla/hlo/transforms/unrolled_subgraph_outliner.h"
 #include "xla/hlo/transforms/hlo_module_stitcher.h"
 #include "xla/hlo/transforms/host_offload_legalize.h"
@@ -3238,6 +3239,35 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
   const se::DeviceDescription& device_description =
       gpu_topology.gpu_target_config().device_description;
   std::unique_ptr<GpuAliasInfo> alias_info = GetAliasInfo(device_description);
+
+  // On single-partition compiles (e.g. 1x H200 with an explicit 1-device mesh),
+  // JAX/Shardy still attaches Sharding / xla.sdy.FuncResultSharding custom
+  // calls and trivial HloSharding annotations. Strip them before pre-opt
+  // cleanup, scan-tape remat, outliner, and HloModuleSplitter so repeated
+  // XLA_LATE blocks split cleanly and while-tuple rebuilds never see stale
+  // sharding annotations.
+  if (!options.early_exit_with_layouts &&
+      !debug_opts.xla_disable_all_hlo_passes() &&
+      !(module->config().num_partitions() > 1 &&
+        module->config().use_spmd_partitioning())) {
+    ShardingRemover sharding_remover;
+    ABSL_ASSIGN_OR_RETURN(bool removed_sharding,
+                          sharding_remover.Run(module.get()));
+    if (removed_sharding) {
+      HloDCE sharding_dce;
+      ABSL_RETURN_IF_ERROR(sharding_dce.Run(module.get()).status());
+    }
+    if (module->config().num_partitions() == 1 &&
+        module->config().replica_count() == 1) {
+      for (HloComputation* comp : module->computations()) {
+        for (HloInstruction* inst : comp->instructions()) {
+          if (inst->has_sharding()) {
+            inst->clear_sharding();
+          }
+        }
+      }
+    }
+  }
 
   // Automatic HLO pre-processing passes (scan redundant tape elimination +
   // repeated unrolled block outlining) before MultiModule splitting and the

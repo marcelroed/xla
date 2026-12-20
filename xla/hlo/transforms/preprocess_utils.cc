@@ -335,6 +335,12 @@ bool CanSafelyRebuildWhile(
   if (body->root_instruction()->opcode() != HloOpcode::kTuple) {
     return false;
   }
+  if (while_op->has_sharding() || while_op->operand(0)->has_sharding() ||
+      body->parameter_instruction(0)->has_sharding() ||
+      cond->parameter_instruction(0)->has_sharding() ||
+      body->root_instruction()->has_sharding()) {
+    return false;
+  }
   for (const HloInstruction* u : while_op->users()) {
     if (u->opcode() != HloOpcode::kGetTupleElement) {
       return false;
@@ -495,7 +501,7 @@ absl::StatusOr<HloInstruction*> RebuildWhileTuple(
   if (while_op->has_sharding()) {
     new_while->set_sharding(while_op->sharding());
   }
-  if (while_op->has_backend_config()) {
+  if (while_op->has_backend_config() && drop_indices.empty()) {
     new_while->set_raw_backend_config_string(
         while_op->raw_backend_config_string());
   }

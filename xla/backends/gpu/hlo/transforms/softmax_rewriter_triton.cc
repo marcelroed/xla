@@ -816,6 +816,9 @@ class RowReductionRegionMatcher {
       : root_(root), cc_(cc) {}
 
   std::optional<RowReductionRegion> Match() {
+    if (root_->HasControlDependencies() || root_->HasSideEffect()) {
+      return std::nullopt;
+    }
     const Shape& row_shape = root_->shape();
     if (!root_->IsElementwise() || root_->operand_count() == 0 ||
         !row_shape.IsArray() || row_shape.is_unbounded_dynamic() ||
