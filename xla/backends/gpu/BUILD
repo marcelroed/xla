@@ -239,6 +239,7 @@ cc_library(
         "//xla/hlo/transforms:dynamic_padder",
         "//xla/hlo/transforms:clone_broadcast_for_mutators",
         "//xla/hlo/transforms:hlo_module_splitter",
+        "//xla/hlo/transforms:sharding_remover",
         "//xla/hlo/transforms:preopt_hlo_cleanup",
         "//xla/hlo/transforms:scan_tape_remat",
         "//xla/hlo/transforms:unrolled_subgraph_outliner",

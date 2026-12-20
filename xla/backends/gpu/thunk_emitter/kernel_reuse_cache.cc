@@ -330,7 +330,7 @@ bool ComputationsMatchForKernelFingerprint(const HloComputation& a,
 
 bool HasPromotableAlignment(const emitters::KernelArguments& kernel_arguments) {
   for (const emitters::KernelArgument& arg : kernel_arguments.args()) {
-    if (arg.alignment() > 0 && arg.alignment() < 256) {
+    if (arg.alignment() >= 16 && arg.alignment() < 256) {
       return true;
     }
   }
@@ -373,7 +373,7 @@ bool IsAlignmentCompatible(absl::Span<const int64_t> cand_aligns,
     if (cand_align == req_align) {
       continue;
     }
-    if (cand_align > 0 && req_align >= cand_align &&
+    if (cand_align >= 16 && req_align >= cand_align &&
         (req_align % cand_align) == 0) {
       ++promotions;
       continue;

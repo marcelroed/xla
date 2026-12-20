@@ -724,7 +724,7 @@ NVPTXCompiler::CompileTargetBinary(
   // without regressing GPU execution time, while keeping all Triton kernels
   // (GEMMs, softmax, tiled reductions) at full -O3.
   const bool use_fast_mlir_opt =
-      ReadFastAutotuneEnabled() &&
+      ReadFastAutotuneEnabled() && EnvVarIsOne("XLA_FAST_MLIR_OPT") &&
       absl::StartsWith(kernel_fingerprint, "MlirKernelFusion") &&
       debug_options.xla_backend_optimization_level() >= 3;
 

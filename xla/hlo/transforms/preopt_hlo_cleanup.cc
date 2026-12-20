@@ -452,23 +452,37 @@ struct CallCseKey {
   std::vector<const HloInstruction*> operands;
   bool has_sharding;
   std::string sharding_str;
+  std::string backend_config_str;
+  std::vector<std::pair<std::string, std::string>> frontend_attrs;
 
   bool operator==(const CallCseKey& other) const = default;
 
   template <typename H>
   friend H AbslHashValue(H h, const CallCseKey& k) {
     return H::combine(std::move(h), k.callee, k.operands, k.has_sharding,
-                      k.sharding_str);
+                      k.sharding_str, k.backend_config_str, k.frontend_attrs);
   }
 };
 
 CallCseKey MakeCallCseKey(const HloInstruction* call) {
+  std::vector<std::pair<std::string, std::string>> attrs;
+  if (call->has_frontend_attributes()) {
+    const auto& m = call->frontend_attributes().map();
+    attrs.reserve(m.size());
+    for (const auto& [k, v] : m) {
+      attrs.emplace_back(k, v);
+    }
+    std::sort(attrs.begin(), attrs.end());
+  }
   return CallCseKey{
       call->to_apply(),
       std::vector<const HloInstruction*>(call->operands().begin(),
                                          call->operands().end()),
       call->has_sharding(),
       call->has_sharding() ? call->sharding().ToString() : "",
+      call->has_backend_config() ? std::string(call->raw_backend_config_string())
+                                 : "",
+      std::move(attrs),
   };
 }
 
@@ -479,8 +493,8 @@ absl::StatusOr<bool> CsePureCallsInComp(
   absl::flat_hash_map<CallCseKey, HloInstruction*> seen;
   std::vector<HloInstruction*> po = comp->MakeInstructionPostOrder();
   for (HloInstruction* inst : po) {
-    if (inst->opcode() != HloOpcode::kCall || HasControlDeps(inst) ||
-        inst->HasSideEffect()) {
+    if (inst->opcode() != HloOpcode::kCall || inst->is_composite() ||
+        HasControlDeps(inst) || inst->HasSideEffect()) {
       continue;
     }
     if (!IsPureComputation(inst->to_apply(), pure_cache)) {

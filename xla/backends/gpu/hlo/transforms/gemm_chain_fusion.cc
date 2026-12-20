@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "tsl/platform/tensor_float_32_utils.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
@@ -175,11 +176,16 @@ const HloInstruction* GetWideningOfBf16(const HloInstruction* instr) {
 // cores multiply the bf16 values: the products are accumulated in f32 either
 // way, and bf16 values are not rounded when they are multiplied as TF32.
 bool CanMultiplyAsBf16(const HloInstruction* dot) {
-  return dot->shape().element_type() == F32 &&
+  if (!tsl::tensor_float_32_execution_enabled()) {
+    return false;
+  }
+  const PrecisionConfig& pc = Cast<HloDotInstruction>(dot)->precision_config();
+  const bool precision_ok = absl::c_all_of(
+      pc.operand_precision(), [](int p) { return p <= PrecisionConfig::HIGH; });
+  return precision_ok && dot->shape().element_type() == F32 &&
          dot->operand(0)->shape().element_type() == F32 &&
          dot->operand(1)->shape().element_type() == F32 &&
-         Cast<HloDotInstruction>(dot)->precision_config().algorithm() ==
-             PrecisionConfig::ALG_UNSET &&
+         pc.algorithm() == PrecisionConfig::ALG_UNSET &&
          GetWideningOfBf16(dot->operand(0)) != nullptr &&
          GetWideningOfBf16(dot->operand(1)) != nullptr;
 }
@@ -512,8 +518,13 @@ bool IsProfitable(const Chain& chain, const se::DeviceDescription& device_info,
   if (device_info.core_count() <= 0 || device_info.memory_bandwidth() <= 0) {
     return false;
   }
-  const double flops_per_second =
-      kDotFlopsPerCorePerSecond * device_info.core_count();
+  const auto* cuda_cc =
+      device_info.gpu_compute_capability().cuda_compute_capability();
+  const double flops_per_core =
+      (cuda_cc != nullptr && cuda_cc->IsAtLeastHopper())
+          ? 7.5e12
+          : kDotFlopsPerCorePerSecond;
+  const double flops_per_second = flops_per_core * device_info.core_count();
   const double unfused_seconds =
       library_flops / (kLibrarySpeedup * flops_per_second) +
       bytes / device_info.memory_bandwidth() +
@@ -791,8 +802,18 @@ std::optional<TileSizes> ChooseTileSizes(
     const se::DeviceDescription& device_info) {
   constexpr int64_t kMinProducersOfLargeFusion = 4;
   const bool has_few_blocks = num_kept_elements / 64 < device_info.core_count();
+  const auto* cuda_cc =
+      device_info.gpu_compute_capability().cuda_compute_capability();
+  const bool is_hopper_plus = cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
   TileSizes tile_sizes;
-  if (num_producers < kMinProducersOfLargeFusion) {
+  if (is_hopper_plus && !has_few_blocks) {
+    // Hopper WGMMA requires M >= 64; keep kept=64 whenever shared memory fits.
+    tile_sizes.kept = 64;
+    tile_sizes.contracted = 32;
+    if (num_producers >= kMinProducersOfLargeFusion) {
+      tile_sizes.producer = 64;
+    }
+  } else if (num_producers < kMinProducersOfLargeFusion) {
     tile_sizes.kept = has_few_blocks ? 32 : 64;
     tile_sizes.contracted = has_few_blocks ? 64 : 32;
   } else if (has_few_blocks) {

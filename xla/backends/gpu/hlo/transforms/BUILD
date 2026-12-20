@@ -1648,6 +1648,7 @@ cc_library(
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service:decision",
         "//xla/stream_executor:device_description",
+        "@tsl//tsl/platform:tensor_float_32_utils",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",

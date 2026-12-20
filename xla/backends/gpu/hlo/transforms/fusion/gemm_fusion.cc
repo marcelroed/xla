@@ -206,6 +206,42 @@ bool HasLargeWideningFloatConvertProducer(const HloInstruction* operand) {
   return false;
 }
 
+bool HasNarrowingFloatConvertProducer(const HloInstruction* operand) {
+  constexpr int64_t kMinNarrowingConvertBytes = int64_t{1} << 20;
+  constexpr int kMaxWalkDepth = 8;
+  if (!operand->shape().IsArray() ||
+      (operand->shape().element_type() != PrimitiveType::BF16 &&
+       operand->shape().element_type() != PrimitiveType::F16) ||
+      ShapeUtil::ByteSizeOf(operand->shape()) < kMinNarrowingConvertBytes) {
+    return false;
+  }
+  const HloInstruction* curr = operand;
+  for (int depth = 0; depth < kMaxWalkDepth && curr != nullptr; ++depth) {
+    if (curr->operand_count() == 0) {
+      return false;
+    }
+    switch (curr->opcode()) {
+      case HloOpcode::kBitcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kSlice:
+      case HloOpcode::kDynamicSlice:
+      case HloOpcode::kBroadcast:
+        curr = curr->operand(0);
+        break;
+      case HloOpcode::kConvert: {
+        const PrimitiveType src_type = curr->operand(0)->shape().element_type();
+        return src_type == PrimitiveType::F32 && curr->user_count() == 1 &&
+               ShapeUtil::ByteSizeOf(curr->shape()) >=
+                   kMinNarrowingConvertBytes;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 // Small batched products in scan bodies can cost more in surrounding
 // conversion kernels than in the dot itself. Keep both roundings explicit:
 // replacing a BF16 dot followed by a widening convert with an F32 dot would
@@ -244,7 +280,9 @@ bool IsSmallLoopGemmWithConvert(const HloInstruction& dot) {
 bool ShouldPreferCublasLtForDot(
     const HloInstruction& instr,
     const se::DeviceDescription& device_description) {
-  if (!FastAutotuneEnabled() || instr.opcode() != HloOpcode::kDot) {
+  if (!FastAutotuneEnabled() ||
+      EnvVarIsOne("XLA_DISABLE_PREFER_CUBLASLT_FOR_DOT") ||
+      instr.opcode() != HloOpcode::kDot) {
     return false;
   }
   const auto* cuda_cc =
@@ -290,7 +328,9 @@ bool ShouldPreferCublasLtForDot(
          !HasQuantizedDequantProducer(dot->operand(0)) &&
          !HasQuantizedDequantProducer(dot->operand(1)) &&
          !HasLargeWideningFloatConvertProducer(dot->operand(0)) &&
-         !HasLargeWideningFloatConvertProducer(dot->operand(1));
+         !HasLargeWideningFloatConvertProducer(dot->operand(1)) &&
+         !HasNarrowingFloatConvertProducer(dot->operand(0)) &&
+         !HasNarrowingFloatConvertProducer(dot->operand(1));
 }
 
 // Difference of input and output data volumes of an instruction.

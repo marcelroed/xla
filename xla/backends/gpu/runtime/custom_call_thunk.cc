@@ -775,6 +775,15 @@ absl::StatusOr<const se::CommandBuffer::Command*> CustomCallThunk::Record(
                                xla::ffi::ExecutionStage::kRecord);
     }
   }
+  if (!status.ok() && absl::IsInvalidArgument(status) &&
+      absl::StrContains(status.message(),
+                        "Extension version mismatch for RecordExtension")) {
+    VLOG(1) << "CustomCallThunk::Record: falling back to stream capture due to "
+            << status.message();
+    attempted_record = false;
+    num_commands = 0;
+    status = absl::OkStatus();
+  }
   ABSL_RETURN_IF_ERROR(status);
 
   // Fallback to tracing if requested or if no record handler was present
