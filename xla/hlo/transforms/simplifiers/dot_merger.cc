@@ -1493,6 +1493,44 @@ absl::StatusOr<bool> MergeDots(
     }
   }
 
+  // A slice of whole leading slabs can feed a GPU GEMM by adjusting its
+  // address. Concatenating even one such input can replace that addressing
+  // with a copy and a separate launch on every iteration. Filter just that
+  // usage, leaving other siblings and the opposite merge direction eligible.
+  if (options.require_profitable_concat) {
+    // Index invariance only depends on the body. Shared bodies can be
+    // analyzed even though they aren't safe to rebuild for hoisting.
+    if (!while_info) {
+      for (HloInstruction* loop : comp->caller_instructions(HloOpcode::kWhile)) {
+        if (loop->while_body() == comp) {
+          while_info = ComputeWhileInvariance(loop);
+          break;
+        }
+      }
+    }
+    if (while_info) {
+      for (auto& [key, usages] : equivalence_classes) {
+        std::erase_if(usages, [&](const DotOperandUsage& usage) {
+          const HloInstruction* src = usage.concat_operand_source;
+          if (src->opcode() != HloOpcode::kDynamicSlice ||
+              src->shape().dimensions().empty() ||
+              while_info->is_invariant.contains(src->operand(1))) {
+            return false;
+          }
+          auto slice = src->shape().dimensions();
+          auto input = src->operand(0)->shape().dimensions();
+          return slice[0] < input[0] && slice.subspan(1) == input.subspan(1);
+        });
+      }
+      absl::erase_if(equivalence_classes,
+                     [](const auto& kv) { return kv.second.size() < 2; });
+      if (enclosing_while == nullptr) {
+        // Never discount a concat we can't hoist.
+        while_info.reset();
+      }
+    }
+  }
+
   if (VLOG_IS_ON(3)) {
     VLOG(3) << "Initial equivalence classes:";
     for (const auto& [key, values] : equivalence_classes) {

@@ -2424,6 +2424,58 @@ TEST_F(DotMergerTest, ProfitableConcatAcceptsZeroCostContiguousSlices) {
       LiteralTestUtil::Near(expected, actual, ErrorSpec{/*aabs=*/1e-3, 1e-3}));
 }
 
+TEST_F(DotMergerTest, PreservesLoopIndexedSlabsBehindReshapes) {
+  constexpr absl::string_view hlo = R"hlo(
+  HloModule module
+  cond {
+    p = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    n = s32[] constant(4)
+    ROOT lt = pred[] compare(i, n), direction=LT
+  }
+  body {
+    p = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    s = f32[128,128] get-tuple-element(p), index=1
+    a = f32[4,16,128] get-tuple-element(p), index=2
+    b = f32[4,16,128] get-tuple-element(p), index=3
+    z = s32[] constant(0)
+    one = s32[] constant(1)
+    next = s32[] add(i, one)
+    x = f32[1,16,128] dynamic-slice(a,i,z,z), dynamic_slice_sizes={1,16,128}
+    y = f32[1,16,128] dynamic-slice(b,i,z,z), dynamic_slice_sizes={1,16,128}
+    w = f32[16,128] reshape(x)
+    q = f32[16,128] reshape(y)
+    d = f32[16,128] dot(w,s), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    e = f32[16,128] dot(q,s), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    sum = f32[16,128] add(d,e)
+    ROOT out = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) tuple(next,s,a,b,sum)
+  }
+  ENTRY main {
+    s = f32[128,128] parameter(0)
+    a = f32[4,16,128] parameter(1)
+    b = f32[4,16,128] parameter(2)
+    o = f32[16,128] parameter(3)
+    z = s32[] constant(0)
+    init = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) tuple(z,s,a,b,o)
+    loop = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) while(init), condition=cond, body=body
+    ROOT result = f32[16,128] get-tuple-element(loop), index=4
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  DotMerger::Options opts;
+  opts.max_size_to_merge = 1 << 20;
+  opts.hoist_invariant_concat_from_while = true;
+  opts.require_profitable_concat = true;
+  DotMerger guarded(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&guarded, module.get()));
+  EXPECT_FALSE(changed);
+  // The two dots are otherwise eligible, with a 4:1 activation/concat ratio.
+  opts.require_profitable_concat = false;
+  DotMerger legacy(opts);
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&legacy, module.get()));
+  EXPECT_TRUE(changed);
+}
+
 TEST_F(DotMergerTest, HoistsLoopInvariantWeightConcatOutOfWhileLoop) {
   // Inside a while loop, sibling projections share an activation `x` and use
   // loop-invariant weights (converted from f32 master weights to bf16).
