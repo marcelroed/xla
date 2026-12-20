@@ -588,6 +588,33 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
     return std::nullopt;
   }
 
+  // A common scan indexes one dimension directly with a unit counter.
+  // Prove its range once instead of constructing an evaluator per iteration.
+  // Require full extent in every other dimension (even for constant indices).
+  if (init_step.init == 0 && init_step.step == 1 && trip_count > 1 &&
+      trip_count <= INT32_MAX &&
+      (induction_var->shape().element_type() == S32 ||
+       induction_var->shape().element_type() == S64)) {
+    std::optional<int64_t> stride;
+    for (int32_t i = 0; i < rank; ++i) {
+      if (IsZeroOffset(instr, i)) {
+        continue;
+      }
+      if (stride.has_value() ||
+          instr->operand(i + first_offset_index) != induction_var ||
+          trip_count - 1 >
+              slice_input_shape.dimensions(i) - GetSliceSize(instr, i)) {
+        stride.reset();
+        break;
+      }
+      stride = (*strides)[i];
+    }
+    if (stride.has_value() && *stride > 0) {
+      return DynamicSliceDescriptor{while_loop, front.loop_index,
+                                    DynamicSliceDescriptor::Linear{0, *stride}};
+    }
+  }
+
   // Step 8: Evaluate the byte offset for every iteration by substituting the
   // induction variable value into HloEvaluator.
   std::vector<EvaluatedByteOffsets> offsets(trip_count);
@@ -873,9 +900,27 @@ bool IsCallLike(const HloInstruction* caller) {
          caller->opcode() == HloOpcode::kCall;
 }
 
-const HloInstruction* GetUniqueCallerOrNull(const HloComputation* callee) {
+const HloInstruction* GetOffsetAnalysisCaller(const HloComputation* callee) {
   auto callers = callee->caller_instructions();
-  return callers.size() == 1 ? callers.front() : nullptr;
+  if (callers.size() <= 1) {
+    return callers.empty() ? nullptr : callers.front();
+  }
+
+  // Computation deduplication can share a scan body across several loops.
+  // The descriptor refers to the innermost runtime iteration, not to a
+  // particular while instruction. Any caller is representative if all of
+  // them execute this body with identical induction and trip count metadata.
+  // Never merge call-like frames: their actual arguments may differ.
+  const HloInstruction* first = callers.front();
+  for (const HloInstruction* caller : callers) {
+    if (caller->opcode() != HloOpcode::kWhile ||
+        caller->while_body() != callee ||
+        caller->raw_backend_config_string() !=
+            first->raw_backend_config_string()) {
+      return nullptr;
+    }
+  }
+  return first;
 }
 
 struct Dependencies {
@@ -914,9 +959,9 @@ std::optional<Dependencies> GetLeafDependencies(const HloInstruction* root) {
     if (instruction->opcode() == HloOpcode::kParameter) {
       results.parameters.push_back(instruction);
       const HloInstruction* caller =
-          GetUniqueCallerOrNull(instruction->parent());
+          GetOffsetAnalysisCaller(instruction->parent());
       if (!caller) {
-        VLOG(5) << "Failed to determine unique caller, aborting traversal.";
+        VLOG(5) << "Failed to determine compatible caller, aborting traversal.";
         return std::nullopt;
       }
 
@@ -1055,7 +1100,7 @@ ResolveFunctionalDependencyOnInductionVariable(const HloInstruction* instr) {
   InductionVariableFunctionalDependency result{};
   for (const HloInstruction* param : dependencies->parameters) {
     const HloComputation* callee = param->parent();
-    const HloInstruction* caller = GetUniqueCallerOrNull(callee);
+    const HloInstruction* caller = GetOffsetAnalysisCaller(callee);
     if (caller && IsCallLike(caller)) {
       // Register the parameter as a required intermediate value.
       auto& required = result.required_parameters[callee];

@@ -54,6 +54,58 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeByName(
   return AnalyzeDynamicSlice(instr, /*enable_table_offsets=*/true);
 }
 
+TEST_F(DynamicSliceAnalysisTest, SharedBodyRequiresEquivalentLoopMetadata) {
+  constexpr absl::string_view kHlo = R"hlo(
+    body {
+      p = (s32[], f32[16,4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      a = f32[16,4,4,16,128] get-tuple-element(p), index=1
+      z = s32[] constant(0)
+      one = s32[] constant(1)
+      last = s32[] constant(15)
+      reverse = s32[] subtract(last, i)
+      slice = f32[1,4,4,16,128] dynamic-slice(a, reverse, z, z, z, z),
+        dynamic_slice_sizes={1,4,4,16,128}
+      update = f32[16,4,4,16,128] dynamic-update-slice(a, slice, i, z, z, z, z)
+      next = s32[] add(i, one)
+      ROOT result = (s32[], f32[16,4,4,16,128]) tuple(next, update)
+    }
+    cond {
+      p = (s32[], f32[16,4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(16)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+    ENTRY main {
+      a = f32[16,4,4,16,128] parameter(0)
+      b = f32[16,4,4,16,128] parameter(1)
+      z = s32[] constant(0)
+      t1 = (s32[], f32[16,4,4,16,128]) tuple(z, a)
+      t2 = (s32[], f32[16,4,4,16,128]) tuple(z, b)
+      w1 = (s32[], f32[16,4,4,16,128]) while(t1), condition=cond, body=body,
+        backend_config={"known_trip_count":{"n":"16"},"known_init_step":{"init":"0","step":"1"},"known_induction_variable":{"tuple_index":"0"}}
+      w2 = (s32[], f32[16,4,4,16,128]) while(t2), condition=cond, body=body,
+        backend_config={"known_trip_count":{"n":"16"},"known_init_step":{"init":"0","step":"1"},"known_induction_variable":{"tuple_index":"0"}}
+      ROOT result = ((s32[], f32[16,4,4,16,128]), (s32[], f32[16,4,4,16,128])) tuple(w1, w2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto ds, AnalyzeByName(module.get(), "slice"));
+  ASSERT_OK_AND_ASSIGN(auto dus, AnalyzeByName(module.get(), "update"));
+  ASSERT_TRUE(ds.has_value());
+  ASSERT_TRUE(dus.has_value());
+  EXPECT_THAT(ds->offsets,
+              VariantWith<Linear>(FieldsAre(15 * 131072, -131072)));
+  EXPECT_THAT(dus->offsets, VariantWith<Linear>(FieldsAre(0, 131072)));
+
+  auto* w2 = module->entry_computation()->GetInstructionWithName("w2");
+  w2->clear_backend_config();
+  ASSERT_OK_AND_ASSIGN(ds, AnalyzeByName(module.get(), "slice"));
+  ASSERT_OK_AND_ASSIGN(dus, AnalyzeByName(module.get(), "update"));
+  EXPECT_EQ(ds, std::nullopt);
+  EXPECT_EQ(dus, std::nullopt);
+}
+
 // DS with init=0, step=1 on dim0 of s32[4,8,8].
 // dim0 byte_stride = 8*8*4 = 256. offset = 0*256 = 0, stride = 1*256 = 256.
 TEST_F(DynamicSliceAnalysisTest, DsForwardStep1) {
