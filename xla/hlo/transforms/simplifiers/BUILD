@@ -802,6 +802,7 @@ cc_library(
         "//xla/hlo/analysis:shape_tracker",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
+        "//xla/hlo/transforms:preprocess_utils",
         "//xla/service:matmul_indexing_utils",
         "//xla/service:shape_inference",
         "//xla/service/graphcycles",

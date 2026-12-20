@@ -127,6 +127,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_add_reassociator.h"
 #include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_output_transpose_folding.h"
@@ -1353,7 +1354,11 @@ absl::Status RunOptimizationPasses(
   // Expand shuffles after DynamicPadder and initial simplification so
   // algebraic simplification and constant folding see the original kShuffle.
   pipeline.AddPass<ShuffleExpander>();
-  if (!ReadFastAutotuneEnabled()) {
+  const int64_t dot_merger_threshold_bytes =
+      int64_t{debug_options.xla_gpu_dot_merger_threshold_mb()} << 20;
+  const bool disable_preprocess = EnvVarIsOne("XLA_DISABLE_PREPROCESS");
+  if (dot_merger_threshold_bytes > 0 &&
+      (!ReadFastAutotuneEnabled() || !disable_preprocess)) {
     // Do not merge dots when they are assigned different stream ids.
     std::function<int64_t(const HloInstruction* dot)> queue_id =
         [&](const HloInstruction* dot) -> int64_t {
@@ -1362,11 +1367,12 @@ absl::Status RunOptimizationPasses(
       CHECK_OK(config);
       return config->operation_queue_id();
     };
-    pipeline.AddPass<DotMerger>(
-        /*max_size_to_merge=*/int64_t{debug_options
-                                          .xla_gpu_dot_merger_threshold_mb()}
-            << 20,
-        queue_id);
+    DotMerger::Options dot_merger_opts;
+    dot_merger_opts.max_size_to_merge = dot_merger_threshold_bytes;
+    dot_merger_opts.require_profitable_concat =
+        ReadFastAutotuneEnabled() && !disable_preprocess;
+    dot_merger_opts.hoist_invariant_concat_from_while = !disable_preprocess;
+    pipeline.AddPass<DotMerger>(dot_merger_opts, queue_id);
   }
   // TODO(crem): Change the condition to !IsTritonGemmEnabled(debug_options,
   // gpu_version) once Triton emitter supports multiple non-contracting
@@ -2534,10 +2540,19 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
     bias_mode = GemmRewriterOptions::BiasMode::kNoBias;
   }
 
+  const bool enable_dot_add_reassociator =
+      bias_mode == GemmRewriterOptions::BiasMode::kBias &&
+      !EnvVarIsOne("XLA_DISABLE_PREPROCESS") &&
+      !EnvVarIsOne("XLA_DISABLE_DOT_ADD_REASSOCIATOR");
+
   // Decompose FP8xN dot algorithms into F8E4M3FN dots before the FP8
   // GemmRewriter lowers them to cuBLASLt (see b/576656261 for Triton lowering
   // and b/576655907 for cuDNN fusion).
   pipeline.AddPass<DotAlgorithmRewriter>(gpu_version, /*fp8xn_only=*/true);
+
+  if (enable_dot_add_reassociator) {
+    pipeline.AddPass<DotAddReassociator>();
+  }
 
   GemmRewriterOptions fp8_options{GemmRewriterOptions::DType::kFp8Only,
                                   bias_mode};
@@ -2555,6 +2570,10 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
     // Padding a gemm operand that's a constant results in pad(constant). Run
     // constant-folding to simplify this into a new constant.
     pipeline.AddPass<HloConstantFolding>();
+  }
+
+  if (enable_dot_add_reassociator) {
+    pipeline.AddPass<DotAddReassociator>();
   }
 
   pipeline.AddPass<GemmRewriter>(
@@ -3190,7 +3209,8 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
       ABSL_RETURN_IF_ERROR(scan_tape_remat.Run(module.get()).status());
     }
     if (EnvVarIsOne("XLA_ENABLE_OUTLINE_UNROLLED") && GpuMultiModuleEnabled() &&
-        !HasSplittableLateCall(*module)) {
+        (!HasSplittableLateCall(*module) ||
+         module->entry_computation()->instruction_count() >= 4000)) {
       UnrolledSubgraphOutliner outliner;
       ABSL_RETURN_IF_ERROR(outliner.Run(module.get()).status());
     }
@@ -4421,15 +4441,19 @@ HloRematerialization::Options CreateRematOpts(
   HloRematerialization::RematerializationModeConfig
       rematerialization_mode_config(/*recompute=*/true, /*compress=*/true,
                                     /*host_offload=*/enable_offloading);
+  const bool enable_compute_cost_remat =
+      !EnvVarIsOne("XLA_DISABLE_PREPROCESS");
   HloRematerialization::Options options(
       hlo_cost_analysis, rematerialization_mode_config,
       // Assume 75% of the total device memory is available for XLA.
       /*memory_limit_bytes=*/scheduler_mem_limit,
-      /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
+      /*block_size_limit=*/enable_compute_cost_remat ? 4 : 1,
+      /*block_rematerialization_factor=*/1,
       /*min_remat_size=*/0, /*compact_shape_function=*/nullptr,
       /*host_memory_offload_config=*/offloading_config);
   // Runs after copy insertion, so values may share storage.
   options.alias_info = alias_info;
+  options.use_compute_cost_for_recompute = enable_compute_cost_remat;
   return options;
 }
 

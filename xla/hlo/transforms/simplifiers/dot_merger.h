@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <utility>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
@@ -49,11 +50,39 @@ namespace xla {
 // "small" dots which cannot saturate your device when run alone.
 class DotMerger : public HloModulePass {
  public:
+  struct Options {
+    int64_t max_size_to_merge = 0;
+    // When true, explicitly accounts for the HBM read+write cost of
+    // materializing the concatenated operand, requiring
+    // `(k - 1) * shared_op_bytes >= min_activation_to_concat_ratio *
+    // total_concat_op_bytes` unless the concat is zero-cost (contiguous slices
+    // of a single base tensor) or loop-invariant and hoisted out of an
+    // enclosing `while` loop.
+    bool require_profitable_concat = false;
+    // When true, detects when all concatenated operands of a merged dot inside
+    // a uniquely-owned `while` body are loop-invariant, treats their in-loop
+    // concat cost as zero, and hoists the concatenated operand (and its
+    // invariant input DAG) out of the enclosing `while` loop(s).
+    bool hoist_invariant_concat_from_while = false;
+    // Maximum byte size of a single hoisted loop-invariant concatenated
+    // operand.
+    int64_t max_hoist_bytes = int64_t{64} << 20;
+    // Minimum ratio `(k - 1) * shared_op_bytes / total_concat_op_bytes`
+    // required when the concatenated operand must be materialized in-place.
+    double min_activation_to_concat_ratio = 3.0;
+  };
+
   explicit DotMerger(
       int64_t max_size_to_merge,
       std::function<int64_t(const HloInstruction* dot)> queue_id =
           [](const HloInstruction* dot) -> int64_t { return 0; })
-      : max_size_to_merge_(max_size_to_merge), queue_id_(queue_id) {}
+      : options_(Options{max_size_to_merge}), queue_id_(std::move(queue_id)) {}
+
+  explicit DotMerger(
+      Options options,
+      std::function<int64_t(const HloInstruction* dot)> queue_id =
+          [](const HloInstruction* dot) -> int64_t { return 0; })
+      : options_(options), queue_id_(std::move(queue_id)) {}
 
   absl::string_view name() const override { return "dot-merger"; }
 
@@ -63,7 +92,7 @@ class DotMerger : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  int64_t max_size_to_merge_;
+  Options options_;
   // Predicate function for backend-specific operation queue mapping.
   std::function<int64_t(const HloInstruction* dot)> queue_id_;
 };

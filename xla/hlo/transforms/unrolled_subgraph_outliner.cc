@@ -703,44 +703,60 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
   // Enforce convexity by pruning re-entrant downstream nodes in lockstep
   // (e.g., when a seed expands across FWD_k -> loss -> BWD_k, prune BWD_k so
   // FWD_k outlines cleanly now and BWD_k outlines cleanly in the next round).
+  // Use dense arrays indexed by `topo_pos` (reused across all K instances and
+  // iterations) to avoid per-instance hash-map/hash-set allocations.
+  const int num_comp_insts = static_cast<int>(topo_pos.size());
+  std::vector<int> visited_stamp(num_comp_insts, 0);
+  std::vector<int> member_stamp(num_comp_insts, 0);
+  std::vector<int> member_mi(num_comp_insts, -1);
+  int cur_stamp = 0;
+  std::vector<const HloInstruction*> bfs_queue;
+  bfs_queue.reserve(1024);
+
+  bool proven_convex = false;
   for (int prune_iter = 0; prune_iter < 4; ++prune_iter) {
     absl::flat_hash_set<int> reentrant_mis;
     for (size_t k = 0; k < k_count; ++k) {
       if (member_sets[k].empty()) {
         break;
       }
+      ++cur_stamp;
       int max_pos = -1;
-      absl::flat_hash_map<const HloInstruction*, int> local_idx;
       for (int mi = 0; mi < static_cast<int>(members[k].size()); ++mi) {
-        local_idx[members[k][mi]] = mi;
-        max_pos = std::max(max_pos, topo_pos.at(members[k][mi]));
+        const int pos = topo_pos.at(members[k][mi]);
+        member_stamp[pos] = cur_stamp;
+        member_mi[pos] = mi;
+        max_pos = std::max(max_pos, pos);
       }
-      absl::flat_hash_set<const HloInstruction*> visited;
-      std::queue<const HloInstruction*> q;
+      bfs_queue.clear();
       for (const HloInstruction* u : members[k]) {
         for (const HloInstruction* usr : u->users()) {
-          if (member_sets[k].contains(usr)) {
+          const int usr_pos = topo_pos.at(usr);
+          if (member_stamp[usr_pos] == cur_stamp) {
             continue;
           }
-          if (topo_pos.at(usr) <= max_pos && visited.insert(usr).second) {
-            q.push(usr);
+          if (usr_pos <= max_pos && visited_stamp[usr_pos] != cur_stamp) {
+            visited_stamp[usr_pos] = cur_stamp;
+            bfs_queue.push_back(usr);
           }
         }
       }
-      while (!q.empty()) {
-        const HloInstruction* cur = q.front();
-        q.pop();
+      for (size_t qi = 0; qi < bfs_queue.size(); ++qi) {
+        const HloInstruction* cur = bfs_queue[qi];
         for (const HloInstruction* usr : cur->users()) {
-          if (auto it = local_idx.find(usr); it != local_idx.end()) {
-            reentrant_mis.insert(it->second);
+          const int usr_pos = topo_pos.at(usr);
+          if (member_stamp[usr_pos] == cur_stamp) {
+            reentrant_mis.insert(member_mi[usr_pos]);
           }
-          if (topo_pos.at(usr) <= max_pos && visited.insert(usr).second) {
-            q.push(usr);
+          if (usr_pos <= max_pos && visited_stamp[usr_pos] != cur_stamp) {
+            visited_stamp[usr_pos] = cur_stamp;
+            bfs_queue.push_back(usr);
           }
         }
       }
     }
     if (reentrant_mis.empty()) {
+      proven_convex = true;
       break;
     }
 
@@ -788,9 +804,11 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
     return std::nullopt;
   }
 
-  for (size_t k = 0; k < k_count; ++k) {
-    if (!IsConvexSubgraph(member_sets[k], topo_pos)) {
-      return std::nullopt;
+  if (!proven_convex) {
+    for (size_t k = 0; k < k_count; ++k) {
+      if (!IsConvexSubgraph(member_sets[k], topo_pos)) {
+        return std::nullopt;
+      }
     }
   }
 
@@ -824,32 +842,45 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
   int evicted_sink_ops = 0;
   if (config.prune_cheap_output_frontier) {
     const HloInstruction* root = comp->root_instruction();
+    const int cur_m = static_cast<int>(members[0].size());
+    absl::flat_hash_map<const HloInstruction*, int> idx0;
+    idx0.reserve(cur_m);
+    absl::flat_hash_set<int> current_outputs;
+    for (int mi = 0; mi < cur_m; ++mi) {
+      idx0[members[0][mi]] = mi;
+      if (HasExternalUsersInAnyInstance(members, member_sets, mi)) {
+        current_outputs.insert(mi);
+      }
+    }
+
+    // Map every member instruction across all K instances to its instance id
+    // for O(1) cross-instance carry checks.
+    absl::flat_hash_map<const HloInstruction*, size_t> owner_instance;
+    owner_instance.reserve(k_count * cur_m);
+    for (size_t k = 0; k < k_count; ++k) {
+      for (int mi = 0; mi < cur_m; ++mi) {
+        owner_instance[members[k][mi]] = k;
+      }
+    }
+
+    // Inspect sinks in reverse topological order so chains of cheap sinks
+    // peel off cleanly from downstream to upstream in O(M * K) total time.
+    std::vector<int> rev_order(cur_m);
+    for (int mi = 0; mi < cur_m; ++mi) {
+      rev_order[mi] = mi;
+    }
+    absl::c_sort(rev_order, [&](int a, int b) {
+      return topo_pos.at(members[0][a]) > topo_pos.at(members[0][b]);
+    });
+
+    std::vector<uint8_t> evicted(cur_m, 0);
     bool progress = true;
     while (progress) {
       progress = false;
-      const int cur_m = static_cast<int>(members[0].size());
-      absl::flat_hash_map<const HloInstruction*, int> idx0;
-      idx0.reserve(cur_m);
-      absl::flat_hash_set<int> current_outputs;
-      for (int mi = 0; mi < cur_m; ++mi) {
-        idx0[members[0][mi]] = mi;
-        if (HasExternalUsersInAnyInstance(members, member_sets, mi)) {
-          current_outputs.insert(mi);
-        }
-      }
-
-      // Inspect sinks in reverse topological order so chains of cheap sinks
-      // peel off cleanly from downstream to upstream.
-      std::vector<int> rev_order(cur_m);
-      for (int mi = 0; mi < cur_m; ++mi) {
-        rev_order[mi] = mi;
-      }
-      absl::c_sort(rev_order, [&](int a, int b) {
-        return topo_pos.at(members[0][a]) > topo_pos.at(members[0][b]);
-      });
-
-      absl::flat_hash_set<int> evict_set;
       for (int mi : rev_order) {
+        if (evicted[mi]) {
+          continue;
+        }
         if (current_outputs.size() <= 1 && current_outputs.contains(mi)) {
           continue;
         }
@@ -867,16 +898,9 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
         bool feeds_other_instance = false;
         for (size_t k = 0; k < k_count && !feeds_other_instance; ++k) {
           for (const HloInstruction* usr : members[k][mi]->users()) {
-            if (member_sets[k].contains(usr)) {
-              continue;
-            }
-            for (size_t k2 = 0; k2 < k_count; ++k2) {
-              if (k2 != k && member_sets[k2].contains(usr)) {
-                feeds_other_instance = true;
-                break;
-              }
-            }
-            if (feeds_other_instance) {
+            auto it = owner_instance.find(usr);
+            if (it != owner_instance.end() && it->second != k) {
+              feeds_other_instance = true;
               break;
             }
           }
@@ -911,38 +935,37 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
           }
         }
         if (can_evict) {
-          evict_set.insert(mi);
+          evicted[mi] = 1;
+          ++evicted_sink_ops;
+          progress = true;
+          idx0.erase(members[0][mi]);
           current_outputs.erase(mi);
-          // Mark any internal operands of evicted sink as now having an
-          // external user (the evicted sink itself in the parent).
+          for (size_t k = 0; k < k_count; ++k) {
+            member_sets[k].erase(members[k][mi]);
+            owner_instance.erase(members[k][mi]);
+          }
+          // Mark any remaining internal operands of evicted sink as now having
+          // an external user (the evicted sink itself in the parent).
           for (const HloInstruction* op : members[0][mi]->operands()) {
             if (auto it = idx0.find(op); it != idx0.end()) {
               current_outputs.insert(it->second);
             }
           }
-          // Evict one wave per pass to keep `member_sets` exact.
-          break;
         }
-      }
-
-      if (!evict_set.empty()) {
-        std::vector<std::vector<HloInstruction*>> new_members(k_count);
-        for (size_t k = 0; k < k_count; ++k) {
-          member_sets[k].clear();
-          for (int mi = 0; mi < cur_m; ++mi) {
-            if (!evict_set.contains(mi)) {
-              new_members[k].push_back(members[k][mi]);
-              member_sets[k].insert(members[k][mi]);
-            }
-          }
-        }
-        members = std::move(new_members);
-        evicted_sink_ops += static_cast<int>(evict_set.size());
-        progress = true;
       }
     }
 
     if (evicted_sink_ops > 0) {
+      std::vector<std::vector<HloInstruction*>> new_members(k_count);
+      for (size_t k = 0; k < k_count; ++k) {
+        new_members[k].reserve(cur_m - evicted_sink_ops);
+        for (int mi = 0; mi < cur_m; ++mi) {
+          if (!evicted[mi]) {
+            new_members[k].push_back(members[k][mi]);
+          }
+        }
+      }
+      members = std::move(new_members);
       if (members[0].empty()) {
         return std::nullopt;
       }
@@ -1447,8 +1470,11 @@ absl::StatusOr<bool> UnrolledSubgraphOutliner::RunImpl(
   // block exists before mutating the module so unprofitable modules remain
   // completely untouched.
   if (config_.inline_trivial_helper_calls) {
-    ABSL_ASSIGN_OR_RETURN(std::vector<OutlinedBlockSummary> preview,
-                          DiscoverRepeatedUnrolledBlocks(*module, config_));
+    UnrolledSubgraphOutlinerConfig preview_config = config_;
+    preview_config.max_rounds = 1;
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<OutlinedBlockSummary> preview,
+        DiscoverRepeatedUnrolledBlocks(*module, preview_config));
     bool has_profitable = absl::c_any_of(
         preview, [](const OutlinedBlockSummary& s) { return s.profitable; });
     if (!has_profitable) {

@@ -197,6 +197,12 @@ class HloRematerialization : public HloPassInterface {
     // never read an operand after its storage is overwritten: they run before
     // the overwrite or, for array operands, read a copy saved before it.
     const AliasInfo* alias_info = nullptr;
+
+    // When true, weights recompute candidate cost by estimated compute
+    // intensity (cheap views/casts/pointwise ops ~1-4x vs reductions ~16x vs
+    // heavy dot/conv/custom fusions ~256x) so memory pressure is relieved by
+    // recomputing cheap activations before expensive GEMMs.
+    bool use_compute_cost_for_recompute = false;
   };
 
   explicit HloRematerialization(
@@ -233,6 +239,9 @@ class HloRematerialization : public HloPassInterface {
   }
 
   int64_t GetBlockSizeLimit() const { return options_.block_size_limit; }
+  bool UseComputeCostForRecompute() const {
+    return options_.use_compute_cost_for_recompute;
+  }
 
   // Sets dataflow analysis to stale. Used by Peak Priority algorithm to
   // indicate that the dataflow analysis should be updated before the next

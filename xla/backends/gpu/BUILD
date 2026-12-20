@@ -117,6 +117,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:copy_fusion",
         "//xla/backends/gpu/hlo/transforms:cublas_pad_for_gemms",
         "//xla/backends/gpu/hlo/transforms:dot_algorithm_rewriter",
+        "//xla/backends/gpu/hlo/transforms:dot_add_reassociator",
         "//xla/backends/gpu/hlo/transforms:dot_bf16_demotion",
         "//xla/backends/gpu/hlo/transforms:dot_operand_converter",
         "//xla/backends/gpu/hlo/transforms:dot_strength_reduction",
