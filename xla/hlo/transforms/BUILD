@@ -767,6 +767,43 @@ cc_library(
 )
 
 cc_library(
+    name = "clone_broadcast_for_mutators",
+    srcs = ["clone_broadcast_for_mutators.cc"],
+    hdrs = ["clone_broadcast_for_mutators.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "clone_broadcast_for_mutators_test",
+    srcs = ["clone_broadcast_for_mutators_test.cc"],
+    deps = [
+        ":clone_broadcast_for_mutators",
+        ":copy_insertion",
+        "//xla:shape_util",
+        "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",
+        "//xla/service:buffer_value",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "hlo_preprocess_passes",
     srcs = ["hlo_preprocess_passes.cc"],
     hdrs = ["hlo_preprocess_passes.h"],
