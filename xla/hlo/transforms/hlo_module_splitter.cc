@@ -26,6 +26,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
@@ -1825,6 +1826,8 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
   const int additional_min_insts = std::max(min_instruction_count_, 64);
   for (const auto& [callee, count] : call_counts) {
     if (count < min_call_count_) {
+      VLOG(2) << "HloModuleSplitter: skip " << callee->name() << " (count="
+              << count << " < " << min_call_count_ << ")";
       continue;
     }
     const bool explicit_late = has_explicit_late_call.contains(callee);
@@ -1832,8 +1835,12 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
         explicit_late ? min_instruction_count_ : additional_min_insts;
     if (required_insts > 0) {
       absl::flat_hash_set<const HloComputation*> visited;
-      if (CountEffectiveInstructions(callee, required_insts, visited) <
-          required_insts) {
+      int eff_insts = CountEffectiveInstructions(callee, required_insts, visited);
+      if (eff_insts < required_insts) {
+        VLOG(1) << "HloModuleSplitter: skip " << callee->name() << " (count="
+                << count << ", explicit_late=" << explicit_late
+                << ", eff_insts=" << eff_insts << " < " << required_insts
+                << ")";
         continue;
       }
     }
@@ -1843,15 +1850,24 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
                                 return IsDotOrConvOp(op->opcode());
                               },
                               dot_or_conv_cache)) {
+      VLOG(1) << "HloModuleSplitter: skip " << callee->name() << " (count="
+              << count << ", no dot/conv)";
       continue;
     }
     if (skip_collectives_ &&
         ContainsUnsupportedOpsForSplit(callee, unsupported_cache)) {
+      VLOG(1) << "HloModuleSplitter: skip " << callee->name() << " (count="
+              << count << ", unsupported op inside callee)";
       continue;
     }
+    VLOG(1) << "HloModuleSplitter: split callee " << callee->name()
+            << " (count=" << count << ", explicit_late=" << explicit_late
+            << ", insts=" << callee->instruction_count() << ")";
     splittable_callees.insert(callee);
   }
   if (splittable_callees.empty()) {
+    VLOG(1) << "HloModuleSplitter: no splittable callees in " << module->name()
+            << " (candidates=" << call_counts.size() << ")";
     return false;
   }
 
