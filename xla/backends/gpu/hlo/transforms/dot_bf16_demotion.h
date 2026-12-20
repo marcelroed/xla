@@ -31,13 +31,21 @@ namespace xla::gpu {
 // producer chains will not duplicate materialized F32 buffers.
 //
 // Runs after simplification (CallInliner/ConditionalSimplifier/HloCSE/HloDCE)
-// and before DotMerger:
+// and before DotMerger, and again after ConvertMover exposes additional
+// `convert<f32>(bf16)` leaves:
 //  - Direct `convert<f32>(bf16)` with matching non-type shape is always free
 //    to bypass to the existing BF16 operand.
+//  - Loop-invariant `while` tuple slots whose init operand in every caller is
+//    a free `convert<f32>(bf16)` (or a transitive outer-while forwarded slot)
+//    forward the already-live BF16 tensor into the loop without adding copies,
+//    dropping the F32 slot if no non-demotable F32 users remain.
 //  - Any non-free BF16-exact leaf (`convert<f32>(s8/u8/f8/pred/...)` or
-//    `reduce-precision`) and unary value-preserving data-movement chain on top
-//    is demoted (and cached so multiple demotable dots share one BF16 chain)
-//    only if every node on the chain is consumed exclusively by demotable dots.
+//    `reduce-precision`) and value-preserving data-movement DAG on top
+//    (`bitcast`, `broadcast`, `concatenate`, `copy`, `dynamic-slice`, `pad`
+//    with BF16-exact scalar constant, `reshape`, `reverse`, `slice`,
+//    `transpose`) is demoted (and cached so multiple demotable dots share one
+//    BF16 chain) only if every node on the chain is consumed exclusively by
+//    demotable dots.
 class DotBf16Demotion : public HloModulePass {
  public:
   explicit DotBf16Demotion(const se::GpuComputeCapability& gpu_version =

@@ -829,5 +829,94 @@ TEST_F(HloComputationDeduplicatorTest, DeduplicateIdenticalCallTargets) {
   EXPECT_EQ(computation_names.size(), 2);
 }
 
+TEST_F(HloComputationDeduplicatorTest, DeduplicatesWhileBodiesContainingFusions) {
+  const absl::string_view text = R"(
+  HloModule m
+
+  fused_add_1 {
+    p0 = f32[4,4] parameter(0)
+    c1 = f32[] constant(1)
+    b1 = f32[4,4] broadcast(c1), dimensions={}
+    ROOT a = f32[4,4] add(p0, b1)
+  }
+
+  fused_add_2 {
+    p0 = f32[4,4] parameter(0)
+    c1 = f32[] constant(1)
+    b1 = f32[4,4] broadcast(c1), dimensions={}
+    ROOT a = f32[4,4] add(p0, b1)
+  }
+
+  fused_mul_3 {
+    p0 = f32[4,4] parameter(0)
+    c2 = f32[] constant(2)
+    b2 = f32[4,4] broadcast(c2), dimensions={}
+    ROOT m = f32[4,4] multiply(p0, b2)
+  }
+
+  body_1 {
+    t = (s32[], f32[4,4]) parameter(0)
+    i = s32[] get-tuple-element(t), index=0
+    x = f32[4,4] get-tuple-element(t), index=1
+    one = s32[] constant(1)
+    next = s32[] add(i, one)
+    y = f32[4,4] fusion(x), kind=kLoop, calls=fused_add_1
+    ROOT out = (s32[], f32[4,4]) tuple(next, y)
+  }
+
+  body_3 {
+    t = (s32[], f32[4,4]) parameter(0)
+    i = s32[] get-tuple-element(t), index=0
+    x = f32[4,4] get-tuple-element(t), index=1
+    one = s32[] constant(1)
+    next = s32[] add(i, one)
+    y = f32[4,4] fusion(x), kind=kLoop, calls=fused_mul_3
+    ROOT out = (s32[], f32[4,4]) tuple(next, y)
+  }
+
+  body_2 {
+    t = (s32[], f32[4,4]) parameter(0)
+    i = s32[] get-tuple-element(t), index=0
+    x = f32[4,4] get-tuple-element(t), index=1
+    one = s32[] constant(1)
+    next = s32[] add(i, one)
+    y = f32[4,4] fusion(x), kind=kLoop, calls=fused_add_2
+    ROOT out = (s32[], f32[4,4]) tuple(next, y)
+  }
+
+  cond {
+    t = (s32[], f32[4,4]) parameter(0)
+    i = s32[] get-tuple-element(t), index=0
+    lim = s32[] constant(4)
+    ROOT cmp = pred[] compare(i, lim), direction=LT
+  }
+
+  ENTRY e {
+    c0 = s32[] constant(0)
+    x = f32[4,4] parameter(0)
+    init = (s32[], f32[4,4]) tuple(c0, x)
+    w1 = (s32[], f32[4,4]) while(init), condition=cond, body=body_1
+    w3 = (s32[], f32[4,4]) while(w1), condition=cond, body=body_3
+    ROOT w2 = (s32[], f32[4,4]) while(w3), condition=cond, body=body_2
+  }
+  )";
+
+  // body_1 and body_2 have identical outer instructions and structurally
+  // identical fusion callees (fused_add_1 vs fused_add_2), separated by body_3
+  // which collides in canonical string (kOff) but has a distinct fusion callee
+  // (fused_mul_3). Both bucketed lookup and fusion equivalence must succeed.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(text));
+  HloComputationDeduplicator dedup(/*mark_fusion_duplications=*/false,
+                                   /*deduplicate_large_computations=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed, dedup.Run(module.get()));
+  EXPECT_TRUE(changed);
+  const HloInstruction* w2 = module->entry_computation()->root_instruction();
+  const HloInstruction* w3 = w2->operand(0);
+  const HloInstruction* w1 = w3->operand(0);
+  EXPECT_EQ(w1->while_body(), w2->while_body());
+  EXPECT_NE(w1->while_body(), w3->while_body());
+}
+
 }  // namespace
 }  //  namespace xla
