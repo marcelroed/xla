@@ -4949,3 +4949,59 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+cc_library(
+    name = "while_recurrence_fusion",
+    srcs = select({
+        "//xla/backends/gpu/codegen/triton:triton_enabled": ["while_recurrence_fusion.cc"],
+        "//conditions:default": ["while_recurrence_fusion_stub.cc"],
+    }),
+    hdrs = ["while_recurrence_fusion.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ] + select({
+        "//xla/backends/gpu/codegen/triton:triton_enabled": [
+            "//xla:comparison_util",
+            "//xla:literal",
+            "//xla:literal_util",
+            "//xla:shape_util",
+            "//xla:xla_data_proto_cc",
+            "//xla/backends/gpu/codegen/triton:while_recurrence_emitter",
+            "@com_google_absl//absl/algorithm:container",
+            "@com_google_absl//absl/container:flat_hash_map",
+            "@com_google_absl//absl/status",
+            "@com_google_absl//absl/status:status_macros",
+            "@com_google_absl//absl/types:span",
+        ],
+        "//conditions:default": [],
+    }),
+)
+
+xla_test(
+    name = "while_recurrence_fusion_test",
+    srcs = ["while_recurrence_fusion_test.cc"],
+    backends = [NVIDIA_GPU_ANY_BACKEND],
+    deps = [
+        ":while_recurrence_fusion",
+        "//xla:literal",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
+        "//xla/backends/gpu/tests:hlo_pjrt_gpu_test_base",
+        "//xla/hlo/evaluator:hlo_evaluator",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms:hlo_verifier",
+        "//xla/service:compiled_module",
+        "//xla/service:compiler",
+        "//xla/service:executable",
+        "//xla/service:gpu_topology",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/tests:literal_test_util",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
