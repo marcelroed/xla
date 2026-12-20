@@ -791,6 +791,66 @@ cc_library(
     ],
 )
 
+cc_library(
+    name = "unrolled_subgraph_outliner",
+    srcs = ["unrolled_subgraph_outliner.cc"],
+    hdrs = ["unrolled_subgraph_outliner.h"],
+    deps = [
+        ":call_inliner",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/hash",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "hlo_graph_analyzer",
+    srcs = ["hlo_graph_analyzer.cc"],
+    hdrs = ["hlo_graph_analyzer.h"],
+    deps = [
+        ":call_inliner",
+        ":unrolled_subgraph_outliner",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_cc_test(
+    name = "hlo_graph_analyzer_test",
+    srcs = ["hlo_graph_analyzer_test.cc"],
+    deps = [
+        ":hlo_graph_analyzer",
+        ":unrolled_subgraph_outliner",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/service:hlo_verifier",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 xla_cc_test(
     name = "hlo_module_splitter_test",
     srcs = ["hlo_module_splitter_test.cc"],
