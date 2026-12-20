@@ -539,11 +539,26 @@ absl::Status GpuHloCostAnalysis::HandleConcatenate(const HloInstruction* hlo) {
   // TODO(b/315776282): Model this more accurately once we can reason about
   // tiling patterns.
   int64_t dim = Cast<HloConcatenateInstruction>(hlo)->concatenate_dimension();
-  if (dim > 0 && hlo->operand(0)->shape().dimensions()[dim] % warp_size_ != 0) {
-    flop_per_element = 400;
+  if (dim == 0 ||
+      hlo->operand(0)->shape().dimensions()[dim] % warp_size_ == 0) {
+    current_properties_[kFlopsKey] =
+        flop_per_element * ShapeUtil::ElementsInRecursive(hlo->shape());
+    return absl::OkStatus();
   }
-  current_properties_[kFlopsKey] =
-      flop_per_element * ShapeUtil::ElementsInRecursive(hlo->shape());
+  // Only the operands whose extent does not fill whole warps are charged. A
+  // halo of a few rows in front of a tensor (the history of a causal stencil,
+  // say) would otherwise make the concat of the two as expensive as hundreds
+  // of elementwise instructions on the whole tensor, and the halo would never
+  // be fused: every user then reads a padded copy of the tensor from memory.
+  constexpr int64_t kDivergentFlopPerElement = 400;
+  int64_t flops = 0;
+  for (const HloInstruction* operand : hlo->operands()) {
+    const bool fills_warps =
+        operand->shape().dimensions()[dim] % warp_size_ == 0;
+    flops += (fills_warps ? flop_per_element : kDivergentFlopPerElement) *
+             ShapeUtil::ElementsInRecursive(operand->shape());
+  }
+  current_properties_[kFlopsKey] = flops;
   return absl::OkStatus();
 }
 

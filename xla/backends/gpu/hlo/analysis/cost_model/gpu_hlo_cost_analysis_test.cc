@@ -960,6 +960,42 @@ ENTRY entry_computation {
   EXPECT_EQ(wave64_analysis.flop_count(*fusion), 400 * kNumElements);
 }
 
+TEST_F(GpuHloCostAnalysisTest, ConcatenatePenaltyOnlyForOperandsOffWarps) {
+  // The history of the causal short convolution of ttt-v0 d512: three rows in
+  // front of the chunk. Only the three rows do not fill whole warps.
+  absl::string_view hlo_string = R"(
+HloModule m
+
+ENTRY entry_computation {
+  halo = bf16[4,3,512] parameter(0)
+  chunk = bf16[4,1024,512] parameter(1)
+  tail = bf16[4,401,512] parameter(2)
+  halo_first = bf16[4,1027,512] concatenate(halo, chunk), dimensions={1}
+  both_off = bf16[4,404,512] concatenate(halo, tail), dimensions={1}
+  halo_last = bf16[4,1027,512] concatenate(chunk, halo), dimensions={1}
+  ROOT tuple = (bf16[4,1027,512], bf16[4,404,512], bf16[4,1027,512]) tuple(halo_first, both_off, halo_last)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  HloComputation* entry = module->entry_computation();
+  const se::DeviceDescription device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  ASSERT_EQ(device.threads_per_warp(), 32);
+  GpuHloCostAnalysis analysis(options_, device);
+  ASSERT_OK(entry->Accept(&analysis));
+
+  constexpr int64_t kHaloElements = 4 * 3 * 512;
+  constexpr int64_t kChunkElements = 4 * 1024 * 512;
+  constexpr int64_t kTailElements = 4 * 401 * 512;
+  EXPECT_EQ(analysis.flop_count(*entry->GetInstructionWithName("halo_first")),
+            400 * kHaloElements + 6 * kChunkElements);
+  // Nothing changes if no operand fills whole warps,
+  EXPECT_EQ(analysis.flop_count(*entry->GetInstructionWithName("both_off")),
+            400 * (kHaloElements + kTailElements));
+  // or if the first operand does.
+  EXPECT_EQ(analysis.flop_count(*entry->GetInstructionWithName("halo_last")),
+            6 * (kHaloElements + kChunkElements));
+}
+
 TEST_F(GpuHloCostAnalysisTest,
        TritonCustomCallEscapedJsonBackendConfigMissingProperty) {
   absl::string_view hlo_string = R"(
