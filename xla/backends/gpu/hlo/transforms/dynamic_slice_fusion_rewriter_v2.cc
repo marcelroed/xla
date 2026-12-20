@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
+#include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -135,6 +136,138 @@ bool IsAlignedSlice(const HloInstruction* instr) {
 
   int64_t slice_bytes = ShapeUtil::ByteSizeOfElements(slice_shape);
   return slice_bytes % kXlaAllocatedBufferAlignBytes == 0;
+}
+
+// Kernel emitters use the buffer assignment of the outermost fusion. Inline
+// the index calculation into existing loop and reduction kernels instead of
+// nesting a kernel inside a dynamic-slice custom fusion.
+bool CanInlineSlice(const HloInstruction* user) {
+  const auto* fusion = DynCast<HloFusionInstruction>(user);
+  if (fusion == nullptr || !fusion->shape().IsArray() ||
+      fusion->has_sharding() || fusion->HasControlDependencies() ||
+      fusion->has_backend_config() ||
+      fusion->get_frontend_attribute(kOperandsMemorySpacesAttr).has_value() ||
+      !fusion->output_to_operand_aliasing().empty()) {
+    return false;
+  }
+  const HloInstruction* root = fusion->fused_expression_root();
+  return (fusion->fusion_kind() == HloInstruction::FusionKind::kLoop &&
+          root->IsElementwise()) ||
+         (fusion->fusion_kind() == HloInstruction::FusionKind::kInput &&
+          root->opcode() == HloOpcode::kReduce);
+}
+
+// A scan often records a value and also consumes it in the same iteration.
+// Give the producer a single output (the tape write) and let the other users
+// read the just-written window. DS(DUS(t, v, i), i) == v even if i clamps.
+// Run before matching heroes so matmuls can use the window directly on both
+// sides. Ordinary elementwise consumers absorb the read in priority fusion.
+absl::StatusOr<bool> ForwardTapeReads(HloComputation* computation) {
+  HloInstruction* root = computation->root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
+    return false;
+  }
+  bool changed = false;
+  for (int64_t i = 0; i < root->operand_count(); ++i) {
+    auto* dus =
+        DynCast<HloDynamicUpdateSliceInstruction>(root->mutable_operand(i));
+    if (!dus || dus->user_count() != 1 || dus->HasControlDependencies() ||
+        !HasDynamicSliceConfig(dus) || !IsAlignedSlice(dus)) {
+      continue;
+    }
+    HloInstruction* dest = dus->mutable_operand(0);
+    if (dest->opcode() != HloOpcode::kGetTupleElement ||
+        dest->operand(0)->opcode() != HloOpcode::kParameter ||
+        dest->tuple_index() != i || dest->user_count() != 1 ||
+        dest->HasControlDependencies()) {
+      continue;
+    }
+    // None of the other users can be a predecessor of the destination or
+    // offset. Accept a direct scan counter or its reverse, with no control
+    // edges. In particular, a data-dependent index could introduce a cycle.
+    auto is_leaf = [](const HloInstruction* value) {
+      return !value->HasControlDependencies() &&
+             (value->opcode() == HloOpcode::kConstant ||
+              (value->opcode() == HloOpcode::kGetTupleElement &&
+               value->operand(0)->opcode() == HloOpcode::kParameter));
+    };
+    if (!absl::c_all_of(dus->index_operands(), [&](const HloInstruction* idx) {
+          return is_leaf(idx) ||
+                 (idx->opcode() == HloOpcode::kSubtract &&
+                  !idx->HasControlDependencies() && is_leaf(idx->operand(0)) &&
+                  is_leaf(idx->operand(1)));
+        })) {
+      continue;
+    }
+    HloInstruction* write = dus;
+    HloInstruction* value = dus->mutable_operand(1);
+    while (value->opcode() == HloOpcode::kBitcast && value->user_count() == 1 &&
+           !value->HasControlDependencies()) {
+      write = value;
+      value = value->mutable_operand(0);
+    }
+    if (value->user_count() < 2 || value->HasControlDependencies()) {
+      continue;
+    }
+    bool matmul = value->opcode() == HloOpcode::kGetTupleElement &&
+                  value->tuple_index() == 0 &&
+                  IsNonFusedCublasLtMatmul(*value->operand(0));
+    if (!matmul &&
+        !HloPredicateIsOp<HloOpcode::kConvert, HloOpcode::kAdd,
+                          HloOpcode::kMultiply, HloOpcode::kSubtract>(value)) {
+      continue;
+    }
+    std::vector<HloInstruction*> readers;
+    for (HloInstruction* user : value->users()) {
+      if (user == write) {
+        continue;
+      }
+      const bool can_read =
+          user->opcode() == HloOpcode::kFusion
+              ? CanInlineSlice(user)
+              : user->IsElementwise() || IsNonFusedCublasLtMatmul(*user);
+      if (!can_read || user->HasControlDependencies()) {
+        readers.clear();
+        break;
+      }
+      readers.push_back(user);
+    }
+    if (readers.empty()) {
+      continue;
+    }
+
+    const Shape& window = dus->operand(1)->shape();
+    HloInstruction* read =
+        computation->AddInstruction(HloInstruction::CreateDynamicSlice(
+            window, dus, dus->index_operands(), window.dimensions()));
+    dus->operand(1)->SetupDerivedInstruction(read);
+    ABSL_ASSIGN_OR_RETURN(auto config, dus->backend_config<GpuBackendConfig>());
+    GpuBackendConfig read_config;
+    *read_config.mutable_dynamic_slice_config() = config.dynamic_slice_config();
+    ABSL_RETURN_IF_ERROR(read->set_backend_config(read_config));
+    if (write != dus) {
+      read = computation->AddInstruction(
+          HloInstruction::CreateBitcast(value->shape(), read));
+      value->SetupDerivedInstruction(read);
+    }
+    for (HloInstruction* user : readers) {
+      ABSL_RETURN_IF_ERROR(value->ReplaceUseWith(user, read));
+      if (auto* fusion = DynCast<HloFusionInstruction>(user)) {
+        if (read->opcode() == HloOpcode::kBitcast) {
+          fusion->FuseInstruction(read);
+        }
+        fusion->FuseInstruction(read->opcode() == HloOpcode::kBitcast
+                                    ? read->mutable_operand(0)
+                                    : read);
+      }
+    }
+    if (read->user_count() == 0) {
+      ABSL_RETURN_IF_ERROR(
+          computation->RemoveInstructionAndUnusedOperands(read));
+    }
+    changed = true;
+  }
+  return changed;
 }
 
 const HloInstruction* StripBitcasts(const HloInstruction* instr) {
@@ -794,6 +927,32 @@ std::optional<DynamicSliceFusionPlan> BuildFusionPlan(
 // Create fusion
 //===----------------------------------------------------------------------===//
 
+// GemmRewriter prefers C == D for an expendable matrix bias. When writing
+// directly to a tape, D is already fixed. Keeping that preference would
+// cause the thunk emitter to copy C into the tape before calling cuBLASLt.
+// The default matrix epilogue accepts separate C and D pointers.
+void UseSeparateMatmulDestination(HloInstruction* hero,
+                                  absl::Span<const SlicedResult> results) {
+  if (results.empty() || results.front().update_slice == nullptr ||
+      hero->operand_count() != 3 || !IsNonFusedCublasLtMatmul(*hero)) {
+    return;
+  }
+  auto* call = Cast<HloCustomCallInstruction>(hero);
+  const auto& aliases = call->output_to_operand_aliasing();
+  if (aliases.size() != 1 || aliases.front().second.first != 2 ||
+      !aliases.front().second.second.empty() ||
+      aliases.front().first !=
+          (hero->shape().IsTuple() ? ShapeIndex{0} : ShapeIndex{})) {
+    return;
+  }
+  // Keep the in-place contract for a read-modify-write of the same slice.
+  const HloInstruction* bias = StripBitcasts(hero->operand(2));
+  if (IsSlicingBoundary(bias)) {
+    return;
+  }
+  call->set_output_to_operand_aliasing({});
+}
+
 std::unique_ptr<HloComputation> CreateFusionBody(
     const DynamicSliceFusionPlan& plan,
     absl::Span<const SlicedResult> sliced_results, HloInstruction* hero) {
@@ -825,6 +984,8 @@ std::unique_ptr<HloComputation> CreateFusionBody(
     instr_mapping[instr] = builder.AddInstruction(
         instr->CloneWithNewOperands(instr->shape(), mapped_operands(instr)));
   }
+
+  UseSeparateMatmulDestination(instr_mapping.at(hero), sliced_results);
 
   // Build root tuple when there are multiple results (DUS and/or passthrough).
   if (sliced_results.size() > 1) {
@@ -1090,6 +1251,11 @@ absl::StatusOr<bool> DynamicSliceFusionRewriterV2::RunImpl(
   std::vector<HloComputation*> computations =
       module->MakeNonfusionComputations(execution_threads);
   for (HloComputation* computation : computations) {
+    if (options_.forward_tape_reads &&
+        !computation->caller_instructions(HloOpcode::kWhile).empty()) {
+      ABSL_ASSIGN_OR_RETURN(bool forwarded, ForwardTapeReads(computation));
+      changed |= forwarded;
+    }
     std::vector<HloInstruction*> heroes;
     for (HloInstruction* candidate : computation->instructions()) {
       if (!options_.predicate(candidate)) {

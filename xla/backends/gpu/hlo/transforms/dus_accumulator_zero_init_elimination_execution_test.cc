@@ -36,6 +36,63 @@ class DusAccumulatorZeroInitEliminationExecutionTest : public HloTestBase {
   }
 };
 
+// The matmul adds a matrix bias and has two users. Its destination must be
+// the tape window, while the negation must see the current iteration's value.
+TEST_F(DusAccumulatorZeroInitEliminationExecutionTest, BatchedMatmulTape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule scan_matmul
+    body {
+      p = (s32[], f32[4,2,16,32], f32[4,2,16,32], f32[2,32,32], f32[2,16,32]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      tape = f32[4,2,16,32] get-tuple-element(p), index=1
+      a = f32[4,2,16,32] get-tuple-element(p), index=2
+      b = f32[2,32,32] get-tuple-element(p), index=3
+      c = f32[2,16,32] get-tuple-element(p), index=4
+      z = s32[] constant(0)
+      last = s32[] constant(3)
+      j = s32[] subtract(last, i)
+      ds = f32[1,2,16,32] dynamic-slice(a, j, z, z, z), dynamic_slice_sizes={1,2,16,32}
+      x = f32[2,16,32] reshape(ds)
+      product = f32[2,16,32] dot(x, b), lhs_batch_dims={0}, rhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_contracting_dims={1}
+      y = f32[2,16,32] add(product, c)
+      update = f32[1,2,16,32] reshape(y)
+      dus = f32[4,2,16,32] dynamic-update-slice(tape, update, j, z, z, z)
+      neg = f32[2,16,32] negate(y)
+      one = s32[] constant(1)
+      next = s32[] add(i, one)
+      ROOT result = (s32[], f32[4,2,16,32], f32[4,2,16,32], f32[2,32,32], f32[2,16,32]) tuple(next, dus, a, b, neg)
+    }
+    cond {
+      p = (s32[], f32[4,2,16,32], f32[4,2,16,32], f32[2,32,32], f32[2,16,32]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(4)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+    ENTRY main {
+      i = s32[] constant(0)
+      z = f32[] constant(0)
+      tape = f32[4,2,16,32] broadcast(z), dimensions={}
+      a = f32[4,2,16,32] parameter(0)
+      b = f32[2,32,32] parameter(1)
+      c = f32[2,16,32] parameter(2)
+      init = (s32[], f32[4,2,16,32], f32[4,2,16,32], f32[2,32,32], f32[2,16,32]) tuple(i, tape, a, b, c)
+      loop = (s32[], f32[4,2,16,32], f32[4,2,16,32], f32[2,32,32], f32[2,16,32]) while(init), condition=cond, body=body
+      ROOT result = f32[4,2,16,32] get-tuple-element(loop), index=1
+    }
+  )hlo";
+  auto config = [&](bool enable) {
+    HloModuleConfig config = ConfigWithFlag(enable);
+    DebugOptions opts = config.debug_options();
+    opts.set_xla_gpu_autotune_level(0);
+    opts.set_xla_gpu_enable_dynamic_slice_fusion(enable);
+    opts.set_xla_gpu_experimental_dynamic_slice_fusion_verify_offsets(enable);
+    config.set_debug_options(opts);
+    return config;
+  };
+  EXPECT_TRUE(RunAndCompareTwoModules(kHlo, kHlo, config(false), config(true),
+                                      ErrorSpec(0.0, 0.0)));
+}
+
 // Single-slot raw-DUS scan: trip count == accumulator slot count, so every
 // slot gets written by the body. Eliminating the broadcast(0) init must not
 // change the observable output.

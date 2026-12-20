@@ -2092,6 +2092,7 @@ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
 
   if (opts.xla_gpu_enable_dynamic_slice_fusion()) {
     DynamicSliceFusionRewriterV2::Options opts;
+    opts.forward_tape_reads = ReadFastAutotuneEnabled();
     opts.predicate = [platform_id](const HloInstruction* instr) {
       return IsNonFusedCublasLtMatmul(*instr) ||
              IsFfiCustomCall(instr, platform_id);
