@@ -3259,6 +3259,13 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     }
     if (module->config().num_partitions() == 1 &&
         module->config().replica_count() == 1) {
+      AllReduceSimplifier all_reduce_simplifier;
+      ABSL_ASSIGN_OR_RETURN(bool simplified_all_reduce,
+                            all_reduce_simplifier.Run(module.get()));
+      if (simplified_all_reduce) {
+        HloDCE all_reduce_dce;
+        ABSL_RETURN_IF_ERROR(all_reduce_dce.Run(module.get()).status());
+      }
       for (HloComputation* comp : module->computations()) {
         for (HloInstruction* inst : comp->instructions()) {
           if (inst->has_sharding()) {

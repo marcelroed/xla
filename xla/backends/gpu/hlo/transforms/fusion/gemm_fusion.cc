@@ -280,7 +280,9 @@ bool IsSmallLoopGemmWithConvert(const HloInstruction& dot) {
 bool ShouldPreferCublasLtForDot(
     const HloInstruction& instr,
     const se::DeviceDescription& device_description) {
-  if (!FastAutotuneEnabled() || instr.opcode() != HloOpcode::kDot) {
+  if (!FastAutotuneEnabled() ||
+      EnvVarIsOne("XLA_DISABLE_PREFER_CUBLASLT_FOR_DOT") ||
+      instr.opcode() != HloOpcode::kDot) {
     return false;
   }
   const auto* cuda_cc =
