@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/core/autotuner/config_assigner.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +28,8 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/log/vlog_is_on.h"
@@ -51,6 +55,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/autotuner/codegen_orchestrator.h"
 #include "xla/core/autotuner/hlo_extractor.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -148,6 +153,203 @@ bool SameConfig(const ConfigAssigner::Config& lhs,
          lhs.backend_config != nullptr && rhs.backend_config != nullptr &&
          tsl::protobuf::util::MessageDifferencer::Equals(*lhs.backend_config,
                                                          *rhs.backend_config);
+}
+
+ConfigAssigner::Config CloneConfig(const ConfigAssigner::Config& config) {
+  return ConfigAssigner::Config{
+      config.codegen_backend,
+      std::make_unique<BackendConfig>(*config.backend_config)};
+}
+
+int64_t ClampToPowerOfTwoInRange(int64_t val, int64_t lo, int64_t hi) {
+  int64_t clamped = std::clamp(val, lo, hi);
+  int64_t p = 1;
+  while (p * 2 <= clamped) {
+    p *= 2;
+  }
+  return std::max(p, lo);
+}
+
+bool IsBlasLtBackend(autotuner::Backend backend) {
+  return backend == autotuner::Backend::CUBLASLT ||
+         backend == autotuner::Backend::CUBLASLT_FISSION ||
+         backend == autotuner::Backend::HIPBLASLT ||
+         backend == autotuner::Backend::HIPBLASLT_FISSION;
+}
+
+struct TierBCandidates {
+  std::vector<ConfigAssigner::Config> candidates;
+  // True when candidates[0] is already validated verbatim by the backend's
+  // GetSupportedConfigs (standalone CUBLASLT rank-0 or a TRITON config already
+  // present in GetSupportedConfigs), allowing Phase 2 to skip a redundant
+  // Compile verification.
+  bool skip_compile_verification = false;
+};
+
+TierBCandidates BuildTierBCandidates(
+    const HloInstruction* instr, const ConfigAssigner::Config& bucket_winner) {
+  TierBCandidates result;
+  if (bucket_winner.codegen_backend == nullptr ||
+      bucket_winner.backend_config == nullptr) {
+    return result;
+  }
+
+  const autotuner::Backend winner_backend =
+      bucket_winner.codegen_backend->backend();
+
+  // CRITICAL CORRECTNESS GUARD: NEVER copy a GemmKey (algorithm_proto /
+  // workspace_size) across different (B, M, N, K) shapes. When the bucket
+  // winner is cuBLASLt / hipBLASLt (standalone or fission), share ONLY the
+  // winning backend preference and query that backend's rank-0 heuristic
+  // config specifically for `instr` (0 Triton compiles).
+  if (IsBlasLtBackend(winner_backend)) {
+    absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
+        per_backend_configs =
+            bucket_winner.codegen_backend->GetSupportedConfigs(*instr);
+    if (!per_backend_configs.ok() || per_backend_configs->empty() ||
+        (*per_backend_configs)[0] == nullptr) {
+      return result;
+    }
+    result.candidates.push_back(ConfigAssigner::Config{
+        bucket_winner.codegen_backend, std::move((*per_backend_configs)[0])});
+    // Standalone CUBLASLT rank-0 heuristic config is already validated by
+    // GetSupportedConfigs (BlasLt::MatmulPlan::GetAlgorithms). When
+    // FastAutotuneEnabled() is active, CUBLASLT_FISSION rank-0 is likewise
+    // validated by FissionBackend::GetSupportedConfigs (GemmRewriter +
+    // BlasLt::MatmulPlan::GetAlgorithms on single-dot fusions), so skip the
+    // redundant Phase-2 Compile verification.
+    if ((winner_backend == autotuner::Backend::CUBLASLT ||
+         (FastAutotuneEnabled() &&
+          winner_backend == autotuner::Backend::CUBLASLT_FISSION)) &&
+        result.candidates[0].backend_config != nullptr &&
+        result.candidates[0].backend_config->has_gemm()) {
+      result.skip_compile_verification = true;
+    }
+    return result;
+  }
+
+  if (winner_backend == autotuner::Backend::TRITON &&
+      bucket_winner.backend_config->has_triton()) {
+    absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
+        per_backend_configs =
+            bucket_winner.codegen_backend->GetSupportedConfigs(*instr);
+    if (!per_backend_configs.ok() || per_backend_configs->empty()) {
+      return result;
+    }
+
+    const AutotuneResult::TritonGemmKey& w =
+        bucket_winner.backend_config->triton();
+    int64_t min_m = std::numeric_limits<int64_t>::max();
+    int64_t max_m = 0;
+    int64_t min_n = std::numeric_limits<int64_t>::max();
+    int64_t max_n = 0;
+    int64_t min_k = std::numeric_limits<int64_t>::max();
+    int64_t max_k = 0;
+    bool any_tma = false;
+    bool any_ws = false;
+
+    std::optional<size_t> closest_idx;
+    double best_dist = std::numeric_limits<double>::infinity();
+    auto log2_dist = [](int64_t a, int64_t b) -> double {
+      if (a <= 0 || b <= 0) {
+        return 10.0;
+      }
+      return std::abs(std::log2(static_cast<double>(a)) -
+                      std::log2(static_cast<double>(b)));
+    };
+
+    for (size_t idx = 0; idx < per_backend_configs->size(); ++idx) {
+      if ((*per_backend_configs)[idx] == nullptr ||
+          !(*per_backend_configs)[idx]->has_triton()) {
+        continue;
+      }
+      const AutotuneResult::TritonGemmKey& c =
+          (*per_backend_configs)[idx]->triton();
+      // If the bucket winner's config is already verbatim in
+      // GetSupportedConfigs, apply directly without a Phase-2 Compile check.
+      if (tsl::protobuf::util::MessageDifferencer::Equals(c, w)) {
+        result.candidates.push_back(ConfigAssigner::Config{
+            bucket_winner.codegen_backend,
+            std::move((*per_backend_configs)[idx])});
+        result.skip_compile_verification = FastAutotuneEnabled();
+        return result;
+      }
+      min_m = std::min(min_m, c.block_m());
+      max_m = std::max(max_m, c.block_m());
+      min_n = std::min(min_n, c.block_n());
+      max_n = std::max(max_n, c.block_n());
+      min_k = std::min(min_k, c.block_k());
+      max_k = std::max(max_k, c.block_k());
+      any_tma = any_tma || c.is_tma_allowed();
+      any_ws = any_ws || c.is_warp_specialization_allowed();
+
+      const double dist =
+          2.0 * log2_dist(c.block_m(), w.block_m()) +
+          2.0 * log2_dist(c.block_n(), w.block_n()) +
+          2.0 * log2_dist(c.block_k(), w.block_k()) +
+          1.0 * log2_dist(c.num_warps(), w.num_warps()) +
+          0.5 * static_cast<double>(std::abs(c.num_stages() - w.num_stages())) +
+          (c.is_tma_allowed() != w.is_tma_allowed() ? 0.5 : 0.0);
+      if (dist < best_dist) {
+        best_dist = dist;
+        closest_idx = idx;
+      }
+    }
+
+    if (!closest_idx.has_value()) {
+      return result;
+    }
+
+    if (min_m <= max_m && min_n <= max_n && min_k <= max_k) {
+      auto clamped_bc = std::make_unique<BackendConfig>();
+      AutotuneResult::TritonGemmKey* clamped = clamped_bc->mutable_triton();
+      *clamped = w;
+      clamped->set_block_m(ClampToPowerOfTwoInRange(w.block_m(), min_m, max_m));
+      clamped->set_block_n(ClampToPowerOfTwoInRange(w.block_n(), min_n, max_n));
+      clamped->set_block_k(ClampToPowerOfTwoInRange(w.block_k(), min_k, max_k));
+      if (!any_tma) {
+        clamped->set_is_tma_allowed(false);
+      }
+      if (!any_ws) {
+        clamped->set_is_warp_specialization_allowed(false);
+      }
+      // If clamping produces a config already verbatim in GetSupportedConfigs,
+      // apply directly without a Phase-2 Compile check.
+      for (size_t idx = 0; idx < per_backend_configs->size(); ++idx) {
+        if ((*per_backend_configs)[idx] != nullptr &&
+            (*per_backend_configs)[idx]->has_triton() &&
+            tsl::protobuf::util::MessageDifferencer::Equals(
+                (*per_backend_configs)[idx]->triton(), *clamped)) {
+          result.candidates.push_back(ConfigAssigner::Config{
+              bucket_winner.codegen_backend,
+              std::move((*per_backend_configs)[idx])});
+          result.skip_compile_verification = FastAutotuneEnabled();
+          return result;
+        }
+      }
+      if (!FastAutotuneEnabled()) {
+        result.candidates.push_back(ConfigAssigner::Config{
+            bucket_winner.codegen_backend, std::move(clamped_bc)});
+      }
+    }
+
+    ConfigAssigner::Config closest{
+        bucket_winner.codegen_backend,
+        std::move((*per_backend_configs)[*closest_idx])};
+    if (result.candidates.empty() ||
+        !SameConfig(result.candidates[0], closest)) {
+      result.candidates.push_back(std::move(closest));
+    }
+    // When FastAutotuneEnabled() is active, `closest` is already validated by
+    // TritonBackend::GetSupportedConfigs (SMEM-filtered and cost-model-ranked
+    // for `instr`), so apply it directly without a Phase-2 Triton compile.
+    if (FastAutotuneEnabled() && result.candidates.size() == 1) {
+      result.skip_compile_verification = true;
+    }
+    return result;
+  }
+
+  return result;
 }
 
 }  // namespace
@@ -385,6 +587,22 @@ ConfigAssigner::GetConfigUsingEstimations(const HloInstruction* instr) {
     return std::nullopt;
   }
 
+  // Under fast autotune, BLOCK_LEVEL_EMITTER estimated configs are already
+  // validated for tiling/SMEM legality by the backend and cost model; return
+  // the top-ranked config directly instead of compiling & discarding every
+  // candidate before cuDNN autotuning can even begin.
+  if (FastAutotuneEnabled() && !options_.compile_all_supported_configs &&
+      configs->front().codegen_backend->backend() ==
+          autotuner::Backend::BLOCK_LEVEL_EMITTER) {
+    Config top_config = std::move(configs->front());
+    if (options_.allow_autotuning) {
+      if (absl::Status s = Insert(instr, top_config); !s.ok()) {
+        return tsl::Future<std::optional<Config>>(std::move(s));
+      }
+    }
+    return std::optional<Config>(std::move(top_config));
+  }
+
   // Compile on the thread pool so that instructions compile in parallel.
   // With compile_all_supported_configs, GetFirstCompilableConfig awaits the
   // thread pool itself, which must not be done from a pool thread.
@@ -584,8 +802,9 @@ absl::Status ConfigAssigner::Insert(const HloInstruction* instr,
 absl::StatusOr<std::vector<ConfigAssigner::Config>>
 ConfigAssigner::GetConfigsForAll(
     const std::vector<InstructionGroup>& instruction_groups) {
+  const size_t num_groups = instruction_groups.size();
   std::vector<tsl::Future<std::optional<Config>>> non_tuned_configs;
-  non_tuned_configs.reserve(instruction_groups.size());
+  non_tuned_configs.reserve(num_groups);
   for (const InstructionGroup& instr_group : instruction_groups) {
     const HloInstruction* instr = instr_group[0];
     // First we attempt to get a forced or cached config.
@@ -603,46 +822,253 @@ ConfigAssigner::GetConfigsForAll(
     non_tuned_configs.push_back(GetConfigUsingEstimations(instr));
   }
 
-  std::vector<tsl::Future<Config>> future_configs;
-  future_configs.reserve(instruction_groups.size());
-  for (int i = 0; i < instruction_groups.size(); i++) {
-    // Try to use a non-tuned config (or its error) if available.
+  // Fixed-size result vector so pointers to resolved Configs remain stable
+  // across phases.
+  std::vector<std::optional<absl::StatusOr<Config>>> resolved(num_groups);
+  std::vector<size_t> unresolved_indices;
+  for (size_t i = 0; i < num_groups; ++i) {
     absl::StatusOr<std::optional<Config>> config =
         std::move(non_tuned_configs[i]).Await();
     if (!config.ok()) {
-      future_configs.push_back(config.status());
+      resolved[i].emplace(config.status());
       continue;
     }
     if (config->has_value()) {
-      future_configs.push_back(std::move(**config));
+      resolved[i].emplace(std::move(**config));
       continue;
     }
-
-    // We need to tune the config or use a fallback if tuning is disabled.
-    // Fallback config is the first compilable or default.
-    // Tuning can happen on the thread pool but must be started from this thread
-    // because some backends' GetSupportedConfigs are not thread-safe.
-    const HloInstruction* instr = instruction_groups[i][0];
-    future_configs.push_back(GetTunedOrFallbackConfig(instr));
+    unresolved_indices.push_back(i);
   }
 
-  std::vector<absl::StatusOr<Config>> status_or_configs;
-  status_or_configs.reserve(instruction_groups.size());
+  if (!unresolved_indices.empty()) {
+    if (!options_.allow_autotuning || !options_.similarity_key_fn) {
+      std::vector<std::pair<size_t, tsl::Future<Config>>> future_configs;
+      future_configs.reserve(unresolved_indices.size());
+      for (size_t i : unresolved_indices) {
+        // Tuning can happen on the thread pool but must be started from this
+        // thread because some backends' GetSupportedConfigs are not
+        // thread-safe.
+        future_configs.push_back(
+            {i, GetTunedOrFallbackConfig(instruction_groups[i][0])});
+      }
+      for (auto& [i, future] : future_configs) {
+        resolved[i].emplace(std::move(future).Await());
+      }
+    } else {
+      // Cross-kernel autotuning config sharing (Tier A exact + Tier B bucket).
+      std::vector<std::optional<SimilarityInfo>> sim_infos(num_groups);
+      for (size_t i = 0; i < num_groups; ++i) {
+        sim_infos[i] = options_.similarity_key_fn(*instruction_groups[i][0]);
+      }
+
+      absl::flat_hash_map<std::string, const Config*> exact_winners;
+      absl::flat_hash_map<std::string, const Config*> bucket_winners;
+      absl::flat_hash_set<std::string> claimed_exact;
+      absl::flat_hash_set<std::string> claimed_bucket;
+
+      // Seed winners from already-cached / estimated configs.
+      for (size_t i = 0; i < num_groups; ++i) {
+        if (!resolved[i].has_value() || !resolved[i]->ok() ||
+            !sim_infos[i].has_value()) {
+          continue;
+        }
+        const Config* cfg_ptr = &(**resolved[i]);
+        if (!sim_infos[i]->exact_key.empty()) {
+          exact_winners.try_emplace(sim_infos[i]->exact_key, cfg_ptr);
+          claimed_exact.insert(sim_infos[i]->exact_key);
+        }
+        if (!sim_infos[i]->bucket_key.empty()) {
+          bucket_winners.try_emplace(sim_infos[i]->bucket_key, cfg_ptr);
+          claimed_bucket.insert(sim_infos[i]->bucket_key);
+        }
+      }
+
+      std::vector<size_t> phase1_indices;
+      std::vector<size_t> tier_b_followers;
+      std::vector<size_t> tier_a_followers;
+      for (size_t i : unresolved_indices) {
+        const std::optional<SimilarityInfo>& sim = sim_infos[i];
+        if (!sim.has_value() ||
+            (sim->exact_key.empty() && sim->bucket_key.empty())) {
+          phase1_indices.push_back(i);
+        } else if (!sim->exact_key.empty() &&
+                   claimed_exact.contains(sim->exact_key)) {
+          tier_a_followers.push_back(i);
+        } else if (!sim->bucket_key.empty() &&
+                   claimed_bucket.contains(sim->bucket_key)) {
+          tier_b_followers.push_back(i);
+          if (!sim->exact_key.empty()) {
+            claimed_exact.insert(sim->exact_key);
+          }
+        } else {
+          phase1_indices.push_back(i);
+          if (!sim->exact_key.empty()) {
+            claimed_exact.insert(sim->exact_key);
+          }
+          if (!sim->bucket_key.empty()) {
+            claimed_bucket.insert(sim->bucket_key);
+          }
+        }
+      }
+
+      // Phase 1: Tune unbucketed instructions and 1 representative per bucket.
+      std::vector<std::pair<size_t, tsl::Future<Config>>> phase1_futures;
+      phase1_futures.reserve(phase1_indices.size());
+      for (size_t i : phase1_indices) {
+        phase1_futures.push_back(
+            {i, GetTunedOrFallbackConfig(instruction_groups[i][0])});
+      }
+      for (auto& [i, future] : phase1_futures) {
+        resolved[i].emplace(std::move(future).Await());
+        if (resolved[i]->ok() && sim_infos[i].has_value()) {
+          const Config* cfg_ptr = &(**resolved[i]);
+          if (!sim_infos[i]->exact_key.empty()) {
+            exact_winners.try_emplace(sim_infos[i]->exact_key, cfg_ptr);
+          }
+          if (!sim_infos[i]->bucket_key.empty()) {
+            bucket_winners.try_emplace(sim_infos[i]->bucket_key, cfg_ptr);
+          }
+        }
+      }
+
+      // Only Triton supports concurrent candidate selection. Compile the
+      // other backends' candidates on workers after selecting them here.
+      tsl::Executor* executor = thread_pool_ != nullptr
+                                    ? thread_pool_->AsExecutor()
+                                    : &tsl::InlineExecutor::Instance();
+      std::vector<std::pair<size_t, tsl::Future<Config>>> tier_b_futures;
+      std::vector<size_t> fallback_indices;
+      auto verify = [this](const HloInstruction* instr,
+                           TierBCandidates choices) -> absl::StatusOr<Config> {
+        if (choices.skip_compile_verification &&
+            choices.candidates.size() == 1) {
+          return std::move(choices.candidates.front());
+        }
+        for (Config& candidate : choices.candidates) {
+          if (orchestrator_->Compile(*instr, candidate).ok()) {
+            return std::move(candidate);
+          }
+        }
+        return absl::NotFoundError("No usable shared config.");
+      };
+      auto save_shared_config = [&](size_t i, Config config) {
+        absl::Status status = Insert(instruction_groups[i][0], config);
+        if (!status.ok()) {
+          resolved[i].emplace(status);
+          return;
+        }
+        resolved[i].emplace(std::move(config));
+        if (!sim_infos[i]->exact_key.empty()) {
+          exact_winners.try_emplace(sim_infos[i]->exact_key, &(**resolved[i]));
+        }
+      };
+      for (size_t i : tier_b_followers) {
+        const HloInstruction* instr = instruction_groups[i][0];
+        auto it = bucket_winners.find(sim_infos[i]->bucket_key);
+        if (it == bucket_winners.end()) {
+          fallback_indices.push_back(i);
+          continue;
+        }
+        const Config* winner = it->second;
+        if (FastAutotuneEnabled() && thread_pool_ != nullptr &&
+            winner->codegen_backend != nullptr &&
+            winner->codegen_backend->backend() == autotuner::Backend::TRITON) {
+          tier_b_futures.emplace_back(
+              i, tsl::MakeFutureOn(*executor, [this, instr, winner, verify] {
+                return verify(instr, BuildTierBCandidates(instr, *winner));
+              }));
+          continue;
+        }
+        TierBCandidates choices = BuildTierBCandidates(instr, *winner);
+        if (choices.candidates.empty()) {
+          fallback_indices.push_back(i);
+        } else if (choices.skip_compile_verification &&
+                   choices.candidates.size() == 1) {
+          save_shared_config(i, std::move(choices.candidates.front()));
+        } else {
+          tier_b_futures.emplace_back(
+              i, tsl::MakeFutureOn(
+                     *executor,
+                     [instr, verify, choices = std::move(choices)]() mutable {
+                       return verify(instr, std::move(choices));
+                     }));
+        }
+      }
+      for (auto& [i, future] : tier_b_futures) {
+        absl::StatusOr<Config> cfg = std::move(future).Await();
+        if (cfg.ok()) {
+          save_shared_config(i, std::move(*cfg));
+        } else {
+          fallback_indices.push_back(i);
+        }
+      }
+
+      // Phase 3: Normal tuning fallback for any Tier B sibling that could not
+      // derive or compile a shared config.
+      if (!fallback_indices.empty()) {
+        std::vector<std::pair<size_t, tsl::Future<Config>>> fallback_futures;
+        fallback_futures.reserve(fallback_indices.size());
+        for (size_t i : fallback_indices) {
+          fallback_futures.push_back(
+              {i, GetTunedOrFallbackConfig(instruction_groups[i][0])});
+        }
+        for (auto& [i, future] : fallback_futures) {
+          resolved[i].emplace(std::move(future).Await());
+          if (resolved[i]->ok() && sim_infos[i].has_value() &&
+              !sim_infos[i]->exact_key.empty()) {
+            exact_winners.try_emplace(sim_infos[i]->exact_key,
+                                      &(**resolved[i]));
+          }
+        }
+      }
+
+      // Phase 4: Resolve Tier A exact siblings (0 compiles, 0 profiling).
+      std::vector<size_t> tier_a_fallback_indices;
+      for (size_t i : tier_a_followers) {
+        auto it = exact_winners.find(sim_infos[i]->exact_key);
+        if (it == exact_winners.end()) {
+          tier_a_fallback_indices.push_back(i);
+          continue;
+        }
+        Config cloned = CloneConfig(*it->second);
+        VLOG(1) << "Tier-A exact config reused for "
+                << instruction_groups[i][0]->name() << ": "
+                << cloned.ToString();
+        absl::Status insert_status = Insert(instruction_groups[i][0], cloned);
+        if (!insert_status.ok()) {
+          resolved[i].emplace(insert_status);
+        } else {
+          resolved[i].emplace(std::move(cloned));
+        }
+      }
+      if (!tier_a_fallback_indices.empty()) {
+        std::vector<std::pair<size_t, tsl::Future<Config>>> fallback_futures;
+        fallback_futures.reserve(tier_a_fallback_indices.size());
+        for (size_t i : tier_a_fallback_indices) {
+          fallback_futures.push_back(
+              {i, GetTunedOrFallbackConfig(instruction_groups[i][0])});
+        }
+        for (auto& [i, future] : fallback_futures) {
+          resolved[i].emplace(std::move(future).Await());
+        }
+      }
+    }
+  }
+
   absl::Status combined_status = absl::OkStatus();
   int num_failures = 0;
-  for (int i = 0; i < instruction_groups.size(); i++) {
-    absl::StatusOr<Config> config_or = std::move(future_configs[i]).Await();
-    combined_status.Update(config_or.status());
-    if (!config_or.ok()) {
+  for (size_t i = 0; i < num_groups; ++i) {
+    CHECK(resolved[i].has_value());
+    combined_status.Update(resolved[i]->status());
+    if (!resolved[i]->ok()) {
       LOG(ERROR)
           << "Could not get config for HLO: "
           << instruction_groups[i][0]->ToString(
                  HloPrintOptions().set_print_subcomputation_mode(
                      HloPrintOptions::PrintSubcomputationMode::kFullBodies))
-          << ". Status: " << config_or.status();
+          << ". Status: " << resolved[i]->status();
       num_failures++;
     }
-    status_or_configs.push_back(std::move(config_or));
   }
 
   if (!combined_status.ok() && num_failures > 1) {
@@ -650,16 +1076,17 @@ ConfigAssigner::GetConfigsForAll(
         combined_status,
         absl::StrCat(
             "Failed to get configs for: ", num_failures, " out of ",
-            instruction_groups.size(),
+            num_groups,
             " instructions. See logs for all failures. Example failure: \n",
             combined_status.message()));
   }
   ABSL_RETURN_IF_ERROR(combined_status);
 
   std::vector<Config> configs;
-  for (auto& config_or : status_or_configs) {
-    if (config_or.ok()) {
-      configs.push_back(std::move(*config_or));
+  configs.reserve(num_groups);
+  for (auto& config_or : resolved) {
+    if (config_or->ok()) {
+      configs.push_back(std::move(**config_or));
     }
   }
   return configs;

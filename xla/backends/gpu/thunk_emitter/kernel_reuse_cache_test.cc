@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.pb.h"
+#include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/tsl/concurrency/future.h"
@@ -38,6 +39,59 @@ namespace xla::gpu {
 namespace {
 
 using KernelReuseTest = ::testing::Test;
+
+TEST_F(KernelReuseTest, ShareCompatibleInFlightAndCompletedKernels) {
+  InMemoryKernelCache cache;
+  auto args = [](int64_t alignment) {
+    return emitters::KernelArguments{{emitters::KernelArgument(
+        {}, emitters::KernelArgument::UnmanagedOptions{
+                .alignment = alignment, .written = false, .aliased = false})}};
+  };
+  auto fingerprint = [](const emitters::KernelArguments& args) {
+    return "(" + emitters::GetArgumentFingerprint(args.args()) + ")";
+  };
+  const auto source = args(32);
+  const auto fp = fingerprint(source);
+  auto [promise, future] = tsl::MakePromise<KernelReuseCache::Entry>();
+  auto registration = cache.LookupOrRegisterInFlight("gpu", fp, source, future);
+  ASSERT_NE(registration.reservation_id, 0);
+  auto probe = [&](int64_t alignment) {
+    auto request = args(alignment);
+    return cache.LookupOrRegisterInFlight("gpu", fingerprint(request), request)
+        .existing;
+  };
+  auto pending = probe(256);
+  ASSERT_TRUE(pending.has_value());
+  EXPECT_FALSE(pending->IsReady());
+  EXPECT_FALSE(probe(16));
+  EXPECT_FALSE(probe(48));
+  EXPECT_FALSE(cache.LookupOrRegisterInFlight("other", fp, source).existing);
+
+  KernelReuseCache::Entry entry{"kernel"};
+  entry.binary = std::make_shared<const std::vector<uint8_t>>(1, 42);
+  cache.CompleteInFlight(registration.reservation_id, "gpu", fp, entry);
+  promise.Set(entry);
+  EXPECT_OK(pending->Await());
+  for (int64_t alignment : {32, 256}) {
+    auto cached = probe(alignment);
+    ASSERT_TRUE(cached.has_value());
+    ASSERT_OK_AND_ASSIGN(const auto& result, cached->Await());
+    EXPECT_EQ(result.binary, entry.binary);
+  }
+  EXPECT_FALSE(probe(48));
+}
+
+TEST_F(KernelReuseTest, FailedCompilationCanBeRetried) {
+  InMemoryKernelCache cache;
+  const emitters::KernelArguments args{{}};
+  auto [promise, future] = tsl::MakePromise<KernelReuseCache::Entry>();
+  auto first = cache.LookupOrRegisterInFlight("gpu", "key", args, future);
+  ASSERT_NE(first.reservation_id, 0);
+  auto failure = absl::InternalError("compilation failed");
+  cache.CompleteInFlight(first.reservation_id, "gpu", "key", failure);
+  promise.Set(failure);
+  EXPECT_FALSE(cache.LookupOrRegisterInFlight("gpu", "key", args).existing);
+}
 
 TEST_F(KernelReuseTest, ExportAndLoadWork) {
   KernelReuseCache cache;

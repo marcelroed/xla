@@ -83,15 +83,23 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "buffer_access_tracker",
+    hdrs = ["buffer_access_tracker.h"],
+)
+
+cc_library(
     name = "execution_graph",
     srcs = ["execution_graph.cc"],
     hdrs = ["execution_graph.h"],
     deps = [
+        ":buffer_access_tracker",
         ":buffer_use",
         ":resource_use",
         "//xla:util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:btree",
+        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",

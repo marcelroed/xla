@@ -170,6 +170,7 @@ limitations under the License.
 #include "xla/comparison_util.h"
 #include "xla/core/host_offloading/host_offloading_executable.pb.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/fast_autotune.h"
 #include "xla/ffi/attribute_map.h"
 #include "xla/ffi/attributes.h"
 #include "xla/future.h"
@@ -222,6 +223,18 @@ namespace xla::gpu {
 namespace {
 
 using ::xla::xtile::BlockLevelParameters;
+
+// Constructs ThunkInfo without calling `instr->backend_config<GpuBackendConfig>()`
+// (which `Thunk::ThunkInfo::WithProfileAnnotation` parses and discards).
+Thunk::ThunkInfo MakeThunkInfo(const HloInstruction* instr, ThunkId thunk_id) {
+  if (!ReadFastAutotuneEnabled()) {
+    return Thunk::ThunkInfo::WithProfileAnnotation(instr, thunk_id);
+  }
+  Thunk::ThunkInfo thunk_info;
+  thunk_info.profile_annotation = std::string(instr->name());
+  thunk_info.thunk_id = thunk_id;
+  return thunk_info;
+}
 
 void AppendGlobalConstant(llvm::Module* module, int64_t num_elements,
                           int64_t bytes_per_element,
@@ -619,11 +632,8 @@ ThunkSequence FlattenThunkSequence(std::vector<ThunkSequence>&& sequences) {
   return result;
 }
 
-absl::StatusOr<std::string> CanonicalGemmHlo(
-    const HloCustomCallInstruction* instr) {
-  ABSL_ASSIGN_OR_RETURN(auto gpu_config,
-                        instr->backend_config<GpuBackendConfig>());
-
+std::string CanonicalGemmHloWithConfig(const HloCustomCallInstruction* instr,
+                                       GpuBackendConfig gpu_config) {
   auto* gemm_config = gpu_config.has_grouped_gemm_backend_config()
                           ? gpu_config.mutable_grouped_gemm_backend_config()
                                 ->mutable_gemm_backend_config()
@@ -637,6 +647,171 @@ absl::StatusOr<std::string> CanonicalGemmHlo(
          BackendConfigWrapper(gpu_config).GetRawString();
 }
 
+bool CanCacheCublasLtMatmul(const HloCustomCallInstruction* instr) {
+  return !instr->has_frontend_attributes() && !instr->layout_constrained() &&
+         instr->called_computations().empty() &&
+         instr->output_to_operand_aliasing().empty() &&
+         instr->custom_call_schedule() == CustomCallSchedule::SCHEDULE_NONE &&
+         instr->api_version() == CustomCallApiVersion::API_VERSION_ORIGINAL &&
+         !instr->custom_call_has_side_effect() && !instr->HasLiteral() &&
+         !instr->has_sharding() && instr->feature_group_count() == 1 &&
+         instr->batch_group_count() == 1 &&
+         instr->padding_type() == PaddingType::PADDING_INVALID &&
+         instr->precision_config().operand_precision().empty() &&
+         instr->precision_config().algorithm() == PrecisionConfig::ALG_UNSET;
+}
+
+struct MatmulCacheKey {
+  std::string custom_call_target;
+  Shape output_shape;
+  absl::InlinedVector<Shape, 4> operand_shapes;
+  std::string raw_backend_config;
+};
+
+struct MatmulKeyView {
+  absl::string_view custom_call_target;
+  const Shape* output_shape;
+  absl::InlinedVector<const Shape*, 4> operand_shapes;
+  absl::string_view raw_backend_config;
+};
+
+struct MatmulCacheHash {
+  using is_transparent = void;
+
+  static size_t CombineShapes(absl::string_view target,
+                              const Shape& output_shape,
+                              absl::string_view raw_config, size_t num_operands,
+                              absl::Span<const Shape* const> operand_ptrs) {
+    size_t h = absl::HashOf(target, output_shape, raw_config, num_operands);
+    for (const Shape* s : operand_ptrs) {
+      h = absl::HashOf(h, *s);
+    }
+    return h;
+  }
+
+  size_t operator()(const MatmulKeyView& v) const {
+    return CombineShapes(v.custom_call_target, *v.output_shape,
+                         v.raw_backend_config, v.operand_shapes.size(),
+                         v.operand_shapes);
+  }
+
+  size_t operator()(const MatmulCacheKey& k) const {
+    absl::InlinedVector<const Shape*, 4> ptrs;
+    ptrs.reserve(k.operand_shapes.size());
+    for (const Shape& s : k.operand_shapes) {
+      ptrs.push_back(&s);
+    }
+    return CombineShapes(k.custom_call_target, k.output_shape,
+                         k.raw_backend_config, k.operand_shapes.size(), ptrs);
+  }
+};
+
+struct MatmulCacheEq {
+  using is_transparent = void;
+
+  bool operator()(const MatmulCacheKey& a, const MatmulCacheKey& b) const {
+    if (a.custom_call_target != b.custom_call_target ||
+        a.raw_backend_config != b.raw_backend_config ||
+        a.operand_shapes.size() != b.operand_shapes.size() ||
+        a.output_shape != b.output_shape) {
+      return false;
+    }
+    for (size_t i = 0; i < a.operand_shapes.size(); ++i) {
+      if (a.operand_shapes[i] != b.operand_shapes[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool operator()(const MatmulCacheKey& a, const MatmulKeyView& b) const {
+    if (a.custom_call_target != b.custom_call_target ||
+        a.raw_backend_config != b.raw_backend_config ||
+        a.operand_shapes.size() != b.operand_shapes.size() ||
+        a.output_shape != *b.output_shape) {
+      return false;
+    }
+    for (size_t i = 0; i < a.operand_shapes.size(); ++i) {
+      if (a.operand_shapes[i] != *b.operand_shapes[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool operator()(const MatmulKeyView& a, const MatmulCacheKey& b) const {
+    return (*this)(b, a);
+  }
+};
+
+struct CachedCublasLtMatmul {
+  bool has_vector_bias = false;
+  bool has_matrix_bias = false;
+  bool has_aux_output = false;
+  int64_t algorithm = 0;
+  int64_t workspace_size = 0;
+  se::gpu::BlasLt::Epilogue blas_lt_epilogue =
+      se::gpu::BlasLt::Epilogue::kDefault;
+  std::optional<se::gpu::BlasLtMatmulAlgorithm> blas_lt_algorithm;
+  std::optional<GemmConfig> gemm_config;
+  std::string canonical_hlo;
+};
+
+struct ThunkEmitter::GemmEmitterCache {
+  absl::flat_hash_map<MatmulCacheKey, CachedCublasLtMatmul, MatmulCacheHash,
+                      MatmulCacheEq>
+      cublas_lt_matmuls;
+};
+
+struct ThunkEmitter::DeferredFusionCollector {
+  struct Item {
+    size_t instr_index;
+    size_t entry_slot;
+    const HloInstruction* instr;
+    Thunk::ThunkInfo thunk_info;
+    emitters::KernelArguments args;
+    bool include_tma_metadata;
+  };
+  size_t current_instr_index = 0;
+  std::vector<Item> items;
+  std::vector<tsl::Future<KernelReuseCache::Entry>> unique_entries;
+  absl::flat_hash_map<uint64_t, size_t> entry_id_to_slot;
+
+  void Add(uint64_t entry_id, tsl::Future<KernelReuseCache::Entry> entry_future,
+           const HloInstruction* instr, Thunk::ThunkInfo thunk_info,
+           emitters::KernelArguments args, bool include_tma_metadata) {
+    size_t slot = 0;
+    auto [it, inserted] =
+        entry_id_to_slot.try_emplace(entry_id, unique_entries.size());
+    if (inserted) {
+      slot = unique_entries.size();
+      unique_entries.push_back(std::move(entry_future));
+    } else {
+      slot = it->second;
+    }
+    items.push_back(Item{current_instr_index, slot, instr,
+                         std::move(thunk_info), std::move(args),
+                         include_tma_metadata});
+  }
+};
+
+struct ThunkEmitter::PrewarmedFusionState {
+  struct PrecomputedFusion {
+    const HloFusionInstruction* instr = nullptr;
+    bool is_triton = false;
+    bool valid = false;
+    bool used = false;
+    uint32_t body_id = 0;
+    std::string discriminator;
+    std::string arg_fp;
+    std::optional<emitters::KernelArguments> args;
+  };
+  std::vector<PrecomputedFusion> fusions;
+  absl::flat_hash_map<const HloInstruction*, size_t> instr_to_index;
+  absl::flat_hash_map<const HloInstruction*, Future<ThunkSequence>>
+      miss_futures;
+};
+
 ThunkEmitter::ThunkEmitter(
     ThunkEmitterContext* absl_nonnull thunk_emitter_context,
     llvm_ir::LLVMCommandLineOptionsReleasableLock* absl_nonnull
@@ -644,12 +819,25 @@ ThunkEmitter::ThunkEmitter(
     : thunk_emitter_context_(thunk_emitter_context),
       send_recv_events_(std::make_shared<HostSendRecvAsyncEvents>(
           thunk_emitter_context_->gpu_topology().num_devices_per_host())),
-      call_graph_(CallGraph::Build(&thunk_emitter_context->hlo_module())),
       constants_module_context_(std::make_unique<llvm::LLVMContext>()),
       constants_module_(thunk_emitter_context_->CreateLLVMModule(
           absl::StrCat(thunk_emitter_context_->hlo_module().name(), "_consts"),
           *constants_module_context_)),
-      llvm_options_lock_(llvm_options_lock) {}
+      llvm_options_lock_(llvm_options_lock),
+      gemm_emitter_cache_(std::make_unique<GemmEmitterCache>()) {}
+
+const CallGraph& ThunkEmitter::GetCallGraph() {
+  if (call_graph_ == nullptr) {
+    // HloFusionInfo::GetCallGraph() is unused by GPU fusion emitters; avoid
+    // building a full module call graph across thousands of fusion
+    // computations.
+    call_graph_ = CallGraph::Build(&thunk_emitter_context_->hlo_module(),
+                                   /*execution_threads=*/{"__unused_empty__"});
+  }
+  return *call_graph_;
+}
+
+ThunkEmitter::~ThunkEmitter() = default;
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConstant(
     const HloConstantInstruction* instr) {
@@ -774,34 +962,101 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitConvolution(
 
 absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmul(
     const HloCustomCallInstruction* instr) {
-  ABSL_ASSIGN_OR_RETURN(const auto gpu_config,
-                        instr->backend_config<xla::gpu::GpuBackendConfig>());
-  const xla::gpu::GemmBackendConfig& config = gpu_config.gemm_backend_config();
-  xla::gpu::GemmBackendConfig_Epilogue epilogue = config.epilogue();
+  const bool can_cache =
+      ReadFastAutotuneEnabled() && CanCacheCublasLtMatmul(instr);
+  const CachedCublasLtMatmul* cached = nullptr;
+  MatmulKeyView key_view;
+  if (can_cache) {
+    key_view.custom_call_target = instr->custom_call_target();
+    key_view.output_shape = &instr->shape();
+    key_view.operand_shapes.reserve(instr->operand_count());
+    for (const HloInstruction* operand : instr->operands()) {
+      key_view.operand_shapes.push_back(&operand->shape());
+    }
+    key_view.raw_backend_config = instr->raw_backend_config_string();
+    if (auto it = gemm_emitter_cache_->cublas_lt_matmuls.find(key_view);
+        it != gemm_emitter_cache_->cublas_lt_matmuls.end()) {
+      cached = &it->second;
+    }
+  }
 
-  ABSL_ASSIGN_OR_RETURN(bool has_vector_bias,
-                        xla::gpu::gpublas_lt::EpilogueAddsVectorBias(epilogue));
-  bool has_matrix_bias = config.beta() != 0;
+  CachedCublasLtMatmul local_config;
+  if (cached == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(const auto gpu_config,
+                          instr->backend_config<xla::gpu::GpuBackendConfig>());
+    const xla::gpu::GemmBackendConfig& config =
+        gpu_config.gemm_backend_config();
+    xla::gpu::GemmBackendConfig_Epilogue epilogue = config.epilogue();
 
-  TF_RET_CHECK(instr->operand_count() ==
-               2 + int{has_matrix_bias} + int{has_vector_bias});
+    ABSL_ASSIGN_OR_RETURN(
+        local_config.has_vector_bias,
+        xla::gpu::gpublas_lt::EpilogueAddsVectorBias(epilogue));
+    local_config.has_matrix_bias = config.beta() != 0;
 
-  ABSL_ASSIGN_OR_RETURN(
-      bool has_aux_output,
-      xla::gpu::gpublas_lt::EpilogueHasAuxiliaryOutput(epilogue));
+    TF_RET_CHECK(instr->operand_count() ==
+                 2 + int{local_config.has_matrix_bias} +
+                     int{local_config.has_vector_bias});
+
+    ABSL_ASSIGN_OR_RETURN(
+        local_config.has_aux_output,
+        xla::gpu::gpublas_lt::EpilogueHasAuxiliaryOutput(epilogue));
+
+    ABSL_ASSIGN_OR_RETURN(
+        local_config.gemm_config,
+        GemmConfig::For(instr, config,
+                        thunk_emitter_context_->gpu_compute_capability()));
+
+    // Use the first algorithm by default (i.e. fastest according to
+    // heuristics).
+    local_config.algorithm =
+        config.algorithm_case() == GemmBackendConfig::kSelectedAlgorithm
+            ? config.selected_algorithm()
+            : 0;
+    local_config.workspace_size = config.autotune_workspace_size();
+    if (config.has_algorithm_proto()) {
+      ABSL_ASSIGN_OR_RETURN(
+          local_config.blas_lt_algorithm,
+          se::gpu::BlasLtMatmulAlgorithm::FromProto(config.algorithm_proto()));
+    }
+
+    ABSL_ASSIGN_OR_RETURN(local_config.blas_lt_epilogue,
+                          gpublas_lt::AsBlasLtEpilogue(epilogue));
+    local_config.canonical_hlo = CanonicalGemmHloWithConfig(instr, gpu_config);
+
+    if (can_cache) {
+      MatmulCacheKey owned_key;
+      owned_key.custom_call_target = std::string(key_view.custom_call_target);
+      owned_key.output_shape = *key_view.output_shape;
+      owned_key.operand_shapes.reserve(key_view.operand_shapes.size());
+      for (const Shape* s : key_view.operand_shapes) {
+        owned_key.operand_shapes.push_back(*s);
+      }
+      owned_key.raw_backend_config = std::string(key_view.raw_backend_config);
+      auto [it, inserted] = gemm_emitter_cache_->cublas_lt_matmuls.emplace(
+          std::move(owned_key), std::move(local_config));
+      cached = &it->second;
+    } else {
+      cached = &local_config;
+    }
+  }
+
+  const bool has_matrix_bias = cached->has_matrix_bias;
+  const bool has_vector_bias = cached->has_vector_bias;
+  const bool has_aux_output = cached->has_aux_output;
+
   xla::ShapeIndex output_index =
       instr->shape().IsTuple() ? xla::ShapeIndex{0} : xla::ShapeIndex{};
 
   ABSL_ASSIGN_OR_RETURN(ShapedSlice a, GetShapedSliceForHlo(instr->operand(0)));
   ABSL_ASSIGN_OR_RETURN(ShapedSlice b, GetShapedSliceForHlo(instr->operand(1)));
+  ABSL_ASSIGN_OR_RETURN(ShapedSlice d,
+                        GetShapedSliceForHlo(instr, output_index));
   ShapedSlice c;
   if (has_matrix_bias) {
     ABSL_ASSIGN_OR_RETURN(c, GetShapedSliceForHlo(instr->operand(2)));
   } else {
-    ABSL_ASSIGN_OR_RETURN(c, GetShapedSliceForHlo(instr, output_index));
+    c = d;
   }
-  ABSL_ASSIGN_OR_RETURN(ShapedSlice d,
-                        GetShapedSliceForHlo(instr, output_index));
 
   std::optional<ShapedSlice> bias;
   if (has_vector_bias) {
@@ -827,36 +1082,17 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmul(
             {static_cast<int64_t>(instr->shape().tuple_shapes().size()) - 1}));
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      auto gemm_config,
-      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
+  Thunk::ThunkInfo info =
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
 
-  // Use the first algorithm by default (i.e. fastest according to
-  // heuristics).
-  int64_t algorithm =
-      config.algorithm_case() == GemmBackendConfig::kSelectedAlgorithm
-          ? config.selected_algorithm()
-          : 0;
-  std::optional<se::gpu::BlasLtMatmulAlgorithm> blas_lt_algorithm;
-  if (config.has_algorithm_proto()) {
-    ABSL_ASSIGN_OR_RETURN(
-        blas_lt_algorithm,
-        se::gpu::BlasLtMatmulAlgorithm::FromProto(config.algorithm_proto()));
-  }
-
-  ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
-                        gpublas_lt::AsBlasLtEpilogue(epilogue));
-  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, thunk_emitter_context_->GetNextThunkId());
-
-  ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
   return ThunkSequence::Of<CublasLtMatmulThunk>(
-      std::move(info), std::move(canonical_hlo), std::move(gemm_config),
-      blas_lt_epilogue, algorithm, config.autotune_workspace_size(), a, b, c, d,
+      std::move(info), cached->canonical_hlo, *cached->gemm_config,
+      cached->blas_lt_epilogue, cached->algorithm, cached->workspace_size, a, b,
+      c, d,
       /*group_sizes=*/std::nullopt, bias, aux, /*a_scale=*/std::nullopt,
       /*b_scale=*/std::nullopt, /*c_scale=*/std::nullopt,
       /*d_scale=*/std::nullopt, /*d_amax=*/std::nullopt, workspace_buffer,
-      std::move(blas_lt_algorithm),
+      cached->blas_lt_algorithm,
       thunk_emitter_context_->debug_options()
           .xla_gpu_require_exact_blas_lt_algorithm());
 }
@@ -933,7 +1169,8 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
 
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
-      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
+      GemmConfig::For(instr, config,
+                      thunk_emitter_context_->gpu_compute_capability()));
 
   // Use the first algorithm by default (i.e. fastest according to
   // heuristics).
@@ -960,9 +1197,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulF8(
 
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
-  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, thunk_emitter_context_->GetNextThunkId());
-  ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
+  Thunk::ThunkInfo info =
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
+  std::string canonical_hlo = CanonicalGemmHloWithConfig(instr, gpu_config);
   return ThunkSequence::Of<CublasLtMatmulThunk>(
       std::move(info), std::move(canonical_hlo), std::move(gemm_config),
       blas_lt_epilogue, algorithm, config.autotune_workspace_size(), a, b, c, d,
@@ -1025,6 +1262,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtGroupedMatmul(
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
       GroupedGemmConfig::For(static_cast<const HloInstruction*>(instr),
+                             gpu_config.grouped_gemm_backend_config(),
                              thunk_emitter_context_->gpu_compute_capability()));
 
   // Use the first algorithm by default (i.e. fastest according to
@@ -1044,9 +1282,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtGroupedMatmul(
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
 
-  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, thunk_emitter_context_->GetNextThunkId());
-  ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
+  Thunk::ThunkInfo info =
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
+  std::string canonical_hlo = CanonicalGemmHloWithConfig(instr, gpu_config);
 
   return ThunkSequence::Of<CublasLtMatmulThunk>(
       std::move(info), std::move(canonical_hlo), std::move(gemm_config),
@@ -1077,14 +1315,14 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulMx(
   ABSL_ASSIGN_OR_RETURN(ShapedSlice b_scale,
                         GetShapedSliceForHlo(instr->operand(3)));
 
-  ABSL_ASSIGN_OR_RETURN(ShapedSlice c,
-                        GetShapedSliceForHlo(instr, output_index));
   ABSL_ASSIGN_OR_RETURN(ShapedSlice d,
                         GetShapedSliceForHlo(instr, output_index));
+  ShapedSlice c = d;
 
   ABSL_ASSIGN_OR_RETURN(
       auto gemm_config,
-      GemmConfig::For(instr, thunk_emitter_context_->gpu_compute_capability()));
+      GemmConfig::For(instr, config,
+                      thunk_emitter_context_->gpu_compute_capability()));
 
   int64_t algorithm =
       config.algorithm_case() == GemmBackendConfig::kSelectedAlgorithm
@@ -1108,9 +1346,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCublasLtMatmulMx(
 
   ABSL_ASSIGN_OR_RETURN(se::gpu::BlasLt::Epilogue blas_lt_epilogue,
                         gpublas_lt::AsBlasLtEpilogue(epilogue));
-  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, thunk_emitter_context_->GetNextThunkId());
-  ABSL_ASSIGN_OR_RETURN(std::string canonical_hlo, CanonicalGemmHlo(instr));
+  Thunk::ThunkInfo info =
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
+  std::string canonical_hlo = CanonicalGemmHloWithConfig(instr, gpu_config);
   return ThunkSequence::Of<CublasLtMatmulThunk>(
       std::move(info), std::move(canonical_hlo), std::move(gemm_config),
       blas_lt_epilogue, algorithm, config.autotune_workspace_size(), a, b, c, d,
@@ -1267,6 +1505,9 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitPtxCustomCall(
 
 std::optional<BufferAllocation::Slice> ThunkEmitter::GetAllocationOverride(
     const HloInstruction* instr, const ShapeIndex& index) const {
+  if (allocation_overrides_.empty()) {
+    return std::nullopt;
+  }
   auto it = allocation_overrides_.find(instr);
   if (it == allocation_overrides_.end()) {
     return std::nullopt;
@@ -1298,13 +1539,43 @@ absl::StatusOr<ShapedSlice> ThunkEmitter::GetShapedSliceForHlo(
     return ShapedSlice{*slice, ShapeUtil::GetSubshape(instr->shape(), index)};
   }
 
-  ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
-                        GetAllocationSlice(instr, index));
-  ABSL_ASSIGN_OR_RETURN(
-      Shape shape,
-      thunk_emitter_context_->buffer_assignment().GetShapeForUniqueSlice(
-          instr, index));
-  return ShapedSlice{slice, shape};
+  const BufferAssignment& ba = thunk_emitter_context_->buffer_assignment();
+  if (!ba.dataflow_analysis().IsComputationIncluded(instr->parent())) {
+    return FailedPrecondition(
+        "BufferAllocation::Slice not assigned for instruction %s at index %s",
+        instr->name(), index.ToString());
+  }
+  BufferAllocation::Slice slice;
+  const Shape* shape = nullptr;
+  for (const HloValue* value :
+       ba.dataflow_analysis().GetValueSet(instr, index).values()) {
+    if (ba.HasAllocation(*value)) {
+      const BufferAllocation::Slice value_slice = ba.GetAssignedSlice(*value);
+      if (slice.allocation() == nullptr) {
+        slice = value_slice;
+        shape = &value->shape();
+      } else {
+        if (slice != value_slice) {
+          return FailedPrecondition(
+              "BufferAllocation::Slice for instruction %s at index %s cannot "
+              "be determined at compile-time.",
+              instr->name(), index.ToString());
+        }
+        if (*shape != value->shape()) {
+          return FailedPrecondition(
+              "Shape for instruction %s at index %s cannot "
+              "be determined at compile-time.",
+              instr->name(), index.ToString());
+        }
+      }
+    }
+  }
+  if (slice.allocation() == nullptr) {
+    return FailedPrecondition(
+        "BufferAllocation::Slice not assigned for instruction %s at index %s",
+        instr->name(), index.ToString());
+  }
+  return ShapedSlice{slice, *shape};
 }
 
 class NativeCustomCallEmitterContextImpl
@@ -1905,28 +2176,636 @@ Future<ThunkSequence> ThunkEmitter::EmitStaticSliceCopyFusion(
       ShapedSlice{dst_slice, instr->shape()}, byte_size);
 }
 
-Future<ThunkSequence> ThunkEmitter::EmitFusion(
-    const HloFusionInstruction* instr) {
-  ABSL_ASSIGN_OR_RETURN(std::optional<StaticSliceCopyFusion> static_copy,
-                        AnalyzeStaticSliceCopyFusion(instr));
-  if (static_copy.has_value()) {
-    return EmitStaticSliceCopyFusion(instr, *static_copy);
+namespace {
+
+absl::StatusOr<ThunkSequence> MaterializeCachedFusionThunk(
+    const HloInstruction* instr, Thunk::ThunkInfo thunk_info,
+    const KernelReuseCache::Entry& entry, emitters::KernelArguments args,
+    int devices_in_process, bool include_tma_metadata) {
+  VLOG(3) << "Reuse: " << instr->name() << " -> " << entry.kernel_name;
+  GpuKernelSpec spec{
+      entry.kernel_name, entry.launch_dimensions, std::move(args),
+      entry.shmem_bytes, entry.use_pdl,           entry.tma_metadata,
+  };
+  ABSL_ASSIGN_OR_RETURN(
+      CustomKernel custom_kernel,
+      kernel::CreateSharedCubinCustomKernel(spec, entry.binary));
+  if (include_tma_metadata) {
+    return ThunkSequence::Of<CustomKernelThunk>(
+        std::move(thunk_info), std::move(custom_kernel),
+        spec.kernel_arguments(), devices_in_process, spec.use_pdl(),
+        std::vector<int64_t>{}, std::move(spec.tma_metadata()));
+  }
+  return ThunkSequence::Of<CustomKernelThunk>(
+      std::move(thunk_info), std::move(custom_kernel), spec.kernel_arguments(),
+      devices_in_process, spec.use_pdl());
+}
+
+bool IsLikelyMemcpyOrSortFusion(const HloFusionInstruction* instr) {
+  const HloInstruction* root = instr->fused_expression_root();
+  if (root->opcode() == HloOpcode::kSort) {
+    return true;
+  }
+  auto is_layout_preserving_param_copy = [](const HloInstruction* op) {
+    return op->opcode() == HloOpcode::kCopy &&
+           op->operand(0)->opcode() == HloOpcode::kParameter &&
+           LayoutUtil::Equal(op->operand(0)->shape().layout(),
+                             op->shape().layout());
+  };
+  if (is_layout_preserving_param_copy(root)) {
+    return true;
+  }
+  if (root->opcode() == HloOpcode::kTuple && root->operand_count() > 0 &&
+      absl::c_all_of(root->operands(), is_layout_preserving_param_copy)) {
+    return true;
+  }
+  return false;
+}
+
+int64_t EstimateFusionCompileCost(const HloFusionInstruction* fusion,
+                                  bool is_triton) {
+  const HloComputation* comp = fusion->fused_instructions_computation();
+  int64_t cost = comp->instruction_count() * 10;
+  if (is_triton) {
+    cost += 5000;
+  }
+  const HloInstruction* root = comp->root_instruction();
+  if (root->opcode() == HloOpcode::kTuple) {
+    cost += root->operand_count() * 200;
+  }
+  for (const HloInstruction* instr : comp->instructions()) {
+    switch (instr->opcode()) {
+      case HloOpcode::kDot:
+      case HloOpcode::kScaledDot:
+      case HloOpcode::kRaggedDot:
+        cost += 2000;
+        break;
+      case HloOpcode::kScatter:
+        cost += 1500;
+        break;
+      case HloOpcode::kReduce:
+      case HloOpcode::kGather:
+        cost += 1000;
+        break;
+      case HloOpcode::kSort:
+      case HloOpcode::kTopK:
+        cost += 800;
+        break;
+      case HloOpcode::kTranspose:
+        cost += 600;
+        break;
+      case HloOpcode::kConcatenate:
+      case HloOpcode::kRngBitGenerator:
+      case HloOpcode::kRng:
+        cost += 500;
+        break;
+      case HloOpcode::kDynamicUpdateSlice:
+      case HloOpcode::kDynamicSlice:
+        cost += 400;
+        break;
+      case HloOpcode::kExp:
+      case HloOpcode::kExpm1:
+      case HloOpcode::kLog:
+      case HloOpcode::kLog1p:
+      case HloOpcode::kTanh:
+      case HloOpcode::kLogistic:
+      case HloOpcode::kRsqrt:
+      case HloOpcode::kSqrt:
+      case HloOpcode::kCbrt:
+      case HloOpcode::kPower:
+      case HloOpcode::kDivide:
+      case HloOpcode::kRemainder:
+      case HloOpcode::kSin:
+      case HloOpcode::kCos:
+      case HloOpcode::kAtan2:
+      case HloOpcode::kErf:
+        cost += 150;
+        break;
+      default:
+        break;
+    }
+  }
+  return cost;
+}
+
+int64_t EmitterKindCompileCostBonus(
+    HloFusionAnalysis::EmitterFusionKind kind) {
+  switch (kind) {
+    case HloFusionAnalysis::EmitterFusionKind::kTriton:
+      return 3000;
+    case HloFusionAnalysis::EmitterFusionKind::kScatter:
+      return 1200;
+    case HloFusionAnalysis::EmitterFusionKind::kReduction:
+      return 900;
+    case HloFusionAnalysis::EmitterFusionKind::kTranspose:
+      return 600;
+    case HloFusionAnalysis::EmitterFusionKind::kConcatenate:
+      return 500;
+    default:
+      return 0;
+  }
+}
+
+// Must agree with the discriminators used by the MLIR and Triton emitters.
+absl::string_view MlirDiscriminator(const HloFusionInstruction* fusion) {
+  return fusion->has_frontend_attribute("xla.pdl_launch")
+             ? "MlirKernelFusion,pdl_launch"
+             : "MlirKernelFusion";
+}
+
+std::string TritonDiscriminator(const HloFusionInstruction* fusion,
+                                absl::string_view config_suffix) {
+  std::string key = absl::StrCat(
+      "TritonFusion",
+      fusion->has_frontend_attribute("xla.pdl_launch") ? ",pdl_launch" : "",
+      config_suffix);
+  const HloComputation* body = fusion->fused_instructions_computation();
+  auto has_config = [](const HloInstruction* op) {
+    return op->has_backend_config() && !op->raw_backend_config_string().empty();
+  };
+  if (absl::c_any_of(body->instructions(), has_config)) {
+    body->ForEachInstructionPostOrder([&](const HloInstruction* op) {
+      if (has_config(op)) {
+        absl::StrAppend(&key, ",bc:", HloOpcodeString(op->opcode()), "=",
+                        op->raw_backend_config_string());
+      }
+    });
+  }
+  return key;
+}
+
+bool IsDynamicSliceRoot(const HloInstruction* root) {
+  while (root->opcode() == HloOpcode::kBitcast ||
+         root->opcode() == HloOpcode::kReshape) {
+    root = root->operand(0);
+  }
+  return root->opcode() == HloOpcode::kDynamicSlice ||
+         root->opcode() == HloOpcode::kDynamicUpdateSlice;
+}
+
+}  // namespace
+
+const std::string* ThunkEmitter::TritonConfigSuffix(
+    const HloFusionInstruction* fusion) {
+  absl::string_view raw = fusion->raw_backend_config_string();
+  if (auto it = triton_backend_config_cache_.find(raw);
+      it != triton_backend_config_cache_.end()) {
+    return it->second.get();
+  }
+  auto& cached = triton_backend_config_cache_[std::string(raw)];
+  auto config = fusion->backend_config<GpuBackendConfig>();
+  if (!config.ok() || !config->has_fusion_backend_config()) {
+    return nullptr;
+  }
+  const auto& fbc = config->fusion_backend_config();
+  if (fbc.kind() != kTritonFusionKind &&
+      fbc.kind() != kTritonNestedGemmFusionKind) {
+    return nullptr;
+  }
+  std::string suffix;
+  if (fbc.has_block_level_fusion_config()) {
+    tsl::protobuf::TextFormat::Printer printer;
+    printer.SetSingleLineMode(true);
+    if (!printer.PrintToString(fbc.block_level_fusion_config(), &suffix)) {
+      return nullptr;
+    }
+    suffix.insert(suffix.begin(), ':');
+  }
+  cached = std::make_unique<std::string>(std::move(suffix));
+  return cached.get();
+}
+
+void ThunkEmitter::PrewarmFusions(const HloModule* module) {
+  KernelReuseCache& kernel_cache = thunk_emitter_context_->kernel_cache();
+  if (kernel_cache.thread_pool() == nullptr || !allocation_overrides_.empty()) {
+    return;
+  }
+  const HloSchedule& schedule = module->schedule();
+  const HloComputation* entry = module->entry_computation();
+  if (!schedule.is_computation_scheduled(entry)) {
+    return;
   }
 
-  if (SupportsDynamicSliceCopyThunks(
-          thunk_emitter_context_->gpu_device_info())) {
-    ABSL_ASSIGN_OR_RETURN(std::optional<DynamicSliceCopyFusion> dynamic_copy,
-                          AnalyzeDynamicSliceCopyFusion(instr));
-    if (dynamic_copy.has_value()) {
-      return EmitDynamicSliceCopyFusion(instr, std::move(*dynamic_copy));
+  const bool allow_mlir_fast_probe =
+      thunk_emitter_context_->gpu_compute_capability().IsCuda() ||
+      !thunk_emitter_context_->debug_options()
+           .xla_gpu_enable_nontemporal_hints();
+  const bool supports_ds_copy =
+      SupportsDynamicSliceCopyThunks(thunk_emitter_context_->gpu_device_info());
+  const bool fast_autotune = ReadFastAutotuneEnabled();
+
+  struct Candidate {
+    const HloFusionInstruction* instr = nullptr;
+    const std::string* triton_suffix = nullptr;
+  };
+  std::vector<Candidate> candidates;
+  std::vector<const HloComputation*> worklist;
+  absl::flat_hash_map<const HloComputation*, bool> visited;
+  auto enqueue = [&](const HloComputation* comp) {
+    if (comp != nullptr && visited.try_emplace(comp, true).second) {
+      worklist.push_back(comp);
+    }
+  };
+  enqueue(entry);
+
+  for (size_t wi = 0; wi < worklist.size(); ++wi) {
+    const HloComputation* comp = worklist[wi];
+    if (!schedule.is_computation_scheduled(comp)) {
+      return;
+    }
+    for (const HloInstruction* instr : schedule.sequence(comp).instructions()) {
+      switch (instr->opcode()) {
+        case HloOpcode::kCall:
+        case HloOpcode::kConditional:
+        case HloOpcode::kWhile:
+          for (const HloComputation* callee : instr->called_computations()) {
+            enqueue(callee);
+          }
+          break;
+        case HloOpcode::kAsyncStart: {
+          const HloComputation* wrapped_comp =
+              instr->async_wrapped_computation();
+          if (wrapped_comp != nullptr &&
+              wrapped_comp->CanExpandIntoSingleInstruction()) {
+            const HloInstruction* wrapped = instr->async_wrapped_instruction();
+            if (auto* send = DynCast<HloSendInstruction>(wrapped);
+                send != nullptr && send->is_host_transfer()) {
+              break;
+            }
+            if (auto* recv = DynCast<HloRecvInstruction>(wrapped);
+                recv != nullptr && recv->is_host_transfer()) {
+              break;
+            }
+            if (auto* call = DynCast<HloCustomCallInstruction>(wrapped);
+                call != nullptr && IsHostExecuteCustomCall(*call)) {
+              break;
+            }
+          }
+          enqueue(wrapped_comp);
+          break;
+        }
+        case HloOpcode::kFusion: {
+          const auto* fusion = Cast<HloFusionInstruction>(instr);
+          if (fusion->fusion_kind() != HloInstruction::FusionKind::kCustom) {
+            if (!allow_mlir_fast_probe) {
+              break;
+            }
+            if (IsLikelyMemcpyOrSortFusion(fusion)) {
+              break;
+            }
+            const HloInstruction* root = fusion->fused_expression_root();
+            if (root->opcode() == HloOpcode::kSlice) {
+              absl::StatusOr<std::optional<StaticSliceCopyFusion>> static_copy =
+                  AnalyzeStaticSliceCopyFusion(fusion);
+              if (!static_copy.ok() || static_copy->has_value()) {
+                break;
+              }
+            }
+            if (supports_ds_copy && IsDynamicSliceRoot(root)) {
+              auto dynamic_copy = AnalyzeDynamicSliceCopyFusion(fusion);
+              if (!dynamic_copy.ok() || dynamic_copy->has_value()) {
+                break;
+              }
+            }
+            candidates.push_back({fusion});
+          } else if (fast_autotune && fusion->has_backend_config()) {
+            if (const auto* suffix = TritonConfigSuffix(fusion)) {
+              candidates.push_back({fusion, suffix});
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
     }
   }
 
-  analysis_garbage_collector_.push_back(
-      std::make_unique<HloFusionAnalysis>(HloFusionAnalysis::Create(
-          *instr, thunk_emitter_context_->gpu_device_info())));
-  const HloFusionAnalysis& fusion_analysis =
-      *analysis_garbage_collector_.back();
+  if (candidates.size() < 8) {
+    return;
+  }
+
+  auto state = std::make_unique<PrewarmedFusionState>();
+  state->fusions.resize(candidates.size());
+
+  const BufferAssignment& buffer_assignment =
+      thunk_emitter_context_->buffer_assignment();
+  const emitters::KernelArguments::BufferAlignment default_alignment =
+      GetDefaultBufferAlignment();
+
+  // Phase 1: Compute KernelArguments, argument fingerprints, canonical body
+  // IDs, and discriminators in parallel across the thread pool.
+  kernel_cache.ParallelFor(
+      static_cast<int64_t>(candidates.size()), /*min_chunk_size=*/32,
+      [&](int64_t start, int64_t end) {
+        for (int64_t k = start; k < end; ++k) {
+          const Candidate& cand = candidates[k];
+          PrewarmedFusionState::PrecomputedFusion& pf = state->fusions[k];
+          pf.instr = cand.instr;
+          pf.is_triton = cand.triton_suffix != nullptr;
+          absl::StatusOr<emitters::KernelArguments> args =
+              emitters::KernelArguments::Create(buffer_assignment,
+                                                default_alignment, cand.instr);
+          if (!args.ok()) {
+            continue;
+          }
+          pf.arg_fp = emitters::GetArgumentFingerprint(args->args());
+          pf.args.emplace(std::move(*args));
+          const HloComputation* fused_comp =
+              cand.instr->fused_instructions_computation();
+          pf.body_id = kernel_cache.GetOrComputeBodyId(fused_comp);
+
+          if (pf.is_triton) {
+            pf.discriminator =
+                TritonDiscriminator(cand.instr, *cand.triton_suffix);
+          } else {
+            pf.discriminator = MlirDiscriminator(cand.instr);
+          }
+          pf.valid = true;
+        }
+      });
+
+  // Phase 2: Deduplicate exact (body_id, discriminator, arg_fp) keys on the
+  // main thread and group cache misses by (body_id, discriminator) so
+  // alignment-promotion ordering within each kernel body is preserved.
+  using ExactKey = std::tuple<uint32_t, absl::string_view, absl::string_view>;
+  using GroupKey = std::pair<uint32_t, absl::string_view>;
+  struct MissGroup {
+    bool is_triton = false;
+    int64_t estimated_cost = 0;
+    int64_t instr_count = 0;
+    size_t first_k = 0;
+    size_t miss_start = 0;
+    size_t miss_count = 0;
+    absl::InlinedVector<size_t, 2> member_indices;
+  };
+
+  state->instr_to_index.reserve(candidates.size());
+  absl::flat_hash_map<ExactKey, size_t> seen_exact;
+  seen_exact.reserve(candidates.size() / 4 + 32);
+  absl::flat_hash_map<GroupKey, size_t> group_to_idx;
+  std::vector<MissGroup> miss_groups;
+
+  for (size_t k = 0; k < state->fusions.size(); ++k) {
+    const PrewarmedFusionState::PrecomputedFusion& pf = state->fusions[k];
+    if (!pf.valid) {
+      continue;
+    }
+    state->instr_to_index.emplace(pf.instr, k);
+    ExactKey exact_key{pf.body_id, pf.discriminator, pf.arg_fp};
+    if (!seen_exact.try_emplace(exact_key, k).second) {
+      continue;
+    }
+    if (kernel_cache
+            .TryGetCachedEntryByKey(pf.body_id, *pf.args, pf.arg_fp,
+                                    pf.discriminator)
+            .has_value()) {
+      continue;
+    }
+    GroupKey gkey{pf.body_id, pf.discriminator};
+    auto [git, inserted] = group_to_idx.try_emplace(gkey, miss_groups.size());
+    if (inserted) {
+      MissGroup group;
+      group.is_triton = pf.is_triton;
+      group.estimated_cost = EstimateFusionCompileCost(pf.instr, pf.is_triton);
+      group.instr_count =
+          pf.instr->fused_instructions_computation()->instruction_count();
+      group.first_k = k;
+      group.member_indices.push_back(k);
+      miss_groups.push_back(std::move(group));
+    } else {
+      miss_groups[git->second].member_indices.push_back(k);
+    }
+  }
+
+  if (!miss_groups.empty()) {
+    // Dispatch heaviest kernels first (highest estimated compile cost:
+    // Triton, dot/scatter/reduce/gather/transpose/math-heavy/multi-output
+    // fusions) so slow kernels start compiling immediately and avoid tail
+    // stragglers across worker threads.
+    auto compare_groups = [](const MissGroup& a, const MissGroup& b) {
+      if (a.estimated_cost != b.estimated_cost) {
+        return a.estimated_cost > b.estimated_cost;
+      }
+      if (a.is_triton != b.is_triton) {
+        return a.is_triton > b.is_triton;
+      }
+      if (a.instr_count != b.instr_count) {
+        return a.instr_count > b.instr_count;
+      }
+      return a.first_k < b.first_k;
+    };
+    absl::c_sort(miss_groups, compare_groups);
+
+    std::vector<size_t> miss_indices;
+    miss_indices.reserve(miss_groups.size());
+    for (MissGroup& group : miss_groups) {
+      group.miss_start = miss_indices.size();
+      group.miss_count = group.member_indices.size();
+      for (size_t k : group.member_indices) {
+        miss_indices.push_back(k);
+      }
+    }
+
+    // Phase 3: Construct HloFusionAnalysis and FusionInterface for the unique
+    // misses in parallel across the thread pool.
+    const CallGraph& call_graph = GetCallGraph();
+    const se::DeviceDescription& device_info =
+        thunk_emitter_context_->gpu_device_info();
+    std::vector<std::unique_ptr<HloFusionAnalysis>> analyses(
+        miss_indices.size());
+    std::vector<std::unique_ptr<FusionInterface>> emitters(miss_indices.size());
+    kernel_cache.ParallelFor(
+        static_cast<int64_t>(miss_indices.size()), /*min_chunk_size=*/4,
+        [&](int64_t start, int64_t end) {
+          for (int64_t m = start; m < end; ++m) {
+            const HloFusionInstruction* instr =
+                state->fusions[miss_indices[m]].instr;
+            analyses[m] = std::make_unique<HloFusionAnalysis>(
+                HloFusionAnalysis::Create(*instr, device_info));
+            emitters[m] = GetFusionEmitter(HloFusionInfo(
+                *analyses[m], instr, &buffer_assignment, call_graph));
+          }
+        });
+
+    // Refine group dispatch priority using the resolved EmitterFusionKind
+    // while preserving intra-group member order for alignment promotion.
+    for (MissGroup& group : miss_groups) {
+      if (group.miss_count > 0 && analyses[group.miss_start] != nullptr) {
+        group.estimated_cost += EmitterKindCompileCostBonus(
+            analyses[group.miss_start]->emitter_fusion_kind());
+      }
+    }
+    absl::c_sort(miss_groups, compare_groups);
+
+    // Phase 4: Submit all unique kernel compilations on the main thread in
+    // priority order (safe for NameUniquer and ThunkIdGenerator).
+    state->miss_futures.reserve(miss_indices.size());
+    for (const MissGroup& group : miss_groups) {
+      for (size_t m = group.miss_start; m < group.miss_start + group.miss_count;
+           ++m) {
+        const size_t k = miss_indices[m];
+        const PrewarmedFusionState::PrecomputedFusion& pf = state->fusions[k];
+        // Re-check cache: an earlier miss in the same (body_id, discriminator)
+        // group may now satisfy this entry via upward alignment promotion.
+        if (kernel_cache
+                .TryGetCachedEntryByKey(pf.body_id, *pf.args, pf.arg_fp,
+                                        pf.discriminator)
+                .has_value()) {
+          continue;
+        }
+        Future<ThunkSequence> result =
+            emitters[m]->Emit(*thunk_emitter_context_, *pf.instr);
+        // Always retain analysis & emitter until ThunkEmitter teardown (after
+        // WaitForPending) to eliminate any race window with fast completions.
+        analysis_garbage_collector_.push_back(std::move(analyses[m]));
+        emitter_garbage_collector_.push_back(std::move(emitters[m]));
+        state->miss_futures.emplace(pf.instr, std::move(result));
+      }
+    }
+  }
+
+  prewarmed_fusions_ = std::move(state);
+}
+
+absl::Status ThunkEmitter::EmitFusionFast(
+    const HloFusionInstruction* instr, ThunkSequence* ready_out,
+    std::optional<Future<ThunkSequence>>* pending_out,
+    DeferredFusionCollector* deferred_out) {
+  auto assign_future = [&](Future<ThunkSequence> future) -> absl::Status {
+    if (future.IsKnownReady()) {
+      ABSL_ASSIGN_OR_RETURN(*ready_out, std::move(future).Await());
+    } else {
+      *pending_out = std::move(future);
+    }
+    return absl::OkStatus();
+  };
+
+  auto emit_cached_entry =
+      [&](tsl::Future<KernelReuseCache::Entry> cached_entry, uint64_t entry_id,
+          emitters::KernelArguments args,
+          bool include_tma_metadata) -> absl::Status {
+    Thunk::ThunkInfo thunk_info =
+        MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
+    const int devices_in_process =
+        thunk_emitter_context_->gpu_topology().num_devices_per_process();
+    if (cached_entry.IsKnownReady()) {
+      ABSL_ASSIGN_OR_RETURN(const KernelReuseCache::Entry& entry,
+                            cached_entry.Await());
+      ABSL_ASSIGN_OR_RETURN(
+          *ready_out,
+          MaterializeCachedFusionThunk(instr, std::move(thunk_info), entry,
+                                       std::move(args), devices_in_process,
+                                       include_tma_metadata));
+      return absl::OkStatus();
+    }
+    if (deferred_out != nullptr && entry_id != 0) {
+      deferred_out->Add(entry_id, std::move(cached_entry), instr,
+                        std::move(thunk_info), std::move(args),
+                        include_tma_metadata);
+      return absl::OkStatus();
+    }
+    *pending_out =
+        std::move(cached_entry)
+            .Map([instr, thunk_info = std::move(thunk_info),
+                  args = std::move(args), devices_in_process,
+                  include_tma_metadata](
+                     const KernelReuseCache::Entry& entry) mutable
+                 -> absl::StatusOr<ThunkSequence> {
+              return MaterializeCachedFusionThunk(
+                  instr, std::move(thunk_info), entry, std::move(args),
+                  devices_in_process, include_tma_metadata);
+            });
+    return absl::OkStatus();
+  };
+
+  if (prewarmed_fusions_ != nullptr && allocation_overrides_.empty()) {
+    if (auto miss_it = prewarmed_fusions_->miss_futures.find(instr);
+        miss_it != prewarmed_fusions_->miss_futures.end()) {
+      Future<ThunkSequence> future = std::move(miss_it->second);
+      prewarmed_fusions_->miss_futures.erase(miss_it);
+      return assign_future(std::move(future));
+    }
+    if (auto idx_it = prewarmed_fusions_->instr_to_index.find(instr);
+        idx_it != prewarmed_fusions_->instr_to_index.end()) {
+      PrewarmedFusionState::PrecomputedFusion& pf =
+          prewarmed_fusions_->fusions[idx_it->second];
+      if (pf.valid && !pf.used && pf.args.has_value()) {
+        uint64_t entry_id = 0;
+        if (std::optional<tsl::Future<KernelReuseCache::Entry>> cached =
+                thunk_emitter_context_->kernel_cache().TryGetCachedEntryByKey(
+                    pf.body_id, *pf.args, pf.arg_fp, pf.discriminator,
+                    &entry_id);
+            cached.has_value()) {
+          pf.used = true;
+          emitters::KernelArguments moved_args = std::move(*pf.args);
+          pf.args.reset();
+          return emit_cached_entry(std::move(*cached), entry_id,
+                                   std::move(moved_args),
+                                   /*include_tma_metadata=*/pf.is_triton);
+        }
+      }
+    }
+  }
+
+  const bool custom =
+      instr->fusion_kind() == HloInstruction::FusionKind::kCustom;
+  const std::string* triton_suffix = nullptr;
+  bool probe = false;
+  if (!custom) {
+    const HloInstruction* root = instr->fused_expression_root();
+    if (root->opcode() == HloOpcode::kSlice) {
+      ABSL_ASSIGN_OR_RETURN(std::optional<StaticSliceCopyFusion> static_copy,
+                            AnalyzeStaticSliceCopyFusion(instr));
+      if (static_copy.has_value()) {
+        return assign_future(EmitStaticSliceCopyFusion(instr, *static_copy));
+      }
+    }
+
+    if (SupportsDynamicSliceCopyThunks(
+            thunk_emitter_context_->gpu_device_info()) &&
+        IsDynamicSliceRoot(root)) {
+      ABSL_ASSIGN_OR_RETURN(auto copy, AnalyzeDynamicSliceCopyFusion(instr));
+      if (copy) {
+        return assign_future(
+            EmitDynamicSliceCopyFusion(instr, std::move(*copy)));
+      }
+    }
+    probe = thunk_emitter_context_->gpu_compute_capability().IsCuda() ||
+            !thunk_emitter_context_->debug_options()
+                 .xla_gpu_enable_nontemporal_hints();
+  } else if (ReadFastAutotuneEnabled() && instr->has_backend_config()) {
+    triton_suffix = TritonConfigSuffix(instr);
+    probe = triton_suffix != nullptr;
+  }
+
+  // Probe before constructing HloFusionAnalysis. The discriminator keeps
+  // other emitters (such as memcpy and sort) out of this path.
+  if (probe) {
+    auto args = emitters::KernelArguments::Create(
+        thunk_emitter_context_->buffer_assignment(),
+        GetDefaultBufferAlignment(), instr);
+    if (args.ok()) {
+      std::string triton_key;
+      if (triton_suffix) {
+        triton_key = TritonDiscriminator(instr, *triton_suffix);
+      }
+      const absl::string_view key = triton_suffix
+                                        ? absl::string_view(triton_key)
+                                        : MlirDiscriminator(instr);
+      uint64_t entry_id = 0;
+      auto cached = thunk_emitter_context_->kernel_cache().TryGetCachedEntry(
+          instr->fused_instructions_computation(), *args, key, &entry_id);
+      if (cached) {
+        return emit_cached_entry(std::move(*cached), entry_id, std::move(*args),
+                                 /*include_tma_metadata=*/custom);
+      }
+    }
+  }
+
+  auto analysis = std::make_unique<HloFusionAnalysis>(HloFusionAnalysis::Create(
+      *instr, thunk_emitter_context_->gpu_device_info()));
+  const HloFusionAnalysis& fusion_analysis = *analysis;
 
   // Intercept DynamicSliceFusionV2 custom fusions.
   if (fusion_analysis.emitter_fusion_kind() ==
@@ -1934,14 +2813,36 @@ Future<ThunkSequence> ThunkEmitter::EmitFusion(
     auto custom_name = GetCustomFusionConfigName(instr);
     if (custom_name.has_value() &&
         *custom_name == kDynamicSliceFusionConfigName) {
-      return EmitDynamicSliceFusionV2(instr);
+      return assign_future(EmitDynamicSliceFusionV2(instr));
     }
   }
 
   std::unique_ptr<FusionInterface> emitter = GetFusionEmitter(HloFusionInfo(
       fusion_analysis, instr, &thunk_emitter_context_->buffer_assignment(),
-      *call_graph_));
-  return emitter->Emit(*thunk_emitter_context_, *instr);
+      GetCallGraph()));
+  Future<ThunkSequence> result =
+      emitter->Emit(*thunk_emitter_context_, *instr);
+  // Keep analysis and emitter alive only while emission is still in-flight;
+  // kernel cache hits complete synchronously with a ready future.
+  if (result.IsKnownReady()) {
+    ABSL_ASSIGN_OR_RETURN(*ready_out, std::move(result).Await());
+  } else {
+    analysis_garbage_collector_.push_back(std::move(analysis));
+    emitter_garbage_collector_.push_back(std::move(emitter));
+    *pending_out = std::move(result);
+  }
+  return absl::OkStatus();
+}
+
+Future<ThunkSequence> ThunkEmitter::EmitFusion(
+    const HloFusionInstruction* instr) {
+  ThunkSequence ready;
+  std::optional<Future<ThunkSequence>> pending;
+  ABSL_RETURN_IF_ERROR(EmitFusionFast(instr, &ready, &pending));
+  if (pending.has_value()) {
+    return std::move(*pending);
+  }
+  return Future<ThunkSequence>(std::move(ready));
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitDynamicSliceFusionV2(
@@ -2100,8 +3001,7 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCopy(
   ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice dst_buffer,
                         GetAllocationSlice(instr));
   return ThunkSequence::Of<DeviceToDeviceCopyThunk>(
-      Thunk::ThunkInfo::WithProfileAnnotation(
-          instr, thunk_emitter_context_->GetNextThunkId()),
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId()),
       /*source_buffer=*/ShapedSlice{src_buffer, instr->operand(0)->shape()},
       /*destination_buffer=*/ShapedSlice{dst_buffer, instr->shape()},
       /*mem_size=*/src_buffer.size());
@@ -2134,8 +3034,8 @@ Future<ThunkSequence> ThunkEmitter::EmitWhile(const HloInstruction* instr) {
   // Buffer slice holding while loop predicate.
   ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice pred,
                         GetAllocationSlice(condition->root_instruction(), {}));
-  Thunk::ThunkInfo info = Thunk::ThunkInfo::WithProfileAnnotation(
-      instr, thunk_emitter_context_->GetNextThunkId());
+  Thunk::ThunkInfo info =
+      MakeThunkInfo(instr, thunk_emitter_context_->GetNextThunkId());
 
   return std::move(tsl::JoinFutures(EmitHloComputation(condition),
                                     EmitHloComputation(body)))
@@ -3046,6 +3946,7 @@ Future<ThunkSequence> ThunkEmitter::EmitHloInstruction(
 
 Future<ThunkSequence> ThunkEmitter::EmitHloEntryComputation(
     const HloModule* module) {
+  PrewarmFusions(module);
   return EmitHloComputation(module->entry_computation());
 }
 
@@ -3067,36 +3968,168 @@ Future<ThunkSequence> ThunkEmitter::EmitHloComputation(
   }
   const std::vector<HloInstruction*>& instructions =
       schedule.sequence(computation).instructions();
-  std::vector<Future<ThunkSequence>> futures(instructions.size());
-  for (int i = 0; i < instructions.size(); i++) {
-    futures[i] = EmitHloInstruction(instructions[i]);
+  std::vector<ThunkSequence> ready_sequences(instructions.size());
+  std::vector<Future<ThunkSequence>> pending_futures;
+  std::vector<size_t> pending_indices;
+  DeferredFusionCollector deferred_fusions;
+  for (size_t i = 0; i < instructions.size(); i++) {
+    const HloInstruction* instr = instructions[i];
+    switch (instr->opcode()) {
+      // Zero-thunk no-ops: skip EmitHloInstruction and Future wrapping.
+      case HloOpcode::kParameter:
+      case HloOpcode::kGetTupleElement:
+      case HloOpcode::kTuple:
+      case HloOpcode::kBitcast:
+      case HloOpcode::kAfterAll:
+      case HloOpcode::kAddDependency:
+        continue;
+      case HloOpcode::kConstant: {
+        ABSL_ASSIGN_OR_RETURN(ready_sequences[i],
+                              EmitConstant(Cast<HloConstantInstruction>(instr)));
+        continue;
+      }
+      case HloOpcode::kCopy: {
+        ABSL_ASSIGN_OR_RETURN(ready_sequences[i], EmitCopy(instr));
+        continue;
+      }
+      case HloOpcode::kCustomCall: {
+        if (IsCublasLtMatmul(*instr)) {
+          ABSL_ASSIGN_OR_RETURN(
+              ready_sequences[i],
+              EmitCublasLtMatmul(Cast<HloCustomCallInstruction>(instr)));
+          continue;
+        }
+        break;
+      }
+      case HloOpcode::kFusion: {
+        deferred_fusions.current_instr_index = i;
+        std::optional<Future<ThunkSequence>> pending;
+        ABSL_RETURN_IF_ERROR(EmitFusionFast(Cast<HloFusionInstruction>(instr),
+                                            &ready_sequences[i], &pending,
+                                            &deferred_fusions));
+        if (pending.has_value()) {
+          pending_futures.push_back(std::move(*pending));
+          pending_indices.push_back(i);
+        }
+        continue;
+      }
+      default:
+        break;
+    }
+    Future<ThunkSequence> future = EmitHloInstruction(instr);
+    if (future.IsKnownReady()) {
+      ABSL_ASSIGN_OR_RETURN(ready_sequences[i], std::move(future).Await());
+    } else {
+      pending_futures.push_back(std::move(future));
+      pending_indices.push_back(i);
+    }
   }
 
-  return tsl::JoinFutures(absl::MakeSpan(futures))
-      .Map([&instructions,
-            &concurrent_regions_ordering = concurrent_regions_ordering_,
-            hlo_module](std::vector<ThunkSequence> sequences) {
-        absl::flat_hash_map<const HloInstruction*, Thunk*> instr_to_thunk;
-        for (int i = 0; i < instructions.size(); i++) {
-          const HloInstruction* instr = instructions[i];
-          ThunkSequence& thunks = sequences[i];
-          if (!thunks.empty()) {
-            instr_to_thunk[instr] = thunks.back().get();
-          }
-          // Set the concurrent region id for the thunks, if it exists.
-          if (concurrent_regions_ordering.contains(hlo_module)) {
-            auto concurrent_region_id =
-                concurrent_regions_ordering.at(hlo_module)
-                    ->GetConcurrentRegionId(instr);
-            for (auto& thunk : thunks) {
-              if (concurrent_region_id.has_value()) {
-                thunk->set_concurrent_region_id(concurrent_region_id.value());
-              }
-            }
+  auto finalize = [&instructions,
+                   &concurrent_regions_ordering = concurrent_regions_ordering_,
+                   hlo_module](std::vector<ThunkSequence> sequences) {
+    auto ordering_it = concurrent_regions_ordering.find(hlo_module);
+    if (ordering_it != concurrent_regions_ordering.end()) {
+      const ConcurrentRegionsHloOrdering& ordering = *ordering_it->second;
+      for (size_t i = 0; i < instructions.size(); i++) {
+        const HloInstruction* instr = instructions[i];
+        ThunkSequence& thunks = sequences[i];
+        if (thunks.empty()) {
+          continue;
+        }
+        auto concurrent_region_id = ordering.GetConcurrentRegionId(instr);
+        if (concurrent_region_id.has_value()) {
+          for (auto& thunk : thunks) {
+            thunk->set_concurrent_region_id(concurrent_region_id.value());
           }
         }
+      }
+    }
 
-        return FlattenThunkSequence(std::move(sequences));
+    return FlattenThunkSequence(std::move(sequences));
+  };
+
+  const int devices_in_process =
+      thunk_emitter_context_->gpu_topology().num_devices_per_process();
+  auto materialize_deferred =
+      [devices_in_process](
+          std::vector<ThunkSequence>& sequences,
+          std::vector<DeferredFusionCollector::Item>& items,
+          const std::vector<KernelReuseCache::Entry>& resolved_entries)
+          -> absl::Status {
+    for (auto& item : items) {
+      ABSL_ASSIGN_OR_RETURN(
+          sequences[item.instr_index],
+          MaterializeCachedFusionThunk(
+              item.instr, std::move(item.thunk_info),
+              resolved_entries[item.entry_slot], std::move(item.args),
+              devices_in_process, item.include_tma_metadata));
+    }
+    return absl::OkStatus();
+  };
+
+  if (pending_futures.empty() && deferred_fusions.items.empty()) {
+    return Future<ThunkSequence>(finalize(std::move(ready_sequences)));
+  }
+
+  if (deferred_fusions.items.empty()) {
+    return tsl::JoinFutures(absl::MakeSpan(pending_futures))
+        .Map([ready_sequences = std::move(ready_sequences),
+              pending_indices = std::move(pending_indices),
+              finalize = std::move(finalize)](
+                 std::vector<ThunkSequence> pending_sequences) mutable {
+          for (size_t k = 0; k < pending_indices.size(); ++k) {
+            ready_sequences[pending_indices[k]] =
+                std::move(pending_sequences[k]);
+          }
+          return finalize(std::move(ready_sequences));
+        });
+  }
+
+  if (pending_futures.empty()) {
+    return tsl::JoinFutures(absl::MakeSpan(deferred_fusions.unique_entries))
+        .Map([ready_sequences = std::move(ready_sequences),
+              items = std::move(deferred_fusions.items),
+              materialize_deferred = std::move(materialize_deferred),
+              finalize = std::move(finalize)](
+                 const std::vector<KernelReuseCache::Entry>&
+                     resolved_entries) mutable
+             -> absl::StatusOr<ThunkSequence> {
+          ABSL_RETURN_IF_ERROR(
+              materialize_deferred(ready_sequences, items, resolved_entries));
+          return finalize(std::move(ready_sequences));
+        });
+  }
+
+  auto pending_joined = tsl::JoinFutures(absl::MakeSpan(pending_futures));
+  auto entries_joined =
+      tsl::JoinFutures(absl::MakeSpan(deferred_fusions.unique_entries));
+  return std::move(entries_joined)
+      .Map([ready_sequences = std::move(ready_sequences),
+            pending_indices = std::move(pending_indices),
+            pending_joined = std::move(pending_joined),
+            items = std::move(deferred_fusions.items),
+            materialize_deferred = std::move(materialize_deferred),
+            finalize = std::move(finalize)](
+               std::vector<KernelReuseCache::Entry> resolved_entries) mutable
+           -> tsl::Future<ThunkSequence> {
+        return std::move(pending_joined)
+            .Map([ready_sequences = std::move(ready_sequences),
+                  pending_indices = std::move(pending_indices),
+                  items = std::move(items),
+                  resolved_entries = std::move(resolved_entries),
+                  materialize_deferred = std::move(materialize_deferred),
+                  finalize = std::move(finalize)](
+                     std::vector<ThunkSequence> pending_sequences) mutable
+                 -> absl::StatusOr<ThunkSequence> {
+              for (size_t k = 0; k < pending_indices.size(); ++k) {
+                ready_sequences[pending_indices[k]] =
+                    std::move(pending_sequences[k]);
+              }
+              ABSL_RETURN_IF_ERROR(materialize_deferred(ready_sequences, items,
+                                                        resolved_entries));
+              return finalize(std::move(ready_sequences));
+            });
       });
 }
 
@@ -3142,6 +4175,41 @@ std::string Phase(absl::string_view phase_name, const HloModule* module) {
 
 bool UseCache(const DebugOptions& options) {
   return !options.xla_gpu_kernel_cache_file().empty();
+}
+
+// Builds a deterministic target + codegen-options key for InMemoryKernelCache.
+std::string BuildInMemoryKernelCacheTargetKey(
+    const se::DeviceDescription& device_desc, absl::string_view target_triple,
+    absl::string_view data_layout, const DebugOptions& options) {
+  std::string key = absl::StrCat(
+      device_desc.gpu_compute_capability().ToString(), "|",
+      device_desc.driver_version().ToString(), "|",
+      device_desc.runtime_version().ToString(), "|",
+      device_desc.compile_time_toolkit_version().ToString(), "|", target_triple,
+      "|", data_layout, "|", options.xla_gpu_disable_gpuasm_optimizations(),
+      ",", options.xla_gpu_generate_debug_info(), ",",
+      options.xla_gpu_generate_line_info(), ",",
+      options.xla_gpu_fail_ptx_compilation_on_register_spilling(), ",",
+      options.xla_gpu_ftz(), ",", options.xla_gpu_enable_fast_min_max(), ",",
+      options.xla_gpu_deterministic_ops(), ",", options.xla_gpu_enable_pdl(),
+      ",", options.xla_gpu_enable_pdl_launch(), ",",
+      options.xla_gpu_enable_nontemporal_hints(), ",",
+      options.xla_gpu_experimental_enable_triton_warp_specialization(), ",",
+      options.xla_backend_optimization_level(), ",", ReadFastAutotuneEnabled(),
+      "|", options.xla_gpu_cuda_data_dir(), "|",
+      options.xla_gpu_compileiq_db_path(), "|");
+  for (const std::string& flag : options.xla_gpu_ptx_compiler_extra_flags()) {
+    absl::StrAppend(&key, flag, ";");
+  }
+  absl::StrAppend(&key, "|");
+  std::vector<std::pair<std::string, std::string>> extra_opts(
+      options.xla_backend_extra_options().begin(),
+      options.xla_backend_extra_options().end());
+  absl::c_sort(extra_opts);
+  for (const auto& [k, v] : extra_opts) {
+    absl::StrAppend(&key, k, "=", v, ";");
+  }
+  return key;
 }
 
 // TODO(b/583669354): Pass the gpu_allocator_config as a parameter.
@@ -3235,6 +4303,11 @@ absl::StatusOr<std::unique_ptr<BufferAssignment>> RunBufferAssignment(
   BufferAssigner::Options opts = CreateBufferAssignerOptions(options);
   opts.allocate_buffers_for_constants = true;
   opts.temp_buffer_color = color;
+  // BufferAssigner::RunAssignBuffersWithFallback requires temp_buffer_color to
+  // be unset or 0.
+  if (color.has_value() && *color != 0) {
+    opts.enable_fallback = false;
+  }
 
   std::unique_ptr<HloOrdering> hlo_ordering;
   switch (GetEffectiveCommandBufferSchedulingMode(options)) {
@@ -3272,7 +4345,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
     KernelCompiler* compiler,
     xla::cpu::TargetMachineOptions cpu_target_machine_options,
-    MlirContextPool* mlir_context_pool) {
+    MlirContextPool* mlir_context_pool, tsl::thread::ThreadPool* thread_pool,
+    std::shared_ptr<InMemoryKernelCache> in_memory_kernel_cache) {
   tsl::profiler::TraceMe traceme("CompileModuleToThunks");
   const se::DeviceDescription& device_desc =
       gpu_topology.gpu_target_config().device_description;
@@ -3286,13 +4360,18 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
                           std::move(buffer_size_bytes_function)));
 
   std::optional<BufferAllocation::Slice> rng_state_slice;
-  if (absl::c_any_of(
-          hlo_module->computations(), [](const HloComputation* computation) {
-            return absl::c_any_of(
-                computation->instructions(), [](const HloInstruction* instr) {
-                  return instr->opcode() == HloOpcode::kRngGetAndUpdateState;
-                });
-          })) {
+  if (absl::c_any_of(hlo_module->computations(),
+                     [](const HloComputation* computation) {
+                       if (computation->IsFusionComputation()) {
+                         return false;
+                       }
+                       return absl::c_any_of(
+                           computation->instructions(),
+                           [](const HloInstruction* instr) {
+                             return instr->opcode() ==
+                                    HloOpcode::kRngGetAndUpdateState;
+                           });
+                     })) {
     ABSL_ASSIGN_OR_RETURN(BufferAllocation * rng_state_allocation,
                           results.buffer_assignment->AddPersistentAllocation(
                               kRngStateSizeBytes, RngStateInitialBytes()));
@@ -3323,6 +4402,15 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();
+  if (thread_pool != nullptr) {
+    thunk_emitter_context.kernel_cache().SetThreadPool(thread_pool);
+  }
+  if (!use_cache && in_memory_kernel_cache != nullptr) {
+    thunk_emitter_context.kernel_cache().SetBackingCache(
+        std::move(in_memory_kernel_cache),
+        BuildInMemoryKernelCacheTargetKey(device_desc, target_triple,
+                                          data_layout, options));
+  }
   ScopedAnnotation annotation(Phase("XlaEmitLlvmIr", hlo_module));
   uint64_t start_usecs = tsl::Env::Default()->NowMicros();
 
@@ -3349,6 +4437,7 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
   }
 
   absl::StatusOr<ThunkSequence> thunks = std::move(future_thunks).Await();
+  thunk_emitter_context.kernel_cache().WaitForPending();
   if (has_constants_module) {
     ABSL_ASSIGN_OR_RETURN(results.constants_binary,
                           std::move(future_constants_binary).Await());

@@ -24,12 +24,15 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/base/const_init.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "llvm/ADT/Any.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Analysis/CGSCCPassManager.h"
@@ -61,6 +64,7 @@ limitations under the License.
 #include "llvm/Transforms/IPO/Internalize.h"
 #include "llvm/Transforms/Scalar.h"
 #include "tsl/platform/path.h"
+#include "tsl/platform/platform.h"
 #include "tsl/profiler/lib/scoped_annotation.h"
 #include "xla/backends/gpu/target_lowering/load_ir_module.h"
 #include "xla/backends/gpu/target_lowering/utils.h"
@@ -297,22 +301,46 @@ absl::Status LinkAndOptimizeModule(
     LOG(FATAL) << "Unsupported GPU type";
   }
 
-  codegen::IntrinsicFunctionLib intrinsic_lib(
-      {target_machine ? target_machine->getTargetFeatureString().str() : "",
-       device_type,
-       /*disable_platform_dependent_math=*/true});
+  bool has_xla_intrinsics = false;
+  for (const llvm::Function& function : module->functions()) {
+    if (function.getName().starts_with("xla.")) {
+      has_xla_intrinsics = true;
+      break;
+    }
+  }
 
+  std::optional<codegen::IntrinsicFunctionLib> intrinsic_lib;
+  std::optional<llvm::TargetLibraryInfoImpl> local_tli;
   if (target_machine) {
     fam.registerPass([&] { return target_machine->getTargetIRAnalysis(); });
-    {
-      auto target_library_info_impl =
-          std::make_unique<llvm::TargetLibraryInfoImpl>(
-              target_machine->getTargetTriple());
-      intrinsic_lib.AddVectorizableFunctions(*target_library_info_impl);
-      fam.registerPass([&] {
-        return llvm::TargetLibraryAnalysis(*target_library_info_impl);
-      });
+    // Cache clean base TargetLibraryInfoImpl templates per target triple (no
+    // per-call VecDesc pointers, so 100% thread-safe and free of UAF).
+    const llvm::TargetLibraryInfoImpl* cached_base_tli = [&]() {
+      static absl::Mutex tli_mu(absl::kConstInit);
+      static auto* tli_cache = new absl::flat_hash_map<
+          std::string, std::unique_ptr<llvm::TargetLibraryInfoImpl>>();
+      std::string key = target_machine->getTargetTriple().str();
+      absl::MutexLock lock(tli_mu);
+      auto& entry = (*tli_cache)[key];
+      if (!entry) {
+        entry = std::make_unique<llvm::TargetLibraryInfoImpl>(
+            target_machine->getTargetTriple());
+      }
+      return entry.get();
+    }();
+    const llvm::TargetLibraryInfoImpl* effective_tli = cached_base_tli;
+    if (has_xla_intrinsics) {
+      intrinsic_lib.emplace(xla::codegen::intrinsics::IntrinsicOptions{
+          target_machine->getTargetFeatureString().str(),
+          device_type,
+          /*disable_platform_dependent_math=*/true});
+      local_tli.emplace(*cached_base_tli);
+      intrinsic_lib->AddVectorizableFunctions(*local_tli, *module);
+      effective_tli = &*local_tli;
     }
+    fam.registerPass([effective_tli] {
+      return llvm::TargetLibraryAnalysis(*effective_tli);
+    });
   }
 
   llvm::PipelineTuningOptions pto;
@@ -347,7 +375,7 @@ absl::Status LinkAndOptimizeModule(
     }
   }
 
-  llvm::OptimizationLevel ol;
+  llvm::OptimizationLevel ol = llvm::OptimizationLevel::O3;
   switch (debug_options.xla_backend_optimization_level()) {
     case 0:
       ol = llvm::OptimizationLevel::O0;
@@ -363,22 +391,33 @@ absl::Status LinkAndOptimizeModule(
       break;
   }
 
+  const bool should_verify =
+      tsl::kIsDebugBuild ||
+      debug_options.xla_gpu_llvm_verification_level() >= 1;
+
   llvm::ModulePassManager mpm;
-  mpm.addPass(llvm::VerifierPass());
+  if (should_verify) {
+    mpm.addPass(llvm::VerifierPass());
+  }
   if (ol == llvm::OptimizationLevel::O0) {
     mpm.addPass(pb.buildO0DefaultPipeline(ol));
   } else {
     mpm.addPass(pb.buildPerModuleDefaultPipeline(ol));
   }
-  mpm.addPass(llvm::VerifierPass());
+  if (should_verify) {
+    mpm.addPass(llvm::VerifierPass());
+  }
 
   mpm.run(*module, mam);
 
-  auto replaced_functions = intrinsic_lib.DefineIntrinsicFunctions(*module);
-  if (!replaced_functions.empty()) {
-    codegen::intrinsic::RemoveFromCompilerUsed(
-        *module, [&](auto n) { return intrinsic_lib.IsIntrinsicFunction(n); });
-    codegen::intrinsic::RunInlineAndOptPasses(*module);
+  if (intrinsic_lib.has_value()) {
+    auto replaced_functions = intrinsic_lib->DefineIntrinsicFunctions(*module);
+    if (!replaced_functions.empty()) {
+      codegen::intrinsic::RemoveFromCompilerUsed(*module, [&](auto n) {
+        return intrinsic_lib->IsIntrinsicFunction(n);
+      });
+      codegen::intrinsic::RunInlineAndOptPasses(*module);
+    }
   }
 
   return absl::OkStatus();

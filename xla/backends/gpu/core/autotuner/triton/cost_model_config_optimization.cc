@@ -360,6 +360,19 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
       detail::ParseCostModelGemmTilingOptions(
           debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options()));
 
+  std::optional<int> top_max_same_mnk;
+  const auto& raw_options =
+      debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options();
+  if (auto it = raw_options.find("max_same_mnk"); it != raw_options.end()) {
+    int val = 0;
+    if (absl::SimpleAtoi(it->second, &val)) {
+      top_max_same_mnk = val;
+    } else {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Could not parse 'max_same_mnk' value: ", it->second));
+    }
+  }
+
   VLOG(1) << "Performing Cost Model config optimizations with "
           << options.ToString();
 
@@ -396,8 +409,8 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
     VLOG(1) << "Cost Model: Selecting top " << *options.top << " configs from "
             << (options.top_from_default ? "default" : "exhaustive") << " set";
 
-    current_set =
-        detail::GetTopEstimatedConfigs(base_config_set, *options.top, nullptr);
+    current_set = detail::GetTopEstimatedConfigs(
+        base_config_set, *options.top, nullptr, top_max_same_mnk);
 
     // We're overriding the original set, so we can drop original configs.
     must_keep_original_configs = false;

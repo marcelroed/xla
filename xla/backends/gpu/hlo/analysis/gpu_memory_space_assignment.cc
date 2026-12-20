@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_assignment.pb.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/decision.h"
@@ -513,6 +514,15 @@ BufferAssigner::Options CreateBufferAssignerOptions(
   opts.can_use_allocation = BufferAssigner::AllowCrossColorReuse(
       static_cast<int>(MemorySpaceColor::kDefault),
       static_cast<int>(MemorySpaceColor::kCollective));
+
+  // Use single-pass SPATIAL heap packing instead of DEFAULT (which runs both
+  // SPATIAL and TEMPORAL and picks the smaller heap). Enabling fallback
+  // automatically retries TEMPORAL if SPATIAL exceeds the device memory limit
+  // (thunk_emitter.cc disables fallback when a non-zero temp_buffer_color is
+  // set, which RunAssignBuffersWithFallback does not support).
+  opts.buffer_assignment_algorithm =
+      buffer_assignment::BufferAssignmentAlgorithmProto::SPATIAL;
+  opts.enable_fallback = true;
   return opts;
 }
 

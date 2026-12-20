@@ -30,14 +30,24 @@ namespace xla {
 inline constexpr absl::string_view kMultiModuleCustomCallTarget =
     "_xla_multi_module_call";
 
+// Frontend attribute placed on `_xla_multi_module_call` custom calls when
+// `HloModuleStitcher` should inline the stitched submodule directly into the
+// caller computation (exposing dead tuple outputs and eliminating kCall
+// overhead) instead of emitting a `kCall` instruction.
+inline constexpr absl::string_view kMultiModuleInlineAttr =
+    "_xla_multi_module_inline";
+
 // A pass that stitches optimized submodules back into the main module,
 // replacing _xla_multi_module_call custom calls with standard kCall
-// instructions.
+// instructions (or inlining them directly when `inline_stitched_calls` is true
+// or the custom call carries `kMultiModuleInlineAttr="true"`).
 class HloModuleStitcher final : public HloModulePass {
  public:
   explicit HloModuleStitcher(
-      const absl::flat_hash_map<std::string, HloModule*>& optimized_modules)
-      : optimized_modules_(optimized_modules) {}
+      const absl::flat_hash_map<std::string, HloModule*>& optimized_modules,
+      bool inline_stitched_calls = false)
+      : optimized_modules_(optimized_modules),
+        inline_stitched_calls_(inline_stitched_calls) {}
   ~HloModuleStitcher() override = default;
 
   absl::string_view name() const final { return "hlo-module-stitcher"; }
@@ -49,6 +59,7 @@ class HloModuleStitcher final : public HloModulePass {
 
  private:
   const absl::flat_hash_map<std::string, HloModule*>& optimized_modules_;
+  bool inline_stitched_calls_ = false;
   // Tracks modules currently on the recursion stack to detect circular
   // dependencies.
   absl::flat_hash_set<const HloModule*> visiting_modules_;

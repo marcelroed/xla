@@ -83,6 +83,9 @@ void RecordPassEndMetadata(HloModule& module, absl::string_view pass_name,
 absl::Status HloPassPipeline::RunInvariantCheckers(
     HloModule* hlo, absl::string_view after_pass_name,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  if (invariant_checkers_.empty()) {
+    return absl::OkStatus();
+  }
   tsl::profiler::TraceMe traceme("RunInvariantCheckers");
   for (auto& invariant_checker : invariant_checkers_) {
     VLOG(1) << "    Invariant checker " << invariant_checker->name();

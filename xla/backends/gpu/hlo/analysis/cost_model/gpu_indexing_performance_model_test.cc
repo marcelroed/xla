@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -803,19 +804,20 @@ ENTRY main {
   constexpr int64_t kParam1SizeBytes = 911 * 4;
   constexpr int64_t kOutputSizeBytes = 512 * 911 * 4;
 
-  // Launch grid consists of 256 blocks. Each block reads 1 tile of shape [2,
-  // 911] from param_0 and full param_1. In total param_0 is read once and
-  // param_1 is read 256 times.
-  constexpr int64_t kExpectedBytesRead =
-      kParam0SizeBytes + 256 * kParam1SizeBytes;
-
+  // The bounded search selects a single row per block. The exhaustive
+  // search selects two. Each block reads all of param_1, while param_0
+  // is read exactly once across the grid.
+  const bool fast = FastAutotuneEnabled();
+  const int64_t rows_per_block = fast ? 1 : 2;
+  const int64_t blocks = 512 / rows_per_block;
   EXPECT_EQ(tiled_runtime_data.block_level_parameters.output_tile_sizes.size(),
             1);
   EXPECT_THAT(tiled_runtime_data.block_level_parameters.output_tile_sizes[0],
-              ElementsAre(2, 1024));
-  EXPECT_EQ(tiled_runtime_data.block_level_parameters.num_warps, 4);
+              ElementsAre(rows_per_block, 1024));
+  EXPECT_EQ(tiled_runtime_data.block_level_parameters.num_warps, fast ? 2 : 4);
 
-  EXPECT_EQ(tiled_runtime_data.runtime_data.bytes_read, kExpectedBytesRead);
+  EXPECT_EQ(tiled_runtime_data.runtime_data.bytes_read,
+            kParam0SizeBytes + blocks * kParam1SizeBytes);
   EXPECT_EQ(tiled_runtime_data.runtime_data.bytes_written, kOutputSizeBytes);
   EXPECT_NEAR(
       absl::ToDoubleMicroseconds(tiled_runtime_data.runtime_data.exec_time), 5,

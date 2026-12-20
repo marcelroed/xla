@@ -925,24 +925,29 @@ absl::Status AlgebraicSimplifierVisitor::HandleAbs(HloInstruction* abs) {
 }
 
 absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
-  HloInstruction *lhs, *rhs;
-  CHECK(Match(add, m::Add(m::Op(&lhs), m::Op(&rhs))));
+  HloInstruction* lhs = add->mutable_operand(0);
+  HloInstruction* rhs = add->mutable_operand(1);
 
   // A + 0 => A
   VLOG(10) << "trying transform [A + 0 => A]: " << add->ToString();
-  if (IsAll(rhs, 0) && ReplaceInstructionIfCompatible(add, lhs)) {
+  const HloInstruction* rhs_const = UnwrapToConstant(rhs);
+  if (rhs_const != nullptr && rhs_const->literal().IsAll(0) &&
+      ReplaceInstructionIfCompatible(add, lhs)) {
     return absl::OkStatus();
   }
   // 0 + A => A
   VLOG(10) << "trying transform [0 + A => A]: " << add->ToString();
-  if (IsAll(lhs, 0) && ReplaceInstructionIfCompatible(add, rhs)) {
+  const HloInstruction* lhs_const = UnwrapToConstant(lhs);
+  if (lhs_const != nullptr && lhs_const->literal().IsAll(0) &&
+      ReplaceInstructionIfCompatible(add, rhs)) {
     return absl::OkStatus();
   }
 
   // Canonicalization: Put constants on the right.  This makes the reassociation
   // rules below simpler.
   VLOG(10) << "trying transform [Const + A => A + Const]";
-  if (Match(add, m::Add(m::Constant(), m::NonConstant()))) {
+  if (lhs->opcode() == HloOpcode::kConstant &&
+      rhs->opcode() != HloOpcode::kConstant) {
     return ReplaceWithNewInstruction(
         add,
         HloInstruction::CreateBinary(add->shape(), HloOpcode::kAdd, rhs, lhs));
@@ -956,9 +961,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   //
   VLOG(10) << "trying transform [(A + C1) + C2 => A + (C1 + C2)]";
   HloInstruction *a, *c1, *c2;
-  if (((!ShapeUtil::ElementIsFloating(add->shape()) &&
-        !ShapeUtil::ElementIsComplex(add->shape())) ||
-       options_.enable_fast_math()) &&
+  const bool can_reassociate_add =
+      (!ShapeUtil::ElementIsFloating(add->shape()) &&
+       !ShapeUtil::ElementIsComplex(add->shape())) ||
+      options_.enable_fast_math();
+  if (can_reassociate_add && lhs->opcode() == HloOpcode::kAdd &&
+      (rhs->opcode() == HloOpcode::kConstant ||
+       rhs->opcode() == HloOpcode::kBroadcast) &&
       (Match(add, m::Add(m::Add(m::NonConstant(&a), m::Constant(&c1)),
                          m::Constant(&c2))) ||
        Match(add, m::Add(m::Add(m::NonConstant(&a),
@@ -977,9 +986,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   }
 
   VLOG(10) << "trying transform [(C1 - A) + C2 => (C1 + C2) - A]";
-  if (((!ShapeUtil::ElementIsFloating(add->shape()) &&
-        !ShapeUtil::ElementIsComplex(add->shape())) ||
-       options_.enable_fast_math()) &&
+  if (can_reassociate_add && lhs->opcode() == HloOpcode::kSubtract &&
+      (rhs->opcode() == HloOpcode::kConstant ||
+       rhs->opcode() == HloOpcode::kBroadcast) &&
       (Match(add, m::Add(m::Subtract(m::Constant(&c1), m::NonConstant(&a)),
                          m::Constant(&c2))) ||
        Match(add, m::Add(m::Subtract(m::Broadcast(m::ConstantScalar(&c1)),
@@ -1000,11 +1009,13 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   // A + (B - A) => B
   // (B - A) + A => B
   HloInstruction *x, *y, *x2;
-  if (Match(add,
-            m::AddAnyOrder(m::Op(&x), m::Subtract(m::Op(&y), m::Op(&x2)))) &&
-      x == x2 &&
+  if ((lhs->opcode() == HloOpcode::kSubtract ||
+       rhs->opcode() == HloOpcode::kSubtract) &&
       (ShapeUtil::ElementIsIntegral(add->shape()) ||
-       options_.enable_fast_math())) {
+       options_.enable_fast_math()) &&
+      Match(add,
+            m::AddAnyOrder(m::Op(&x), m::Subtract(m::Op(&y), m::Op(&x2)))) &&
+      x == x2) {
     VLOG(10) << "trying transform [x + (y - x) => y]: " << add->ToString();
     if (ReplaceInstructionIfCompatible(add, y)) {
       return absl::OkStatus();
@@ -1029,7 +1040,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   // dynamic_update_slice (fullshape)
   //
   // This is pattern is discovered in control flow V2 gradient update.
-  if (Match(add,
+  if ((lhs->opcode() == HloOpcode::kDynamicUpdateSlice ||
+       rhs->opcode() == HloOpcode::kDynamicUpdateSlice) &&
+      Match(add,
             m::AddAnyOrder(
                 m::Op(&lhs),
                 m::Op(&rhs)
@@ -1077,12 +1090,14 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   //    done nonetheless. This might cause numerical differences even if there
   //    is no underflow or overflow.
   HloInstruction *b, *c;
-  if (((Match(lhs, m::Multiply(m::Op(&a), m::Op(&c))) &&
+  if (lhs->opcode() == HloOpcode::kMultiply &&
+      rhs->opcode() == HloOpcode::kMultiply &&
+      // Make sure we would decrease the number of multiplies.
+      lhs->user_count() == 1 && rhs->user_count() == 1 &&
+      ((Match(lhs, m::Multiply(m::Op(&a), m::Op(&c))) &&
         Match(rhs, m::MultiplyAnyOrder(m::Op().Is(c), m::Op(&b)))) ||
        (Match(lhs, m::Multiply(m::Op(&c), m::Op(&a))) &&
         Match(rhs, m::MultiplyAnyOrder(m::Op().Is(c), m::Op(&b))))) &&
-      // Make sure we would decrease the number of multiplies.
-      (lhs->user_count() == 1 && rhs->user_count() == 1) &&
       (ShapeUtil::ElementIsIntegral(add->shape()) ||
        options_.enable_floats_are_real() || IsAllFpConstantPowerOf2(c))) {
     return ReplaceWithNewInstruction(
@@ -1094,6 +1109,11 @@ absl::Status AlgebraicSimplifierVisitor::HandleAdd(HloInstruction* add) {
   }
 
   if (options_.is_layout_sensitive()) {
+    return absl::OkStatus();
+  }
+
+  if (lhs->opcode() != HloOpcode::kScatter &&
+      rhs->opcode() != HloOpcode::kScatter) {
     return absl::OkStatus();
   }
 
@@ -1580,27 +1600,29 @@ absl::Status AlgebraicSimplifierVisitor::HandleBitcast(
 
   // Simplify bitcast(unary_elementwise(bitcast(x))) to
   // bitcast(unary_elementwise(x)).
-  if (HloInstruction* unary_op, * inner_bitcast;
-      Match(bitcast,
-            m::Bitcast(m::Op(&unary_op)
-                           .WithPredicate([](const HloInstruction* instr) {
-                             return instr->IsElementwise() &&
-                                    HloPredicateIsNotOp<HloOpcode::kFusion>(
-                                        instr) &&
-                                    instr->operand_count() == 1 &&
-                                    instr->user_count() == 1;
-                           })
-                           .WithOperand(0, m::Bitcast(&inner_bitcast)))) &&
-      ShapeUtil::SameElementType(bitcast->shape(), unary_op->shape()) &&
-      ShapeUtil::SameElementType(unary_op->shape(), inner_bitcast->shape()) &&
-      ShapeUtil::SameElementType(inner_bitcast->shape(),
-                                 inner_bitcast->operand(0)->shape()) &&
-      not_tiled(*inner_bitcast) && not_tiled(*inner_bitcast->operand(0))) {
-    auto new_unary = unary_op->parent()->AddInstruction(
-        unary_op->CloneWithNewOperands(inner_bitcast->operand(0)->shape(),
-                                       {inner_bitcast->mutable_operand(0)}));
-    return ReplaceWithNewInstruction(
-        bitcast, HloInstruction::CreateBitcast(bitcast->shape(), new_unary));
+  {
+    HloInstruction* unary_op = bitcast->mutable_operand(0);
+    if (unary_op->operand_count() == 1 && unary_op->user_count() == 1 &&
+        unary_op->opcode() != HloOpcode::kFusion &&
+        unary_op->operand(0)->opcode() == HloOpcode::kBitcast &&
+        unary_op->IsElementwise()) {
+      HloInstruction* inner_bitcast = unary_op->mutable_operand(0);
+      if (ShapeUtil::SameElementType(bitcast->shape(), unary_op->shape()) &&
+          ShapeUtil::SameElementType(unary_op->shape(),
+                                     inner_bitcast->shape()) &&
+          ShapeUtil::SameElementType(inner_bitcast->shape(),
+                                     inner_bitcast->operand(0)->shape()) &&
+          not_tiled(*inner_bitcast) &&
+          not_tiled(*inner_bitcast->operand(0))) {
+        auto new_unary = unary_op->parent()->AddInstruction(
+            unary_op->CloneWithNewOperands(
+                inner_bitcast->operand(0)->shape(),
+                {inner_bitcast->mutable_operand(0)}));
+        return ReplaceWithNewInstruction(
+            bitcast,
+            HloInstruction::CreateBitcast(bitcast->shape(), new_unary));
+      }
+    }
   }
 
   // If a bitcast feeds a bitcast, make it a single bitcast.
@@ -2816,6 +2838,11 @@ absl::StatusOr<bool>
 AlgebraicSimplifierVisitor::RemoveDegenerateDimensionFromDot(
     HloDotInstruction* dot) {
   const Shape& lhs_shape = dot->operand(0)->shape();
+  const Shape& rhs_shape = dot->operand(1)->shape();
+  if (!ShapeUtil::HasDegenerateDimensions(lhs_shape) &&
+      !ShapeUtil::HasDegenerateDimensions(rhs_shape)) {
+    return false;
+  }
   int64_t num_degenerate_lhs_dims = 0;
   std::vector<int64_t> lhs_dimension_map(lhs_shape.dimensions().size(), -1);
   for (int64_t i = 0; i < lhs_shape.dimensions().size(); ++i) {
@@ -2826,7 +2853,6 @@ AlgebraicSimplifierVisitor::RemoveDegenerateDimensionFromDot(
     }
   }
 
-  const Shape& rhs_shape = dot->operand(1)->shape();
   int64_t num_degenerate_rhs_dims = 0;
   std::vector<int64_t> rhs_dimension_map(rhs_shape.dimensions().size(), -1);
   for (int64_t i = 0; i < rhs_shape.dimensions().size(); ++i) {
@@ -3069,9 +3095,12 @@ bool IsParameterLike(const HloInstruction* inst) {
 
 absl::StatusOr<bool> AlgebraicSimplifierVisitor::MoveDotParamToRhs(
     HloDotInstruction* dot) {
+  if (!options_.enable_move_dot_param_to_rhs()) {
+    return false;
+  }
   const bool swap_operands =
       IsParameterLike(dot->operand(0)) && !IsParameterLike(dot->operand(1));
-  if (!swap_operands || !options_.enable_move_dot_param_to_rhs()) {
+  if (!swap_operands) {
     return false;
   }
   // If operand0 is parameter-like, but operand1 is not, swap the two operands.
@@ -3164,6 +3193,12 @@ HloInstruction* AlgebraicSimplifierVisitor::AddReduce(
 
 absl::StatusOr<HloInstruction*> AlgebraicSimplifierVisitor::OptimizeDotOfConcat(
     HloInstruction* dot) {
+  HloInstruction* lhs = dot->mutable_operand(0);
+  HloInstruction* rhs = dot->mutable_operand(1);
+  if (lhs->opcode() != HloOpcode::kConstant &&
+      rhs->opcode() != HloOpcode::kConstant) {
+    return nullptr;
+  }
   const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
   if (dnums.lhs_contracting_dimensions_size() != 1 ||
       dnums.lhs_batch_dimensions_size() != 0 ||
@@ -3173,8 +3208,6 @@ absl::StatusOr<HloInstruction*> AlgebraicSimplifierVisitor::OptimizeDotOfConcat(
 
   const int64_t lhs_contracting_dim = dnums.lhs_contracting_dimensions(0);
   const int64_t rhs_contracting_dim = dnums.rhs_contracting_dimensions(0);
-  HloInstruction *lhs, *rhs;
-  CHECK(Match(dot, m::Dot(m::Op(&lhs), m::Op(&rhs))));
 
   ABSL_ASSIGN_OR_RETURN(
       HloInstruction * optimized_lhs_concat,
@@ -3308,6 +3341,10 @@ AlgebraicSimplifierVisitor::OptimizeDotOfConcatHelper(
 
 absl::StatusOr<HloInstruction*> AlgebraicSimplifierVisitor::OptimizeDotOfGather(
     HloInstruction* dot) {
+  if (dot->operand(0)->opcode() != HloOpcode::kConstant &&
+      dot->operand(1)->opcode() != HloOpcode::kConstant) {
+    return nullptr;
+  }
   const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
   if (dnums.lhs_contracting_dimensions_size() != 1 ||
       dnums.lhs_batch_dimensions_size() != 0 ||
@@ -3452,23 +3489,21 @@ AlgebraicSimplifierVisitor::OptimizeDotOfReorderContractingDims(
   if (options_.is_layout_sensitive()) {
     return nullptr;
   }
+  if (!dot->operand(0)->IsConstant() && !dot->operand(1)->IsConstant()) {
+    return nullptr;
+  }
+  const DotDimensionNumbers& orig_dnums = dot->dot_dimension_numbers();
+  if (orig_dnums.lhs_contracting_dimensions_size() != 1) {
+    return nullptr;
+  }
 
   // Canonicalize dot(<constant>, rhs) to dot(rhs, <constant>) to make the
   // remainder of this function easier.
-  auto dnums = dot->dot_dimension_numbers();
-  auto lhs_contracting_dims = dnums.lhs_contracting_dimensions();
-  auto rhs_contracting_dims = dnums.rhs_contracting_dimensions();
   auto* lhs = dot->mutable_operand(0);
   auto* rhs = dot->mutable_operand(1);
-  if (dot->operand(0)->IsConstant()) {
+  const bool swapped_const = lhs->IsConstant();
+  if (swapped_const) {
     std::swap(lhs, rhs);
-    std::swap(lhs_contracting_dims, rhs_contracting_dims);
-  }
-
-  // Require single contracting dim to make the implementation easier to
-  // track contracting dims.
-  if (dnums.lhs_contracting_dimensions_size() != 1) {
-    return nullptr;
   }
 
   // Pattern match Dot(reshape(transpose(input), constant))
@@ -3480,6 +3515,13 @@ AlgebraicSimplifierVisitor::OptimizeDotOfReorderContractingDims(
              m::Reshape(&reshape, m::Transpose(&transpose, m::Op(&input)))) ||
       !Match(rhs, m::Constant(&constant))) {
     return nullptr;
+  }
+
+  auto dnums = orig_dnums;
+  auto lhs_contracting_dims = dnums.lhs_contracting_dimensions();
+  auto rhs_contracting_dims = dnums.rhs_contracting_dimensions();
+  if (swapped_const) {
+    std::swap(lhs_contracting_dims, rhs_contracting_dims);
   }
 
   // Check that reshape squishes some dims into one dim and that this one
@@ -3659,7 +3701,6 @@ AlgebraicSimplifierVisitor::OptimizeDotOfReorderContractingDims(
 absl::StatusOr<HloInstruction*>
 AlgebraicSimplifierVisitor::AssociativeReorderDotOperator(
     HloDotInstruction* dot) {
-  DotDimensionNumbers dnums = dot->dot_dimension_numbers();
   HloInstruction* lhs = dot->mutable_operand(0);
   HloInstruction* rhs = dot->mutable_operand(1);
 
@@ -3683,6 +3724,7 @@ AlgebraicSimplifierVisitor::AssociativeReorderDotOperator(
   }
 
   if (lhs_to_rhs || rhs_to_lhs) {
+    const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
     HloInstruction* reordered = reorder_to;
     HloInstruction* unreordered = reorder_from->mutable_operand(0);
     DotDimensionNumbers new_dnums = dnums;
@@ -5246,48 +5288,50 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
     HloInstruction* multiply) {
   HloInstruction *lhs, *rhs;
   CHECK(Match(multiply, m::Multiply(m::Op(&lhs), m::Op(&rhs))));
+  const HloInstruction* rhs_const = UnwrapToConstant(rhs);
   // LHS*1 => LHS
   VLOG(10) << "trying transform [LHS*1 => LHS]: " << multiply->ToString();
-  if (IsAll(rhs, 1) && ReplaceInstructionIfCompatible(multiply, lhs)) {
-    return absl::OkStatus();
-  }
-  // 1*RHS => RHS
-  VLOG(10) << "trying transform [1*RHS => RHS]: " << multiply->ToString();
-  if (IsAll(lhs, 1) && ReplaceInstructionIfCompatible(multiply, rhs)) {
-    return absl::OkStatus();
-  }
-
-  // 0*RHS => 0. Only applies for integral types for correct NaN-handling.
-  if (IsAll(lhs, 0) &&
-      (options_.enable_fast_math() ||
-       primitive_util::IsIntegralType(multiply->shape().element_type())) &&
+  if (rhs_const != nullptr && rhs_const->literal().IsAll(1) &&
       ReplaceInstructionIfCompatible(multiply, lhs)) {
     return absl::OkStatus();
   }
-  // LHS*0 => 0
-  if (IsAll(rhs, 0) &&
-      (options_.enable_fast_math() ||
-       primitive_util::IsIntegralType(multiply->shape().element_type())) &&
+  const HloInstruction* lhs_const = UnwrapToConstant(lhs);
+  // 1*RHS => RHS
+  VLOG(10) << "trying transform [1*RHS => RHS]: " << multiply->ToString();
+  if (lhs_const != nullptr && lhs_const->literal().IsAll(1) &&
       ReplaceInstructionIfCompatible(multiply, rhs)) {
     return absl::OkStatus();
   }
 
+  // 0*RHS => 0 and LHS*0 => 0. Only applies for integral types for correct
+  // NaN-handling unless fast math is enabled.
+  if (options_.enable_fast_math() ||
+      primitive_util::IsIntegralType(multiply->shape().element_type())) {
+    if (lhs_const != nullptr && lhs_const->literal().IsAll(0) &&
+        ReplaceInstructionIfCompatible(multiply, lhs)) {
+      return absl::OkStatus();
+    }
+    if (rhs_const != nullptr && rhs_const->literal().IsAll(0) &&
+        ReplaceInstructionIfCompatible(multiply, rhs)) {
+      return absl::OkStatus();
+    }
+  }
+
   {
     // Mul(Negate(A), Negate(B)) => Mul(A, B)
-    HloInstruction *a, *b;
-    if (Match(multiply,
-              m::Multiply(m::Negate(m::Op(&a)), m::Negate(m::Op(&b))))) {
-      ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(0, a));
-      ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(1, b));
+    if (lhs->opcode() == HloOpcode::kNegate &&
+        rhs->opcode() == HloOpcode::kNegate) {
+      ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(0, lhs->mutable_operand(0)));
+      ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(1, rhs->mutable_operand(0)));
       MarkAsChanged();
       return absl::OkStatus();
     }
   }
 
   {
-    HloInstruction* abs_operand;
-    if (lhs == rhs && Match(lhs, m::Abs(m::Op(&abs_operand))) &&
-        !ShapeUtil::ElementIsComplex(abs_operand->shape())) {
+    if (lhs == rhs && lhs->opcode() == HloOpcode::kAbs &&
+        !ShapeUtil::ElementIsComplex(lhs->operand(0)->shape())) {
+      HloInstruction* abs_operand = lhs->mutable_operand(0);
       ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(0, abs_operand));
       ABSL_RETURN_IF_ERROR(multiply->ReplaceOperandWith(1, abs_operand));
       MarkAsChanged();
@@ -5298,7 +5342,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
   {
     HloInstruction *convert_operand, *operand;
     // Mul(Convert(Pred), operand) => select(pred, operand, 0)
-    if (Match(multiply,
+    if ((lhs->opcode() == HloOpcode::kConvert ||
+         rhs->opcode() == HloOpcode::kConvert) &&
+        Match(multiply,
               m::MultiplyAnyOrder(
                   m::Op(&operand),
                   m::Convert(
@@ -5313,45 +5359,115 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
     }
   }
 
-  {
-    HloInstruction *a, *b, *c1, *c2;
-    // Mul(Mul(x, constant1), Mul(y, constant2)) => Mul(Mul(x, y),
-    // constant1*constant2)
-    if (((!ShapeUtil::ElementIsFloating(multiply->shape()) &&
-          !ShapeUtil::ElementIsComplex(multiply->shape())) ||
-         options_.enable_fast_math()) &&
-        Match(multiply,
-              m::MultiplyAnyOrder(
-                  m::MultiplyAnyOrder(m::NonConstant(&a), m::Constant(&c1)),
-                  m::MultiplyAnyOrder(m::NonConstant(&b), m::Constant(&c2))))) {
-      ABSL_ASSIGN_OR_RETURN(auto* product_of_constants,
-                            MakeBinaryHlo(HloOpcode::kMultiply, c1, c2));
-      if (ShapeUtil::IsScalar(product_of_constants->shape()) &&
-          !ShapeUtil::IsScalar(multiply->shape())) {
-        product_of_constants =
-            multiply->AddInstruction(HloInstruction::CreateBroadcast(
-                multiply->shape(), product_of_constants, {}));
-      }
+  const bool can_reassociate_mul =
+      (!ShapeUtil::ElementIsFloating(multiply->shape()) &&
+       !ShapeUtil::ElementIsComplex(multiply->shape())) ||
+      options_.enable_fast_math();
+  if (can_reassociate_mul &&
+      (lhs->opcode() == HloOpcode::kMultiply ||
+       rhs->opcode() == HloOpcode::kMultiply)) {
+    {
+      HloInstruction *a, *b, *c1, *c2;
+      // Mul(Mul(x, constant1), Mul(y, constant2)) => Mul(Mul(x, y),
+      // constant1*constant2)
+      if (lhs->opcode() == HloOpcode::kMultiply &&
+          rhs->opcode() == HloOpcode::kMultiply &&
+          Match(multiply,
+                m::MultiplyAnyOrder(
+                    m::MultiplyAnyOrder(m::NonConstant(&a), m::Constant(&c1)),
+                    m::MultiplyAnyOrder(m::NonConstant(&b),
+                                        m::Constant(&c2))))) {
+        ABSL_ASSIGN_OR_RETURN(auto* product_of_constants,
+                              MakeBinaryHlo(HloOpcode::kMultiply, c1, c2));
+        if (ShapeUtil::IsScalar(product_of_constants->shape()) &&
+            !ShapeUtil::IsScalar(multiply->shape())) {
+          product_of_constants =
+              multiply->AddInstruction(HloInstruction::CreateBroadcast(
+                  multiply->shape(), product_of_constants, {}));
+        }
 
-      return ReplaceWithNewInstruction(
-          multiply, HloInstruction::CreateBinary(
-                        multiply->shape(), HloOpcode::kMultiply,
-                        multiply->AddInstruction(HloInstruction::CreateBinary(
-                            multiply->shape(), HloOpcode::kMultiply, a, b)),
-                        product_of_constants));
+        return ReplaceWithNewInstruction(
+            multiply, HloInstruction::CreateBinary(
+                          multiply->shape(), HloOpcode::kMultiply,
+                          multiply->AddInstruction(HloInstruction::CreateBinary(
+                              multiply->shape(), HloOpcode::kMultiply, a, b)),
+                          product_of_constants));
+      }
     }
-  }
 
-  {
+    {
+      HloInstruction *a, *c1, *c2;
+      // Mul(Mul(a, constant1), constant2) => Mul(a, constant1*constant2)
+      if (Match(multiply,
+                m::MultiplyAnyOrder(
+                    m::MultiplyAnyOrder(m::NonConstant(&a), m::Constant(&c1)),
+                    m::Constant(&c2)))) {
+        ABSL_ASSIGN_OR_RETURN(auto* product_of_constants,
+                              MakeBinaryHlo(HloOpcode::kMultiply, c1, c2));
+        if (ShapeUtil::IsScalar(product_of_constants->shape()) &&
+            !ShapeUtil::IsScalar(multiply->shape())) {
+          product_of_constants =
+              multiply->AddInstruction(HloInstruction::CreateBroadcast(
+                  multiply->shape(), product_of_constants, {}));
+        }
+
+        return ReplaceWithNewInstruction(
+            multiply,
+            HloInstruction::CreateBinary(multiply->shape(),
+                                         HloOpcode::kMultiply, a,
+                                         product_of_constants));
+      }
+    }
+
+    {
+      HloInstruction *a, *b, *constant, *op;
+      // Mul(Mul(a, constant1), Broadcast(b)) =>
+      // Mul(Broadcast(Mul(b, constant1), a))
+      if ((lhs->opcode() == HloOpcode::kBroadcast ||
+           rhs->opcode() == HloOpcode::kBroadcast) &&
+          (Match(multiply,
+                 m::MultiplyAnyOrder(
+                     m::MultiplyAnyOrder(m::NonConstant(&a),
+                                         m::Constant(&constant)),
+                     m::Op(&op))) ||
+           Match(multiply,
+                 m::MultiplyAnyOrder(
+                     m::MultiplyAnyOrder(m::NonConstant(&a),
+                                         m::Broadcast(m::Constant(&constant))),
+                     m::Op(&op))))) {
+        // Check that the other side was a broadcast, and not of a constant.
+        if (ShapeUtil::IsScalar(constant->shape()) &&
+            Match(op, m::Broadcast(m::NonConstant()))) {
+          auto dims = op->dimensions();
+          b = op->mutable_operand(0);
+          if (!ShapeUtil::IsScalar(b->shape())) {
+            constant = multiply->AddInstruction(
+                HloInstruction::CreateBroadcast(b->shape(), constant, {}));
+          }
+
+          auto new_mul = multiply->AddInstruction(HloInstruction::CreateBinary(
+              b->shape(), HloOpcode::kMultiply, b, constant));
+
+          return ReplaceWithNewInstruction(
+              multiply,
+              HloInstruction::CreateBinary(
+                  multiply->shape(), HloOpcode::kMultiply, a,
+                  multiply->AddInstruction(HloInstruction::CreateBroadcast(
+                      multiply->shape(), new_mul, dims))));
+        }
+      }
+    }
+
+    VLOG(10) << "trying transform [(A * C1) * C2 => A * (C1 * C2)]";
     HloInstruction *a, *c1, *c2;
-    // Mul(Mul(a, constant1), constant2) => Mul(a, constant1*constant2)
-    if (((!ShapeUtil::ElementIsFloating(multiply->shape()) &&
-          !ShapeUtil::ElementIsComplex(multiply->shape())) ||
-         options_.enable_fast_math()) &&
-        Match(multiply,
-              m::MultiplyAnyOrder(
-                  m::MultiplyAnyOrder(m::NonConstant(&a), m::Constant(&c1)),
-                  m::Constant(&c2)))) {
+    if (lhs->opcode() == HloOpcode::kMultiply &&
+        (Match(multiply,
+               m::Multiply(m::Multiply(m::NonConstant(&a), m::Constant(&c1)),
+                           m::Constant(&c2))) ||
+         Match(multiply,
+               m::Multiply(
+                   m::Multiply(m::Op(&a), m::Broadcast(m::ConstantScalar(&c1))),
+                   m::Broadcast(m::ConstantScalar(&c2)))))) {
       ABSL_ASSIGN_OR_RETURN(auto* product_of_constants,
                             MakeBinaryHlo(HloOpcode::kMultiply, c1, c2));
       if (ShapeUtil::IsScalar(product_of_constants->shape()) &&
@@ -5360,7 +5476,6 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
             multiply->AddInstruction(HloInstruction::CreateBroadcast(
                 multiply->shape(), product_of_constants, {}));
       }
-
       return ReplaceWithNewInstruction(
           multiply,
           HloInstruction::CreateBinary(multiply->shape(), HloOpcode::kMultiply,
@@ -5368,109 +5483,43 @@ absl::Status AlgebraicSimplifierVisitor::HandleMultiply(
     }
   }
 
-  {
-    HloInstruction *a, *b, *constant, *op;
-    // Mul(Mul(a, constant1), Broadcast(b)) =>
-    // Mul(Broadcast(Mul(b, constant1), a))
-    if (((!ShapeUtil::ElementIsFloating(multiply->shape()) &&
-          !ShapeUtil::ElementIsComplex(multiply->shape())) ||
-         options_.enable_fast_math()) &&
-        (Match(multiply,
-               m::MultiplyAnyOrder(m::MultiplyAnyOrder(m::NonConstant(&a),
-                                                       m::Constant(&constant)),
-                                   m::Op(&op))) ||
-         Match(multiply,
-               m::MultiplyAnyOrder(
-                   m::MultiplyAnyOrder(m::NonConstant(&a),
-                                       m::Broadcast(m::Constant(&constant))),
-                   m::Op(&op))))) {
-      // Check that the other side was a broadcast, and not of a constant.
-      if (ShapeUtil::IsScalar(constant->shape()) &&
-          Match(op, m::Broadcast(m::NonConstant()))) {
-        auto dims = op->dimensions();
-        b = op->mutable_operand(0);
-        if (!ShapeUtil::IsScalar(b->shape())) {
-          constant = multiply->AddInstruction(
-              HloInstruction::CreateBroadcast(b->shape(), constant, {}));
-        }
-
-        auto new_mul = multiply->AddInstruction(HloInstruction::CreateBinary(
-            b->shape(), HloOpcode::kMultiply, b, constant));
-
-        return ReplaceWithNewInstruction(
-            multiply,
-            HloInstruction::CreateBinary(
-                multiply->shape(), HloOpcode::kMultiply, a,
-                multiply->AddInstruction(HloInstruction::CreateBroadcast(
-                    multiply->shape(), new_mul, dims))));
-      }
-    }
-  }
-
-  VLOG(10) << "trying transform [(A * C1) * C2 => A * (C1 * C2)]";
-  HloInstruction *a, *c1, *c2;
-  if (((!ShapeUtil::ElementIsFloating(multiply->shape()) &&
-        !ShapeUtil::ElementIsComplex(multiply->shape())) ||
-       options_.enable_fast_math()) &&
-      (Match(multiply,
-             m::Multiply(m::Multiply(m::NonConstant(&a), m::Constant(&c1)),
-                         m::Constant(&c2))) ||
-       Match(multiply,
-             m::Multiply(
-                 m::Multiply(m::Op(&a), m::Broadcast(m::ConstantScalar(&c1))),
-                 m::Broadcast(m::ConstantScalar(&c2)))))) {
-    ABSL_ASSIGN_OR_RETURN(auto* product_of_constants,
-                          MakeBinaryHlo(HloOpcode::kMultiply, c1, c2));
-    if (ShapeUtil::IsScalar(product_of_constants->shape()) &&
-        !ShapeUtil::IsScalar(multiply->shape())) {
-      product_of_constants =
-          multiply->AddInstruction(HloInstruction::CreateBroadcast(
-              multiply->shape(), product_of_constants, {}));
-    }
-    return ReplaceWithNewInstruction(
-        multiply,
-        HloInstruction::CreateBinary(multiply->shape(), HloOpcode::kMultiply, a,
-                                     product_of_constants));
-  }
-
-  VLOG(10) << "trying to transform exp(LHS) * exp(RHS) => exp(LHS+RHS) "
-           << multiply->ToString();
-  if (options_.enable_fast_math() &&
-      Match(multiply, m::Multiply(m::Exp(m::Op(&lhs)), m::Exp(m::Op(&rhs))))) {
-    auto add = multiply->AddInstruction(HloInstruction::CreateBinary(
-        multiply->shape(), HloOpcode::kAdd, lhs, rhs));
-    return ReplaceWithNewInstruction(
-        multiply,
-        HloInstruction::CreateUnary(multiply->shape(), HloOpcode::kExp, add));
-  }
-
-  VLOG(10) << "trying transform [sqrt(x) * sqrt(x) => x], for x >= 0 "
-           << multiply->ToString();
-  UniqueHloInstruction sqrt_x;
-  if (Match(
+  if (lhs->opcode() == rhs->opcode()) {
+    VLOG(10) << "trying to transform exp(LHS) * exp(RHS) => exp(LHS+RHS) "
+             << multiply->ToString();
+    if (options_.enable_fast_math() && lhs->opcode() == HloOpcode::kExp) {
+      auto add = multiply->AddInstruction(HloInstruction::CreateBinary(
+          multiply->shape(), HloOpcode::kAdd, lhs->mutable_operand(0),
+          rhs->mutable_operand(0)));
+      return ReplaceWithNewInstruction(
           multiply,
-          m::Multiply(
-              m::Sqrt(m::Op().WithPredicate(sqrt_x.capture_or_verify_fn())),
-              m::Sqrt(m::Op().WithPredicate(sqrt_x.capture_or_verify_fn())))) &&
-      IsNonNegative(sqrt_x.instr(), options_)) {
-    return ReplaceInstruction(multiply, sqrt_x.instr());
+          HloInstruction::CreateUnary(multiply->shape(), HloOpcode::kExp, add));
+    }
+
+    VLOG(10) << "trying transform [sqrt(x) * sqrt(x) => x], for x >= 0 "
+             << multiply->ToString();
+    if (lhs->opcode() == HloOpcode::kSqrt &&
+        lhs->operand(0) == rhs->operand(0) &&
+        IsNonNegative(lhs->operand(0), options_)) {
+      return ReplaceInstruction(multiply, lhs->mutable_operand(0));
+    }
+
+    VLOG(10) << "trying transform [rsqrt(x) * rsqrt(x) => 1/x], for x >= 0 "
+             << multiply->ToString();
+    if (lhs->opcode() == HloOpcode::kRsqrt &&
+        lhs->operand(0) == rhs->operand(0) &&
+        IsNonNegative(lhs->operand(0), options_)) {
+      HloInstruction* rsqrt_x = lhs->mutable_operand(0);
+      return ReplaceWithNewInstruction(
+          multiply, HloInstruction::CreateBinary(
+                        multiply->shape(), HloOpcode::kDivide,
+                        MakeScalarLike(rsqrt_x, 1), rsqrt_x));
+    }
   }
 
-  VLOG(10) << "trying transform [rsqrt(x) * rsqrt(x) => 1/x], for x >= 0 "
-           << multiply->ToString();
-  UniqueHloInstruction rsqrt_x;
-  if (Match(multiply,
-            m::Multiply(
-                m::Rsqrt(m::Op().WithPredicate(rsqrt_x.capture_or_verify_fn())),
-                m::Rsqrt(
-                    m::Op().WithPredicate(rsqrt_x.capture_or_verify_fn())))) &&
-      IsNonNegative(rsqrt_x.instr(), options_)) {
-    return ReplaceWithNewInstruction(
-        multiply, HloInstruction::CreateBinary(
-                      multiply->shape(), HloOpcode::kDivide,
-                      MakeScalarLike(rsqrt_x.instr(), 1), rsqrt_x.instr()));
+  if (lhs->opcode() != HloOpcode::kBroadcast &&
+      rhs->opcode() != HloOpcode::kBroadcast) {
+    return absl::OkStatus();
   }
-
   return TryToReorderConvAddMultiply(multiply);
 }
 
@@ -5837,7 +5886,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
     HloInstruction* broadcast) {
   HloInstruction* operand;
   CHECK(Match(broadcast, m::Broadcast(m::Op(&operand))));
-  auto dims = *broadcast->mutable_dimensions();
+  const absl::Span<const int64_t> dims = broadcast->dimensions();
   // A degenerate broadcast of a reshape that does not change the number of
   // elements can be replaced by a reshape.
   if (std::is_sorted(dims.begin(), dims.end()) &&
@@ -5863,14 +5912,15 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
 
   // A broadcast of a reshape which merely inserts 1-sized dimensions can
   // elide its operand.
-  {
+  if (operand->opcode() == HloOpcode::kReshape) {
     std::optional<ShapeUtil::ShapeEqualityDescriptor> reshape_degenerate =
         operand->ReshapeMerelyInsertsOrDeletes1SizedDimensions();
     if (reshape_degenerate.has_value() &&
         reshape_degenerate->deleted_dimensions.empty()) {
+      std::vector<int64_t> new_dims(dims.begin(), dims.end());
       absl::c_reverse(reshape_degenerate->inserted_dimensions);
       for (auto inserted_index : reshape_degenerate->inserted_dimensions) {
-        dims.erase(dims.begin() + inserted_index);
+        new_dims.erase(new_dims.begin() + inserted_index);
       }
 
       HloModule* module = broadcast->parent()->parent();
@@ -5887,8 +5937,8 @@ absl::Status AlgebraicSimplifierVisitor::HandleBroadcast(
               });
       return ReplaceWithNewInstruction(
           broadcast,
-          HloInstruction::CreateBroadcast(broadcast->shape(),
-                                          operand->mutable_operand(0), dims));
+          HloInstruction::CreateBroadcast(
+              broadcast->shape(), operand->mutable_operand(0), new_dims));
     }
   }
 
@@ -6775,6 +6825,20 @@ absl::Status AlgebraicSimplifierVisitor::HandleRemainder(
 absl::StatusOr<bool>
 AlgebraicSimplifierVisitor::TryRemovingBitcastOrReshapeTransposeChain(
     HloInstruction* instruction) {
+  // Fast exit: a chain requires both `instruction` and its operand to be one of
+  // {kReshape, kBitcast, kTranspose}. Checking opcodes upfront avoids shape
+  // analysis and vector allocations on the common single-op case.
+  const HloOpcode op = instruction->opcode();
+  if (op != HloOpcode::kReshape && op != HloOpcode::kBitcast &&
+      op != HloOpcode::kTranspose) {
+    return false;
+  }
+  const HloOpcode operand_op = instruction->operand(0)->opcode();
+  if (operand_op != HloOpcode::kReshape && operand_op != HloOpcode::kBitcast &&
+      operand_op != HloOpcode::kTranspose) {
+    return false;
+  }
+
   // Detect a chain of transposes and reshapes/bitcasts that can be replaced
   // with a nop. All reshapes only add, remove or shuffle degenerate dimensions,
   // such as [x,y,z]->[x,y,1,z] or its reverse, [x,y,1,z]->[x,1,y,z], etc. And
@@ -7210,21 +7274,17 @@ absl::Status AlgebraicSimplifierVisitor::HandleReshape(
   // Moves the reshape in reshape(dus(...), x, ...)) before dus so that it can
   // enable other optimizations, e.g., merging with broadcast, and sparse update
   // (add(x, dus(broadcast(0), y, ...)) -> dus(x, add(ds(x), y), ...)).
-  if (!options_.is_layout_sensitive()) {
-    HloInstruction* dus;
-    HloInstruction* slice;
+  if (!options_.is_layout_sensitive() &&
+      operand->opcode() == HloOpcode::kDynamicUpdateSlice &&
+      operand->user_count() == 1 && !operand->has_sharding() &&
+      !operand->operand(0)->has_sharding()) {
+    HloInstruction* dus = operand;
+    HloInstruction* slice = dus->mutable_operand(1);
     std::optional<ShapeUtil::ShapeEqualityDescriptor> trivial_reshape =
         reshape->ReshapeMerelyInsertsOrDeletes1SizedDimensions();
     // 1-sized dimensions added and removed will be one sized in both the update
     // slice and the dynamic-update-slice result.
-    // Make sure dus has only one user; otherwise an extra copy is resulted.
-    if (trivial_reshape.has_value() &&
-        Match(reshape->mutable_operand(0),
-              m::Op(&dus)
-                  .WithOpcode(HloOpcode::kDynamicUpdateSlice)
-                  .WithOperand(1, m::Op(&slice))) &&
-        dus->user_count() == 1 && !dus->has_sharding() &&
-        !dus->operand(0)->has_sharding()) {
+    if (trivial_reshape.has_value()) {
       auto new_operand = reshape->AddInstruction(HloInstruction::CreateReshape(
           reshape->shape(), dus->mutable_operand(0)));
       std::vector<int64_t> new_slice_shape;
@@ -10665,11 +10725,9 @@ absl::Status AlgebraicSimplifierVisitor::HandleTranspose(
 
   // Replace transpose with a reshape if only degenerate dimensions are
   // permuted.
-  bool can_replace_with_reshape =
-      !options_.is_layout_sensitive() ||
-      ReshapeIsBitcast(operand->shape(), transpose->shape());
-  if (can_replace_with_reshape &&
-      OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions())) {
+  if (OnlyPermutesDegenerateDims(transpose->shape(), transpose->dimensions()) &&
+      (!options_.is_layout_sensitive() ||
+       ReshapeIsBitcast(operand->shape(), transpose->shape()))) {
     return ReplaceWithNewInstruction(
         transpose, HloInstruction::CreateReshape(
                        transpose->shape(), transpose->mutable_operand(0)));

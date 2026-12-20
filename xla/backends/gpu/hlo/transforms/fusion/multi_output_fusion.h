@@ -16,20 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_MULTI_OUTPUT_FUSION_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_MULTI_OUTPUT_FUSION_H_
 
-#include <functional>
-#include <memory>
-
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
-#include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
-#include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
-#include "xla/hlo/analysis/hlo_dfs_reachability.h"
-#include "xla/hlo/ir/hlo_computation.h"
-#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -113,27 +103,6 @@ class MultiOutputFusion : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  bool FuseSiblings(HloInstruction* parent,
-                    const std::function<void(const HloInstruction*)>&
-                        invalidate_caches_callback,
-                    FusionInfoCache* fusion_info_cache,
-                    HloFusionAnalysisCache* fusion_analysis_cache,
-                    GpuHloCostAnalysis* cost_analysis);
-
-  absl::StatusOr<bool> DoMultiOutputFusion();
-
-  // Recompute reachability for the current computation.
-  void RecomputeReachability();
-
-  void DumpFusionState(const HloInstruction& consumer, absl::string_view label,
-                       const HloInstruction* producer = nullptr);
-
-  // Computation for the pass.
-  HloComputation* computation_;
-
-  // The reachability map of current computation.
-  std::unique_ptr<HloDfsReachability> reachability_;
-
   se::DeviceDescription device_info_;
   const GpuAliasInfo* alias_info_;
   HloCostAnalysis::ShapeSizeFunction shape_size_function_;

@@ -234,22 +234,23 @@ HloComputation* HloModule::AddEntryComputationWithLayouts(
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(HloComputation* to_remove) {
-  auto it =
-      absl::c_find_if(computations_, [to_remove](const auto& computation) {
-        return computation.get() == to_remove;
-      });
-  TF_RET_CHECK(it != computations_.end());
-  return RemoveEmbeddedComputation(it);
+  TF_RET_CHECK(to_remove != nullptr);
+  const int32_t index = to_remove->index_in_module_;
+  TF_RET_CHECK(index >= 0 && static_cast<size_t>(index) < computations_.size());
+  TF_RET_CHECK(computations_[index].get() == to_remove);
+  return RemoveEmbeddedComputation(computations_.begin() + index);
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(
     std::vector<std::unique_ptr<HloComputation>>::iterator to_remove) {
   TF_RET_CHECK(to_remove != computations_.end());
+  TF_RET_CHECK(*to_remove != nullptr);
   auto& computation = *to_remove;
   if (has_schedule()) {
     schedule_->remove_computation(computation.get());
   }
   topological_sort_.RemoveNode(computation.get());
+  computation->index_in_module_ = -1;
 
   to_be_deleted_computations_.push_back(std::move(*to_remove));
   to_be_deleted_computations_.back()->ClearCalledComputations();

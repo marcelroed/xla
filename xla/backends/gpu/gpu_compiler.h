@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -299,6 +300,7 @@ class GpuCompiler : public LLVMCompiler {
   AsmModuleHook user_asm_hook_ ABSL_GUARDED_BY(user_asm_hook_m_);
 
   MlirContextPool mlir_context_pool_;
+  std::shared_ptr<InMemoryKernelCache> in_memory_kernel_cache_;
 };
 
 }  // namespace gpu

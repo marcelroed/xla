@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -523,9 +524,6 @@ bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
                                 const CommandBufferConfig& config) {
   for (size_t i = 0; i < thunks.size(); ++i) {
     auto& thunk = thunks[i];
-    if (!IsConvertible(*thunk.get(), config)) {
-      return false;
-    }
     if (thunk->kind() == Thunk::kAsyncStart) {
       size_t region_size =
           CheckAsyncRegion(absl::MakeSpan(thunks).subspan(i), config);
@@ -538,6 +536,8 @@ bool ThunkSequenceIsConvertible(const ThunkSequence& thunks,
       // as part of its region. This done joins an operation started outside
       // the sequence; capturing it would drop the join (the top-level loop in
       // `RunImpl` keeps such thunks in place for the same reason).
+      return false;
+    } else if (!IsConvertible(*thunk.get(), config)) {
       return false;
     }
   }
@@ -669,8 +669,7 @@ size_t AsyncJoinEnd(absl::Span<const std::unique_ptr<Thunk>> thunks,
 
 absl::Status ValidateLocalityAsyncRegions(const ThunkSequence& sequence) {
   absl::flat_hash_set<uint64_t> locality_start_ids;
-  absl::flat_hash_set<uint64_t> seen_starts;
-  absl::flat_hash_set<uint64_t> seen_dones;
+  std::vector<const Thunk*> nested_control_flow;
 
   // Visits one logical thunk sequence, flattening only SequentialThunk
   // containers. Async and control-flow bodies have independent start/done
@@ -691,12 +690,18 @@ absl::Status ValidateLocalityAsyncRegions(const ThunkSequence& sequence) {
   };
 
   // First walk: identify all locality starts in this sequence, reject duplicate
-  // IDs, and reject locality regions nested in another async body (or any async
-  // start nested inside a locality region). The one-child-graph locality model
-  // cannot represent those nested stream scopes without losing affinity.
+  // IDs, reject locality regions nested in another async body (or any async
+  // start nested inside a locality region), and collect control-flow thunks
+  // for recursive validation below.
   ABSL_RETURN_IF_ERROR(visit_top_level(
       visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
-        if (thunk->kind() != Thunk::kAsyncStart) {
+        const Thunk::Kind kind = thunk->kind();
+        if (kind == Thunk::kWhile || kind == Thunk::kConditional ||
+            kind == Thunk::kDynamicSliceFusion) {
+          nested_control_flow.push_back(thunk);
+          return absl::OkStatus();
+        }
+        if (kind != Thunk::kAsyncStart) {
           return absl::OkStatus();
         }
         const auto* start = static_cast<const AsyncStartThunk*>(thunk);
@@ -752,78 +757,79 @@ absl::Status ValidateLocalityAsyncRegions(const ThunkSequence& sequence) {
         return absl::OkStatus();
       }));
 
-  // Second walk: validate the ordering and uniqueness of matching done thunks.
-  // Generic numeric/communication async pairs are ignored unless their ID
-  // belongs to one of the locality starts collected above.
-  ABSL_RETURN_IF_ERROR(visit_top_level(
-      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
-        if (thunk->kind() == Thunk::kAsyncStart) {
-          const auto* start = static_cast<const AsyncStartThunk*>(thunk);
-          uint64_t id = start->async_execution_id().value();
-          if (locality_start_ids.contains(id)) {
-            seen_starts.insert(id);
+  // Second walk (only needed if any locality starts were found): validate the
+  // ordering and uniqueness of matching done thunks. Generic numeric/comm
+  // async pairs are ignored unless their ID belongs to one of the locality
+  // starts collected above.
+  if (!locality_start_ids.empty()) {
+    absl::flat_hash_set<uint64_t> seen_starts;
+    absl::flat_hash_set<uint64_t> seen_dones;
+    ABSL_RETURN_IF_ERROR(visit_top_level(
+        visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
+          if (thunk->kind() == Thunk::kAsyncStart) {
+            const auto* start = static_cast<const AsyncStartThunk*>(thunk);
+            uint64_t id = start->async_execution_id().value();
+            if (locality_start_ids.contains(id)) {
+              seen_starts.insert(id);
+            }
+            return absl::OkStatus();
+          }
+          if (thunk->kind() != Thunk::kAsyncDone) {
+            return absl::OkStatus();
+          }
+
+          uint64_t id = static_cast<const AsyncDoneThunk*>(thunk)
+                            ->async_execution_id()
+                            .value();
+          if (!locality_start_ids.contains(id)) {
+            return absl::OkStatus();
+          }
+          if (!seen_starts.contains(id)) {
+            return InvalidArgument(
+                "Locality-domain async done id %d precedes its start", id);
+          }
+          if (!seen_dones.insert(id).second) {
+            return InvalidArgument("Duplicate locality-domain async done id %d",
+                                   id);
           }
           return absl::OkStatus();
-        }
-        if (thunk->kind() != Thunk::kAsyncDone) {
-          return absl::OkStatus();
-        }
+        }));
 
-        uint64_t id = static_cast<const AsyncDoneThunk*>(thunk)
-                          ->async_execution_id()
-                          .value();
-        if (!locality_start_ids.contains(id)) {
-          return absl::OkStatus();
-        }
-        if (!seen_starts.contains(id)) {
-          return InvalidArgument(
-              "Locality-domain async done id %d precedes its start", id);
-        }
-        if (!seen_dones.insert(id).second) {
-          return InvalidArgument("Duplicate locality-domain async done id %d",
-                                 id);
-        }
-        return absl::OkStatus();
-      }));
-
-  // Every locality start must have exactly one matching done in this sequence.
-  // A missing done would leave the parent graph without a join point for the
-  // locality child branch.
-  std::vector<uint64_t> sorted_start_ids(locality_start_ids.begin(),
-                                         locality_start_ids.end());
-  absl::c_sort(sorted_start_ids);
-  for (uint64_t id : sorted_start_ids) {
-    if (!seen_dones.contains(id)) {
-      return InvalidArgument("Unpaired locality-domain async start id %d", id);
+    // Every locality start must have exactly one matching done in this
+    // sequence. A missing done would leave the parent graph without a join
+    // point for the locality child branch.
+    std::vector<uint64_t> sorted_start_ids(locality_start_ids.begin(),
+                                           locality_start_ids.end());
+    absl::c_sort(sorted_start_ids);
+    for (uint64_t id : sorted_start_ids) {
+      if (!seen_dones.contains(id)) {
+        return InvalidArgument("Unpaired locality-domain async start id %d",
+                               id);
+      }
     }
   }
 
-  // Final walk: recursively validate independent thunk sequences hidden inside
-  // control-flow and embedded-executor thunks. Pairing is checked within each
-  // condition, body, branch, or embedded sequence rather than across their
-  // boundaries.
-  ABSL_RETURN_IF_ERROR(visit_top_level(
-      visit_top_level, sequence, [&](const Thunk* thunk) -> absl::Status {
-        if (thunk->kind() == Thunk::kWhile) {
-          const auto* while_thunk = static_cast<const WhileThunk*>(thunk);
-          ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(
-              while_thunk->condition_executor().thunks()));
-          return ValidateLocalityAsyncRegions(
-              while_thunk->body_executor().thunks());
-        }
-        if (thunk->kind() == Thunk::kConditional) {
-          const auto* conditional = static_cast<const ConditionalThunk*>(thunk);
-          for (const auto& branch : conditional->branch_executors()) {
-            ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(branch.thunks()));
-          }
-        }
-        if (thunk->kind() == Thunk::kDynamicSliceFusion) {
-          const auto* dynamic_slice =
-              static_cast<const DynamicSliceFusionV2Thunk*>(thunk);
-          return ValidateLocalityAsyncRegions(dynamic_slice->thunks());
-        }
-        return absl::OkStatus();
-      }));
+  // Recursively validate independent thunk sequences hidden inside
+  // control-flow and embedded-executor thunks collected during the first walk.
+  for (const Thunk* thunk : nested_control_flow) {
+    if (thunk->kind() == Thunk::kWhile) {
+      const auto* while_thunk = static_cast<const WhileThunk*>(thunk);
+      ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(
+          while_thunk->condition_executor().thunks()));
+      ABSL_RETURN_IF_ERROR(
+          ValidateLocalityAsyncRegions(while_thunk->body_executor().thunks()));
+    } else if (thunk->kind() == Thunk::kConditional) {
+      const auto* conditional = static_cast<const ConditionalThunk*>(thunk);
+      for (const auto& branch : conditional->branch_executors()) {
+        ABSL_RETURN_IF_ERROR(ValidateLocalityAsyncRegions(branch.thunks()));
+      }
+    } else if (thunk->kind() == Thunk::kDynamicSliceFusion) {
+      const auto* dynamic_slice =
+          static_cast<const DynamicSliceFusionV2Thunk*>(thunk);
+      ABSL_RETURN_IF_ERROR(
+          ValidateLocalityAsyncRegions(dynamic_slice->thunks()));
+    }
+  }
   return absl::OkStatus();
 }
 
@@ -902,9 +908,9 @@ ConvertThunksToCommandBuffer(
       CommandBufferThunkOptionsFrom(debug_options));
 }
 
-int64_t CountCommandBufferSize(ThunkSequence& thunks) {
+int64_t CountThunkCommands(const Thunk& thunk) {
   int64_t count = 0;
-  (void)thunks.WalkNested([&](Thunk* nested) -> absl::Status {
+  (void)thunk.Walk([&](const Thunk* nested) -> absl::Status {
     if (nested->kind() != Thunk::kAsyncDone &&
         nested->kind() != Thunk::kAsyncStart &&
         nested->kind() != Thunk::kGroup &&
@@ -913,6 +919,14 @@ int64_t CountCommandBufferSize(ThunkSequence& thunks) {
     }
     return absl::OkStatus();
   });
+  return count;
+}
+
+int64_t CountCommandBufferSize(const ThunkSequence& thunks) {
+  int64_t count = 0;
+  for (const std::unique_ptr<Thunk>& thunk : thunks) {
+    count += CountThunkCommands(*thunk);
+  }
   return std::max<int64_t>(thunks.size(), count);
 }
 
@@ -926,6 +940,9 @@ bool ContainsCompleteLocalityAsyncRegion(const ThunkSequence& thunks) {
     if (start->execution_stream_id().is_locality_domain()) {
       locality_starts.insert(start->async_execution_id().value());
     }
+  }
+  if (locality_starts.empty()) {
+    return false;
   }
   for (const std::unique_ptr<Thunk>& thunk : thunks) {
     if (thunk->kind() != Thunk::kAsyncDone) {
@@ -947,12 +964,14 @@ absl::Status FlushCommandBuffer(
     ThunkSequence& current_command_buffer_thunks, ThunkSequence& new_thunks,
     bool& changed) {
   // If we don't have enough thunks to form a command buffer, we just add
-  // them to the new thunks sequence as is.
-  bool contains_locality_region =
-      ContainsCompleteLocalityAsyncRegion(current_command_buffer_thunks);
-  if (!contains_locality_region &&
-      CountCommandBufferSize(current_command_buffer_thunks) <
-          std::max(1, debug_options.xla_gpu_graph_min_graph_size())) {
+  // them to the new thunks sequence as is. Since CountCommandBufferSize(t) >=
+  // t.size(), short-circuit before scanning when t.size() >= min_graph_size.
+  const int64_t min_graph_size =
+      std::max(1, debug_options.xla_gpu_graph_min_graph_size());
+  if (static_cast<int64_t>(current_command_buffer_thunks.size()) <
+          min_graph_size &&
+      CountCommandBufferSize(current_command_buffer_thunks) < min_graph_size &&
+      !ContainsCompleteLocalityAsyncRegion(current_command_buffer_thunks)) {
     if (VLOG_IS_ON(2)) {
       for (const auto& thunk : current_command_buffer_thunks) {
         VLOG(2) << "Thunk kind " << Thunk::KindToString(thunk->kind())
@@ -1055,7 +1074,9 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
         max_graph_size, debug_options.xla_gpu_graph_min_graph_size());
   }
 
+  int64_t current_command_buffer_nested_count = 0;
   auto flush_command_buffer = [&]() -> absl::Status {
+    current_command_buffer_nested_count = 0;
     return FlushCommandBuffer(
         synchronization_mode, debug_options, devices_in_process_,
         current_command_buffer_thunks, new_thunks, changed);
@@ -1063,7 +1084,8 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
 
   auto maybe_flush_on_max_size = [&]() -> absl::Status {
     if (max_graph_size > 0 &&
-        CountCommandBufferSize(current_command_buffer_thunks) >=
+        std::max<int64_t>(current_command_buffer_thunks.size(),
+                          current_command_buffer_nested_count) >=
             max_graph_size) {
       return flush_command_buffer();
     }
@@ -1089,23 +1111,29 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
   // `open_stream_ends` maps each open stream to the index one past the thunk
   // that joins it, or the end of the sequence for an unmatched start.
   absl::flat_hash_map<ExecutionStreamId, size_t> open_stream_ends;
+  absl::flat_hash_set<ExecutionStreamId> open_streams;
   for (ExecutionStreamId stream : open_async_streams) {
     open_stream_ends[stream] = original_thunks.size();
+    open_streams.insert(stream);
   }
-  auto open_streams_at = [&](size_t index) {
-    absl::flat_hash_set<ExecutionStreamId> streams;
-    for (const auto& [stream, end] : open_stream_ends) {
-      if (index < end) {
-        streams.insert(stream);
-      }
-    }
-    return streams;
-  };
+  size_t next_stream_close = open_stream_ends.empty()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : original_thunks.size();
 
   for (size_t i = 0; i < original_thunks.size(); ++i) {
     auto& thunk = original_thunks[i];
-    const absl::flat_hash_set<ExecutionStreamId> open_streams =
-        open_streams_at(i);
+    if (i >= next_stream_close) {
+      next_stream_close = std::numeric_limits<size_t>::max();
+      for (auto it = open_stream_ends.begin(); it != open_stream_ends.end();) {
+        if (it->second <= i) {
+          open_streams.erase(it->first);
+          open_stream_ends.erase(it++);
+        } else {
+          next_stream_close = std::min(next_stream_close, it->second);
+          ++it;
+        }
+      }
+    }
 
     if (thunk->kind() == Thunk::kAsyncStart) {
       const auto& start = static_cast<const AsyncStartThunk&>(*thunk);
@@ -1122,6 +1150,12 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
             })) {
           // If a valid region is found, add the whole region to the current
           // sequence and continue processing.
+          if (max_graph_size > 0) {
+            for (const std::unique_ptr<Thunk>& nested : region) {
+              current_command_buffer_nested_count +=
+                  CountThunkCommands(*nested);
+            }
+          }
           i += region.size() - 1;
           absl::c_move(region,
                        std::back_inserter(current_command_buffer_thunks));
@@ -1131,8 +1165,13 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
       }
       // This start stays a thunk so that its body keeps executing on its async
       // stream; the stream is open until the done that joins it.
+      const size_t join_end = AsyncJoinEnd(original_thunks, i);
       size_t& end = open_stream_ends[start.execution_stream_id()];
-      end = std::max(end, AsyncJoinEnd(original_thunks, i));
+      end = std::max(end, join_end);
+      if (i < end) {
+        open_streams.insert(start.execution_stream_id());
+        next_stream_close = std::min(next_stream_close, end);
+      }
     }
 
     // Async start and done thunks are only captured as part of a valid async
@@ -1141,6 +1180,9 @@ absl::StatusOr<bool> CommandBufferConversionPass::RunImpl(
                                    thunk->kind() == Thunk::kAsyncDone;
     if (!is_async_boundary && IsConvertible(*thunk, config) &&
         !ContainsAsyncStartOnStreams(*thunk, open_streams)) {
+      if (max_graph_size > 0) {
+        current_command_buffer_nested_count += CountThunkCommands(*thunk);
+      }
       current_command_buffer_thunks.push_back(std::move(thunk));
       ABSL_RETURN_IF_ERROR(maybe_flush_on_max_size());
       continue;

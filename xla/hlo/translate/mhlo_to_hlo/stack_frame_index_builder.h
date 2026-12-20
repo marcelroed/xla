@@ -16,10 +16,10 @@ limitations under the License.
 #ifndef XLA_HLO_TRANSLATE_MHLO_TO_HLO_STACK_FRAME_INDEX_BUILDER_H_
 #define XLA_HLO_TRANSLATE_MHLO_TO_HLO_STACK_FRAME_INDEX_BUILDER_H_
 
-#include <map>
 #include <string>
 #include <tuple>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/Location.h"
 #include "xla/service/hlo.pb.h"
@@ -49,10 +49,11 @@ class StackFrameIndexBuilder {
 
   xla::StackFrameIndexProto indexes_;
 
-  std::map<absl::string_view, int> function_name_to_id_;
-  std::map<absl::string_view, int> file_name_to_id_;
-  std::map<std::tuple<int, int, int, int>, int> file_location_to_id_;
-  std::map<std::tuple<int, int>, int> frame_to_id_;
+  absl::flat_hash_map<std::string, int> function_name_to_id_;
+  absl::flat_hash_map<std::string, int> file_name_to_id_;
+  absl::flat_hash_map<std::tuple<int, int, int, int>, int> file_location_to_id_;
+  absl::flat_hash_map<std::tuple<int, int>, int> frame_to_id_;
+  absl::flat_hash_map<const void*, AddStackFrameResult> root_loc_cache_;
 };
 }  // namespace mlir
 

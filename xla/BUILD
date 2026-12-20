@@ -86,6 +86,12 @@ tf_proto_library(
 )
 
 cc_library(
+    name = "fast_autotune",
+    hdrs = ["fast_autotune.h"],
+    visibility = internal_visibility([":friends"]),
+)
+
+cc_library(
     name = "bit_cast",
     hdrs = ["bit_cast.h"],
     visibility = internal_visibility([":friends"]),

@@ -955,6 +955,24 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
   CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
   CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
   CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
+  // Fast path: when there are no extra constraints, the domain is non-empty,
+  // and every expression is already a constant, IndexingMap::Simplify cannot
+  // simplify further.
+  if (constraints.empty() &&
+      absl::c_all_of(expressions,
+                     [](SymbolicExpr e) {
+                       return e && e.GetType() == SymbolicExprType::kConstant;
+                     }) &&
+      absl::c_all_of(dim_vars_indexing_,
+                     [](const IndexingMap::Variable& v) {
+                       return v.bounds.lower <= v.bounds.upper;
+                     }) &&
+      absl::c_all_of(rt_vars_indexing_, [](const IndexingMap::Variable& v) {
+        return v.bounds.lower <= v.bounds.upper;
+      })) {
+    result.expressions = expressions;
+    return result;
+  }
   // TODO(b/565301234): add constraints from tiling space? They don't seem to
   // be used in the current implementation.
   SymbolicMap map =
@@ -1031,6 +1049,11 @@ bool TilingSpace::IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const {
   if (IsKnownUnsatisfiable()) {
     return false;
   }
+  if (tile_sizes.size() == dimensions_.size()) {
+    return absl::c_all_of(constraints_, [&](const ConstraintExpression& factor) {
+      return factor.IsSatisfiedBy(tile_sizes);
+    });
+  }
   llvm::SmallVector<int64_t, 4> full_tile_sizes = ExpandTileSizes(tile_sizes);
   return absl::c_all_of(constraints_, [&](const ConstraintExpression& factor) {
     return factor.IsSatisfiedBy(full_tile_sizes);
@@ -1098,6 +1121,13 @@ TilingSpace::GetCandidateTilings(
       if (possible_tile_sizes.empty()) {
         return std::vector<llvm::SmallVector<int64_t, 4>>{};
       }
+    }
+    if (possible_tile_sizes.size() == 1) {
+      const int64_t tile_size = possible_tile_sizes[0];
+      for (auto& tiling : candidates) {
+        tiling.push_back(tile_size);
+      }
+      continue;
     }
     std::vector<llvm::SmallVector<int64_t, 4>> extended_tilings;
     extended_tilings.reserve(candidates.size() * possible_tile_sizes.size());

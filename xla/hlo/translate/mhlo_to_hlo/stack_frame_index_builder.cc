@@ -16,16 +16,17 @@ limitations under the License.
 #include "xla/hlo/translate/mhlo_to_hlo/stack_frame_index_builder.h"
 
 #include <cstddef>
-#include <map>
 #include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Location.h"
 #include "mlir/Support/LLVM.h"
@@ -33,13 +34,18 @@ limitations under the License.
 
 namespace mlir {
 
-int FindId(absl::string_view key, std::map<absl::string_view, int>& index) {
+namespace {
+
+int FindId(absl::string_view key,
+           const absl::flat_hash_map<std::string, int>& index) {
   auto entry_iterator = index.find(key);
   if (entry_iterator == index.end()) {
     return 0;
   }
   return entry_iterator->second;
 }
+
+}  // namespace
 
 int StackFrameIndexBuilder::AddStackFrameLocation(
     const mlir::NameLoc& name_location, int parent_frame_id) {
@@ -50,22 +56,24 @@ int StackFrameIndexBuilder::AddStackFrameLocation(
   int end_line = file_line_location.getEndLine();
   int column = file_line_location.getColumn();
   int end_column = file_line_location.getEndColumn();
-  std::string filename = file_line_location.getFilename().str();
-  std::string function_name = name_location.getName().str();
+  llvm::StringRef filename_ref = file_line_location.getFilename();
+  absl::string_view filename(filename_ref.data(), filename_ref.size());
+  llvm::StringRef function_name_ref = name_location.getName();
+  absl::string_view function_name(function_name_ref.data(),
+                                  function_name_ref.size());
 
   int filename_id = FindId(filename, file_name_to_id_);
   if (filename_id == 0) {
-    indexes_.add_file_names(std::move(filename));
+    indexes_.add_file_names(filename.data(), filename.size());
     filename_id = indexes_.file_names_size();
-    file_name_to_id_[indexes_.file_names(filename_id - 1)] = filename_id;
+    file_name_to_id_.emplace(filename, filename_id);
   }
 
   int function_name_id = FindId(function_name, function_name_to_id_);
   if (function_name_id == 0) {
-    indexes_.add_function_names(std::move(function_name));
+    indexes_.add_function_names(function_name.data(), function_name.size());
     function_name_id = indexes_.function_names_size();
-    function_name_to_id_[indexes_.function_names(function_name_id - 1)] =
-        function_name_id;
+    function_name_to_id_.emplace(function_name, function_name_id);
   }
 
   auto location_tuple =
@@ -187,6 +195,11 @@ void CollectFrames(mlir::Location root_loc,
 StackFrameIndexBuilder::AddStackFrameResult
 StackFrameIndexBuilder::AddCallStackAndGetFirstFrameId(
     const mlir::Location& root_loc) {
+  const void* loc_key = root_loc.getAsOpaquePointer();
+  if (auto it = root_loc_cache_.find(loc_key); it != root_loc_cache_.end()) {
+    return it->second;
+  }
+
   std::vector<mlir::NameLoc> frames;
   CollectFrames(root_loc, frames);
 
@@ -195,19 +208,22 @@ StackFrameIndexBuilder::AddCallStackAndGetFirstFrameId(
     parent_frame_id = AddStackFrameLocation(*it, parent_frame_id);
   }
 
+  AddStackFrameResult result;
   if (parent_frame_id == StackFrameIndexBuilder::kInvalidIndex) {
-    return {StackFrameIndexBuilder::kInvalidIndex, "", 0};
+    result = {StackFrameIndexBuilder::kInvalidIndex, "", 0, 0, 0, 0};
+  } else {
+    auto stack_frame = indexes_.stack_frames(parent_frame_id - 1);
+    auto file_location =
+        indexes_.file_locations(stack_frame.file_location_id() - 1);
+    result = {parent_frame_id,
+              indexes_.file_names(file_location.file_name_id() - 1),
+              file_location.line(),
+              file_location.end_line(),
+              file_location.column(),
+              file_location.end_column()};
   }
-
-  auto stack_frame = indexes_.stack_frames(parent_frame_id - 1);
-  auto file_location =
-      indexes_.file_locations(stack_frame.file_location_id() - 1);
-  return {parent_frame_id,
-          indexes_.file_names(file_location.file_name_id() - 1),
-          file_location.line(),
-          file_location.end_line(),
-          file_location.column(),
-          file_location.end_column()};
+  root_loc_cache_.emplace(loc_key, result);
+  return result;
 }
 
 xla::StackFrameIndexProto StackFrameIndexBuilder::Build() const {

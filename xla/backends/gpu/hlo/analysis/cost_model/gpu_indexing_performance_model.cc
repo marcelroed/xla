@@ -17,11 +17,14 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -58,6 +61,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/constraint_expression.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -180,10 +184,19 @@ int64_t GetPaddedTileSize(absl::Span<int64_t const> tile_sizes) {
 }
 
 int64_t GetStaticPaddedTileSize(const OpTile& tile) {
-  absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      tile.GetStaticTileSizes();
-  CHECK_OK(tile_sizes);
-  return GetPaddedTileSize(*tile_sizes);
+  int64_t result = 1;
+  for (const DimTile& dim_tile : tile.dim_tiles()) {
+    if (dim_tile.size &&
+        dim_tile.size.GetType() == SymbolicExprType::kConstant) {
+      result *= llvm::PowerOf2Ceil(dim_tile.size.GetValue());
+    } else {
+      absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
+          tile.GetStaticTileSizes();
+      CHECK_OK(tile_sizes);
+      return GetPaddedTileSize(*tile_sizes);
+    }
+  }
+  return result;
 }
 
 // Evaluates the symbolic sizes of `tile` for `variable_values`, the values of
@@ -288,6 +301,219 @@ bool DoesTileFitInRegisters(int64_t num_registers,
                               device_info.registers_per_block_limit();
 }
 
+double TransactionUtilization(int64_t contiguous_elements, const Shape& shape,
+                              const se::DeviceDescription& device_info) {
+  const int64_t bytes =
+      contiguous_elements *
+      ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+  const int64_t transaction = device_info.dram_to_l2_transaction_size_bytes();
+  return static_cast<double>(bytes) /
+         (transaction * CeilOfRatio(bytes, transaction));
+}
+
+struct ConcreteTileAccess {
+  llvm::SmallVector<int64_t> GetTileSizes(const OpTile& tile) const {
+    const auto dim_tiles = tile.dim_tiles();
+    llvm::SmallVector<int64_t> sizes;
+    sizes.reserve(dim_tiles.size());
+    for (const DimTile& dim_tile : dim_tiles) {
+      if (dim_tile.size &&
+          dim_tile.size.GetType() == SymbolicExprType::kConstant) {
+        sizes.push_back(dim_tile.size.GetValue());
+      } else {
+        absl::StatusOr<llvm::SmallVector<int64_t>> slow_sizes =
+            tile.GetStaticTileSizes();
+        CHECK_OK(slow_sizes);
+        return std::move(*slow_sizes);
+      }
+    }
+    return sizes;
+  }
+
+  llvm::SmallVector<int64_t> GetTileStrides(const OpTile& tile) const {
+    const auto dim_tiles = tile.dim_tiles();
+    llvm::SmallVector<int64_t> strides;
+    strides.reserve(dim_tiles.size());
+    for (const DimTile& dim_tile : dim_tiles) {
+      if (dim_tile.stride &&
+          dim_tile.stride.GetType() == SymbolicExprType::kConstant) {
+        strides.push_back(dim_tile.stride.GetValue());
+      } else {
+        absl::StatusOr<llvm::SmallVector<int64_t>> slow_strides =
+            tile.GetStaticTileStrides();
+        CHECK_OK(slow_strides);
+        return std::move(*slow_strides);
+      }
+    }
+    return strides;
+  }
+
+  int64_t GetPaddedSize(const OpTile& tile) const {
+    return GetStaticPaddedTileSize(tile);
+  }
+
+  int64_t GetDimTileSize(const TilingSpace::DimensionInfo& dim) const {
+    CHECK(dim.tile_size.has_value()) << dim.ToString();
+    return *dim.tile_size;
+  }
+
+  int64_t GetNumOutputTiles(const TiledHloComputation& comp) const {
+    return comp.num_output_tiles();
+  }
+
+  double BandwidthUtilization(const TiledHloInstruction& hbm_access_instr,
+                              const se::DeviceDescription& device_info,
+                              int64_t output_index = 0) const {
+    const OpTile& tile = hbm_access_instr.tile(output_index);
+    const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
+    const auto dim_tiles = tile.dim_tiles();
+    int64_t contiguous_elements = 1;
+    for (const auto dim_idx : shape.layout().minor_to_major()) {
+      CHECK_LT(dim_idx, dim_tiles.size());
+      const DimTile& dim_tile = dim_tiles[dim_idx];
+      if (!dim_tile.stride ||
+          dim_tile.stride.GetType() != SymbolicExprType::kConstant ||
+          !dim_tile.size ||
+          dim_tile.size.GetType() != SymbolicExprType::kConstant) {
+        return BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
+            hbm_access_instr, device_info, output_index);
+      }
+      if (dim_tile.stride.GetValue() != 1) {
+        break;
+      }
+      int64_t tile_size = dim_tile.size.GetValue();
+      int64_t dim_size = shape.dimensions(dim_idx);
+      contiguous_elements *= std::min(tile_size, dim_size);
+      if (tile_size < dim_size) {
+        break;
+      }
+    }
+    return TransactionUtilization(contiguous_elements, shape, device_info);
+  }
+
+  bool HasInvalidEval() const { return false; }
+};
+
+struct SymbolicTileAccess {
+  absl::Span<const int64_t> variable_values;
+  absl::Span<const int64_t> expanded_tile_sizes;
+  mutable bool has_invalid_eval = false;
+
+  llvm::SmallVector<int64_t> GetTileSizes(const OpTile& tile) const {
+    llvm::SmallVector<int64_t> sizes;
+    sizes.reserve(tile.dim_tiles().size());
+    for (const DimTile& dim_tile : tile.dim_tiles()) {
+      std::optional<int64_t> val =
+          dim_tile.size.SafeEvaluate(variable_values);
+      if (!val.has_value() || *val <= 0) {
+        has_invalid_eval = true;
+        sizes.push_back(1);
+      } else {
+        sizes.push_back(*val);
+      }
+    }
+    return sizes;
+  }
+
+  llvm::SmallVector<int64_t> GetTileStrides(const OpTile& tile) const {
+    llvm::SmallVector<int64_t> strides;
+    strides.reserve(tile.dim_tiles().size());
+    for (const DimTile& dim_tile : tile.dim_tiles()) {
+      std::optional<int64_t> sz = dim_tile.size.SafeEvaluate(variable_values);
+      if (!sz.has_value() || *sz <= 0) {
+        has_invalid_eval = true;
+        strides.push_back(1);
+        continue;
+      }
+      if (*sz <= 1) {
+        strides.push_back(1);
+        continue;
+      }
+      std::optional<int64_t> st = dim_tile.stride.SafeEvaluate(variable_values);
+      if (!st.has_value() || *st <= 0) {
+        has_invalid_eval = true;
+        strides.push_back(1);
+      } else {
+        strides.push_back(*st);
+      }
+    }
+    return strides;
+  }
+
+  int64_t GetPaddedSize(const OpTile& tile) const {
+    int64_t result = 1;
+    for (const DimTile& dim_tile : tile.dim_tiles()) {
+      std::optional<int64_t> val =
+          dim_tile.size.SafeEvaluate(variable_values);
+      if (!val.has_value() || *val <= 0) {
+        has_invalid_eval = true;
+      } else {
+        result *= llvm::PowerOf2Ceil(*val);
+      }
+    }
+    return result;
+  }
+
+  int64_t GetDimTileSize(const TilingSpace::DimensionInfo& dim) const {
+    return expanded_tile_sizes[dim.id.value()];
+  }
+
+  int64_t GetNumOutputTiles(const TiledHloComputation& comp) const {
+    int64_t res = 1;
+    for (const auto& dim : comp.tiling_space().dimensions()) {
+      if (dim.type != TilingSpace::DimensionSemantics::kParallel) {
+        continue;
+      }
+      res *= CeilOfRatio(dim.dimension_size,
+                         expanded_tile_sizes[dim.id.value()]);
+    }
+    return res;
+  }
+
+  double BandwidthUtilization(const TiledHloInstruction& hbm_access_instr,
+                              const se::DeviceDescription& device_info,
+                              int64_t output_index = 0) const {
+    const OpTile& tile = hbm_access_instr.tile(output_index);
+    const Shape& shape = GetFirstShape(hbm_access_instr.hlo(), output_index);
+    const auto& dim_tiles = tile.dim_tiles();
+    const int64_t num_dim_tiles = static_cast<int64_t>(dim_tiles.size());
+
+    int64_t contiguous_elements = 1;
+    for (const auto dim_idx : shape.layout().minor_to_major()) {
+      if (dim_idx >= num_dim_tiles) {
+        break;
+      }
+      const DimTile& dim_tile = dim_tiles[dim_idx];
+      std::optional<int64_t> sz = dim_tile.size.SafeEvaluate(variable_values);
+      if (!sz.has_value() || *sz <= 0) {
+        has_invalid_eval = true;
+        break;
+      }
+      int64_t tile_size = *sz;
+      if (tile_size > 1) {
+        std::optional<int64_t> st =
+            dim_tile.stride.SafeEvaluate(variable_values);
+        if (!st.has_value() || *st <= 0) {
+          has_invalid_eval = true;
+          break;
+        }
+        if (*st != 1) {
+          break;
+        }
+      }
+      int64_t dim_size = shape.dimensions(dim_idx);
+      contiguous_elements *= std::min(tile_size, dim_size);
+      if (tile_size < dim_size) {
+        break;
+      }
+    }
+
+    return TransactionUtilization(contiguous_elements, shape, device_info);
+  }
+
+  bool HasInvalidEval() const { return has_invalid_eval; }
+};
+
 // How the instructions of a region are executed relative to the root of the
 // computation.
 struct RegionExecutionInfo {
@@ -306,9 +532,11 @@ struct RegionExecutionInfo {
 // contracting / reduction loop.
 // For Concat, the block count is scaled DOWN to the occupancy fraction of the
 // operand.
+template <typename TileAccess>
 RegionExecutionInfo GetRegionExecutionInfo(
     const TiledHloInstruction* tiled_hlo,
-    const RegionExecutionInfo& info_cur_hlo, int64_t region_id) {
+    const RegionExecutionInfo& info_cur_hlo, int64_t region_id,
+    const TileAccess& tile_access) {
   // Avoids reading tile sizes, which symbolic tilings do not have.
   if (info_cur_hlo.num_blocks == 0) {
     return info_cur_hlo;
@@ -322,12 +550,11 @@ RegionExecutionInfo GetRegionExecutionInfo(
         hlo->opcode() == HloOpcode::kReduce
             ? hlo->dimensions()
             : hlo->dot_dimension_numbers().lhs_contracting_dimensions();
-    absl::StatusOr<llvm::SmallVector<int64_t>> operand_tile_sizes =
-        tiled_hlo->operand(0)->tile(0).GetStaticTileSizes();
-    CHECK_OK(operand_tile_sizes);
+    llvm::SmallVector<int64_t> operand_tile_sizes =
+        tile_access.GetTileSizes(tiled_hlo->operand(0)->tile(0));
     for (int64_t dim : sequential_dims) {
       int64_t dim_size = hlo->operand(0)->shape().dimensions(dim);
-      int64_t tile_size = (*operand_tile_sizes)[dim];
+      int64_t tile_size = operand_tile_sizes[dim];
       int64_t trip_count = CeilOfRatio(dim_size, tile_size);
       info_cur_region.num_blocks *= trip_count;
       // Read element counts already clamp each tile dimension to `dim_size`, so
@@ -353,19 +580,19 @@ RegionExecutionInfo GetRegionExecutionInfo(
 // Returns how often the root tile is computed: once per output tile, and
 // for a root with a sequential dimension (the scan dimension of a tiled
 // scan) once per iteration of the loop over that dimension.
+template <typename TileAccess = ConcreteTileAccess>
 int64_t GetNumRootTileExecutions(
-    const TiledHloComputation& tiled_hlo_computation) {
+    const TiledHloComputation& tiled_hlo_computation,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   const TiledHloInstruction* root = tiled_hlo_computation.roots().front();
   const Shape& shape = root->hlo()->shape();
   if (shape.IsTuple()) {
-    return tiled_hlo_computation.num_output_tiles();
+    return tile_access.GetNumOutputTiles(tiled_hlo_computation);
   }
-  absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      root->tile(0).GetStaticTileSizes();
-  CHECK_OK(tile_sizes);
+  llvm::SmallVector<int64_t> tile_sizes =
+      tile_access.GetTileSizes(root->tile(0));
   int64_t num_executions = 1;
-  for (auto [dim_size, tile_size] :
-       llvm::zip(shape.dimensions(), *tile_sizes)) {
+  for (auto [dim_size, tile_size] : llvm::zip(shape.dimensions(), tile_sizes)) {
     num_executions *= CeilOfRatio(dim_size, tile_size);
   }
   return num_executions;
@@ -374,18 +601,20 @@ int64_t GetNumRootTileExecutions(
 // Visits all tiled HLOs in the computation (including those within regions)
 // using a visitor that receives the tiled HLO, how it is executed relative to
 // the root, and whether the instruction is within a dot region.
+template <typename TileAccess = ConcreteTileAccess>
 void ForEachInstructionInTiledHloComputation(
     const TiledHloComputation& tiled_hlo_computation,
     int64_t num_blocks_at_root,
     absl::FunctionRef<void(const TiledHloInstruction*,
                            const RegionExecutionInfo&, bool)>
-        visitor) {
+        visitor,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   struct WorkItem {
     const TiledHloInstruction* instruction;
     RegionExecutionInfo info_cur_hlo;
     bool in_dot_region;
   };
-  std::vector<WorkItem> worklist;
+  absl::InlinedVector<WorkItem, 32> worklist;
   for (const auto* instruction : tiled_hlo_computation.instructions()) {
     worklist.push_back({instruction,
                         RegionExecutionInfo{/*num_blocks=*/num_blocks_at_root},
@@ -405,7 +634,7 @@ void ForEachInstructionInTiledHloComputation(
     for (const auto& [i, region] :
          llvm::enumerate(instruction->hlo_regions())) {
       RegionExecutionInfo info_cur_region =
-          GetRegionExecutionInfo(instruction, info_cur_hlo, i);
+          GetRegionExecutionInfo(instruction, info_cur_hlo, i, tile_access);
       for (const auto& tiled_hlo : region.instructions()) {
         worklist.push_back({&*tiled_hlo, info_cur_region, child_in_dot_region});
       }
@@ -490,15 +719,16 @@ int64_t GetNumWarps(int64_t largest_live_tile_size) {
 // tiles. A non-root iota counts only its extent along `iota_dimension`, from
 // which it is broadcast. Other intermediates are scaled by
 // `min(element_bytes, 4) / 4`, a discount for narrow types such as `pred`.
-int64_t GetLiveTileSizeForNumWarps(const HloFusionAdaptor& fusion_adaptor,
-                                   const TiledHloInstruction* tiled_hlo,
-                                   bool is_root) {
+template <typename TileAccess = ConcreteTileAccess>
+int64_t GetLiveTileSizeForNumWarps(
+    const HloFusionAdaptor& fusion_adaptor,
+    const TiledHloInstruction* tiled_hlo, bool is_root,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   const HloInstruction* hlo = tiled_hlo->hlo();
-  absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      tiled_hlo->tile(0).GetStaticTileSizes();
-  CHECK_OK(tile_sizes);
+  llvm::SmallVector<int64_t> tile_sizes =
+      tile_access.GetTileSizes(tiled_hlo->tile(0));
   if (is_root || !fusion_adaptor.ContainsInstruction(hlo)) {
-    return GetPaddedTileSize(*tile_sizes);
+    return GetPaddedTileSize(tile_sizes);
   }
   if (HloPredicateIsOp<HloOpcode::kBroadcast, HloOpcode::kConstant>(hlo)) {
     return 1;
@@ -506,8 +736,8 @@ int64_t GetLiveTileSizeForNumWarps(const HloFusionAdaptor& fusion_adaptor,
   int64_t padded_tile_size =
       hlo->opcode() == HloOpcode::kIota
           ? llvm::PowerOf2Ceil(
-                (*tile_sizes)[Cast<HloIotaInstruction>(hlo)->iota_dimension()])
-          : GetPaddedTileSize(*tile_sizes);
+                tile_sizes[Cast<HloIotaInstruction>(hlo)->iota_dimension()])
+          : GetPaddedTileSize(tile_sizes);
   // Tuple-shaped instructions (e.g. variadic reduce) are not scaled.
   if (!hlo->shape().IsArray()) {
     return padded_tile_size;
@@ -517,6 +747,27 @@ int64_t GetLiveTileSizeForNumWarps(const HloFusionAdaptor& fusion_adaptor,
       ShapeUtil::ByteSizeOfPrimitiveType(hlo->shape().element_type()),
       kBytesPerRegister);
   return CeilOfRatio(padded_tile_size * element_bytes, kBytesPerRegister);
+}
+
+template <typename TileAccess = ConcreteTileAccess>
+int64_t EstimateNumWarpsImpl(
+    const HloFusionAdaptor& fusion_adaptor,
+    const TiledHloComputation& tiled_hlo_computation,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
+  int64_t largest_live_tile_size = 1;
+  const auto roots = tiled_hlo_computation.roots();
+  ForEachInstructionInTiledHloComputation(
+      tiled_hlo_computation, /*num_blocks_at_root=*/1,
+      [&](const TiledHloInstruction* tiled_hlo,
+          const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
+        bool is_root = absl::c_linear_search(roots, tiled_hlo);
+        largest_live_tile_size = std::max(
+            largest_live_tile_size,
+            GetLiveTileSizeForNumWarps(fusion_adaptor, tiled_hlo, is_root,
+                                       tile_access));
+      },
+      tile_access);
+  return GetNumWarps(largest_live_tile_size);
 }
 
 int64_t EstimateSharedMemoryUsagePerBlockImpl(
@@ -786,23 +1037,25 @@ absl::Duration EstimateSmemTime(int64_t smem_bytes,
 }
 
 // Computes block launch resource footprints and dot runtime estimates.
+template <typename TileAccess = ConcreteTileAccess>
 absl::StatusOr<DotEstimates> BuildDotEstimates(
     const TiledHloInstruction* tiled_hlo, int64_t num_launched_blocks,
     bool in_dot_region, const se::DeviceDescription& device_info,
-    const BlockLevelParameters& block_params) {
+    const BlockLevelParameters& block_params,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   const HloDotInstruction* dot_instr =
       Cast<HloDotInstruction>(tiled_hlo->hlo());
   ABSL_RETURN_IF_ERROR(gpu_dot_fusion_cost_model::IsSupported(dot_instr));
 
   int64_t lhs_contracting_dim =
       dot_instr->dot_dimension_numbers().lhs_contracting_dimensions(0);
-  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> lhs_tile_sizes,
-                        tiled_hlo->operand(0)->tile(0).GetStaticTileSizes());
+  llvm::SmallVector<int64_t> lhs_tile_sizes =
+      tile_access.GetTileSizes(tiled_hlo->operand(0)->tile(0));
   CHECK_LT(lhs_contracting_dim, lhs_tile_sizes.size());
   int64_t block_k = lhs_tile_sizes[lhs_contracting_dim];
 
-  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
-                        tiled_hlo->tile(0).GetStaticTileSizes());
+  llvm::SmallVector<int64_t> tile_sizes =
+      tile_access.GetTileSizes(tiled_hlo->tile(0));
   absl::Span<const int64_t> batch_tile_sizes =
       absl::MakeConstSpan(tile_sizes).first(tile_sizes.size() - 2);
   dot_model::DotTileSize dot_tile{
@@ -869,11 +1122,13 @@ int64_t GetShapeSizeRecursive(
 
 // Returns the time to write every fusion output to HBM exactly once. Unlike
 // `ComputeReadTime`, there is no cache or occupancy adjustment.
+template <typename TileAccess = ConcreteTileAccess>
 absl::Duration ComputeOutputWriteTime(
     absl::Span<const TiledHloInstruction* const> roots,
     const se::DeviceDescription& device_info,
     const HloCostAnalysis::ShapeSizeFunction& shape_size,
-    double max_bandwidth_utilization = 1.0) {
+    double max_bandwidth_utilization = 1.0,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   absl::Duration write_time = absl::ZeroDuration();
   for (const TiledHloInstruction* root : roots) {
     // An output with its own tile is written at its own rate. Output 0 also
@@ -888,8 +1143,7 @@ absl::Duration ComputeOutputWriteTime(
       // Take the min, not the product, so a transfer-size cap and poor
       // coalescing don't penalize the same bytes twice.
       double utilization =
-          std::min(BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
-                       *root, device_info, k),
+          std::min(tile_access.BandwidthUtilization(*root, device_info, k),
                    max_bandwidth_utilization);
       double bytes_per_second = utilization * device_info.memory_bandwidth();
       write_time += absl::Seconds(output_bytes / bytes_per_second);
@@ -913,22 +1167,12 @@ int64_t EstimateL2BytesRead(int64_t logical_bytes_read, double dram_utilization,
 
 // Returns the number of blocks that are resident on a core at the same time,
 // limited by the threads, registers and shared memory of the core. A block is
-// assumed to need the registers that hold its largest tile.
-double ResidentBlocksPerCore(const TiledHloComputation& tiled_hlo_computation,
-                             const BlockLevelParameters& block_level_parameters,
-                             int64_t shared_memory_per_block,
-                             int64_t num_blocks,
-                             const se::DeviceDescription& device_info) {
-  int64_t largest_tile_registers = 1;
-  ForEachInstructionInTiledHloComputation(
-      tiled_hlo_computation, /*num_blocks_at_root=*/0,
-      [&](const TiledHloInstruction* tiled_hlo,
-          const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
-        largest_tile_registers =
-            std::max(largest_tile_registers,
-                     NumRegisters(*tiled_hlo, GetStaticPaddedTileSize));
-      });
-
+// assumed to need `largest_tile_registers` registers (its largest tile).
+double ResidentBlocksPerCoreFromMaxRegisters(
+    int64_t largest_tile_registers,
+    const BlockLevelParameters& block_level_parameters,
+    int64_t shared_memory_per_block, int64_t num_blocks,
+    const se::DeviceDescription& device_info) {
   // Reuse the occupancy calculation of the dot cost model. It only depends on
   // the threads, registers and shared memory of a block and on the limits of
   // the core, not on what the block computes.
@@ -949,13 +1193,16 @@ double ResidentBlocksPerCore(const TiledHloComputation& tiled_hlo_computation,
       max_resident_blocks);
 }
 
+template <typename TileAccess = ConcreteTileAccess>
 absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation,
     const BlockLevelParameters& block_level_parameters,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
-    absl::FunctionRef<int64_t(const HloInstruction*)> flops_per_element_fn) {
+    absl::FunctionRef<int64_t(const HloInstruction*)> flops_per_element_fn,
+    const TileAccess& tile_access = ConcreteTileAccess{},
+    bool check_registers = true) {
   OperandReadMap n_bytes_total_map;
   OperandReadMap dot_region_operand_read_map;
   OperandReadMap epilogue_operand_read_map;
@@ -967,34 +1214,89 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   int64_t bytes_read = 0;
   int64_t dot_l2_bytes_read = 0;
   int64_t dot_smem_bytes = 0;
-  int64_t num_blocks = tiled_hlo_computation.num_output_tiles();
+  int64_t num_blocks = tile_access.GetNumOutputTiles(tiled_hlo_computation);
   const int64_t num_threads =
       block_level_parameters.num_warps * WarpSize(device_info);
 
   DotEstimates dot_estimates;
 
-  // Check if the computation is too large to fit in registers and would result
-  // in spilling.
-  if (!internal::DoesComputationFitInRegisters(
-          fusion_adaptor, tiled_hlo_computation, device_info)) {
-    // TODO(b/363194951): Estimate performance regression due to spilling in
-    // terms of memory bandwidth instead of returning infinite run time.
-    return EstimateRunTimeData::Infinite();
-  }
+  const auto roots = tiled_hlo_computation.roots();
+  const bool has_reduction_dims =
+      NumReductionDimensions(tiled_hlo_computation.tiling_space()) > 0;
+  const int64_t warp_size = WarpSize(device_info);
+  bool exceeds_registers = false;
+  int64_t largest_tile_registers = 1;
+  int64_t largest_live_tile_size = 1;
+  int64_t transpose_shmem_per_block = 0;
+  int64_t reduce_shmem_bytes_per_warp = 0;
 
   ForEachInstructionInTiledHloComputation(
-      tiled_hlo_computation, GetNumRootTileExecutions(tiled_hlo_computation),
+      tiled_hlo_computation,
+      GetNumRootTileExecutions(tiled_hlo_computation, tile_access),
       [&](const TiledHloInstruction* tiled_hlo,
           const RegionExecutionInfo& info_cur_hlo, bool in_dot_region) {
+        if (exceeds_registers) {
+          return;
+        }
         const HloInstruction* hlo = tiled_hlo->hlo();
         int64_t num_blocks_cur_hlo = info_cur_hlo.num_blocks;
-        absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-            tiled_hlo->tile(0).GetStaticTileSizes();
-        CHECK_OK(tile_sizes);
-        if (fusion_adaptor.ContainsInstruction(hlo)) {
-          // Number of elements in the tile after padding.
-          int64_t padded_tile_size = GetPaddedTileSize(*tile_sizes);
+        llvm::SmallVector<int64_t> tile_sizes =
+            tile_access.GetTileSizes(tiled_hlo->tile(0));
+        int64_t padded_tile_size = GetPaddedTileSize(tile_sizes);
 
+        if (check_registers || has_reduction_dims) {
+          int64_t num_registers = 0;
+          if (tiled_hlo->tiles().size() == 1) {
+            num_registers =
+                CeilOfRatio(primitive_util::BitWidth(
+                                GetFirstShape(hlo, 0).element_type()),
+                            32) *
+                padded_tile_size;
+          } else {
+            num_registers = NumRegisters(*tiled_hlo, [&](const OpTile& tile) {
+              return tile_access.GetPaddedSize(tile);
+            });
+          }
+          if (check_registers &&
+              !DoesTileFitInRegisters(num_registers, *tiled_hlo, fusion_adaptor,
+                                      roots, device_info)) {
+            exceeds_registers = true;
+            return;
+          }
+          largest_tile_registers =
+              std::max(largest_tile_registers, num_registers);
+        }
+
+        // Accumulate non-dot shared memory usage in the same traversal.
+        largest_live_tile_size =
+            std::max(largest_live_tile_size, padded_tile_size);
+        if (!tiled_hlo->operands().empty()) {
+          if (hlo->opcode() == HloOpcode::kTranspose) {
+            transpose_shmem_per_block =
+                std::max(transpose_shmem_per_block,
+                         padded_tile_size * ShapeUtil::ByteSizeOfPrimitiveType(
+                                                hlo->shape().element_type()));
+          } else if (hlo->opcode() == HloOpcode::kReduce) {
+            const int64_t operand_tile_size =
+                tile_access.GetPaddedSize(tiled_hlo->operand(0)->tile());
+            const int64_t reduced_tile_size =
+                operand_tile_size / std::max<int64_t>(1, padded_tile_size);
+            if (reduced_tile_size > warp_size) {
+              int64_t tile_bytes =
+                  padded_tile_size * ShapeUtil::ByteSizeOfPrimitiveType(
+                                         GetFirstShape(hlo, 0).element_type());
+              for (int64_t k = 1; k < tiled_hlo->tiles().size(); ++k) {
+                tile_bytes += tile_access.GetPaddedSize(tiled_hlo->tile(k)) *
+                              ShapeUtil::ByteSizeOfPrimitiveType(
+                                  GetFirstShape(hlo, k).element_type());
+              }
+              reduce_shmem_bytes_per_warp =
+                  std::max(reduce_shmem_bytes_per_warp, tile_bytes);
+            }
+          }
+        }
+
+        if (fusion_adaptor.ContainsInstruction(hlo)) {
           // Total number of elements computed for this tile across all blocks.
           //
           // Even if real `tile_size` is smaller than `padded_tile_size`, SM
@@ -1006,7 +1308,7 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
             if (absl::StatusOr<DotEstimates> cur_dot_estimates =
                     BuildDotEstimates(tiled_hlo, num_blocks_cur_hlo,
                                       in_dot_region, device_info,
-                                      block_level_parameters);
+                                      block_level_parameters, tile_access);
                 cur_dot_estimates.ok()) {
               dot_estimates =
                   MergeDotEstimates(dot_estimates, *cur_dot_estimates);
@@ -1044,7 +1346,7 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
         // of the full row, for example, when we tile a softmax computation.
         int64_t num_elements = num_blocks_cur_hlo;
         for (auto [tile_size, dimension_size] :
-             llvm::zip(*tile_sizes, tiled_hlo->hlo()->shape().dimensions())) {
+             llvm::zip(tile_sizes, tiled_hlo->hlo()->shape().dimensions())) {
           num_elements *= std::min(tile_size, dimension_size);
         }
 
@@ -1059,28 +1361,32 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
         bytes_read += tile_bytes_read;
 
         double dram_utilization =
-            BandwidthUtilizationRateHeuristicForTiledMemoryAccess(*tiled_hlo,
-                                                                  device_info);
+            tile_access.BandwidthUtilization(*tiled_hlo, device_info);
 
         if (in_dot_region) {
           dot_l2_bytes_read += EstimateL2BytesRead(
               tile_bytes_read, dram_utilization, device_info);
-          absl::StatusOr<llvm::SmallVector<int64_t>> tile_strides =
-              tiled_hlo->tile(0).GetStaticTileStrides();
-          CHECK_OK(tile_strides);
+          llvm::SmallVector<int64_t> tile_strides =
+              tile_access.GetTileStrides(tiled_hlo->tile(0));
           dot_smem_bytes +=
               num_blocks_cur_hlo *
-              GetPipelinedLeafSmemBytesPerTile(hlo->shape(), *tile_sizes,
-                                               *tile_strides, num_threads);
+              GetPipelinedLeafSmemBytesPerTile(hlo->shape(), tile_sizes,
+                                               tile_strides, num_threads);
         }
         RecordOperandRead(hlo, tile_bytes_read, dram_utilization,
                           n_bytes_total_map);
         RecordOperandRead(hlo, tile_bytes_read, dram_utilization,
                           in_dot_region ? dot_region_operand_read_map
                                         : epilogue_operand_read_map);
-      });
+      },
+      tile_access);
 
-  auto roots = tiled_hlo_computation.roots();
+  if (exceeds_registers) {
+    // TODO(b/363194951): Estimate performance regression due to spilling in
+    // terms of memory bandwidth instead of returning infinite run time.
+    return EstimateRunTimeData::Infinite();
+  }
+
   // Output tiles partition each root, so each output byte is written once.
   int64_t bytes_written = 0;
   for (auto* root : roots) {
@@ -1100,8 +1406,9 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   const bool has_dot = dot_estimates.k_loop_iterations > 0;
   const int64_t estimated_shared_memory_per_block =
       has_dot ? dot_estimates.shared_memory_per_block_bytes
-              : internal::EstimateSharedMemoryUsagePerBlock(
-                    tiled_hlo_computation, device_info);
+              : std::max(transpose_shmem_per_block,
+                         reduce_shmem_bytes_per_warp *
+                             GetNumWarps(largest_live_tile_size));
   if (has_dot) {
     // Triton fails to compile kernels whose shared memory exceeds the per-block
     // opt-in limit.
@@ -1129,7 +1436,7 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
         /*include_cache_rereads=*/true, hbm_bandwidth_utilization);
     read_time = dot_dram_read_time + epilogue_read_time;
     write_time = ComputeOutputWriteTime(roots, device_info, shape_size,
-                                        hbm_bandwidth_utilization);
+                                        hbm_bandwidth_utilization, tile_access);
 
     dot_model::LaunchConfig launch_config{
         /*num_stages=*/block_level_parameters.num_stages,
@@ -1201,18 +1508,19 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   } else {
     read_time =
         ComputeReadTime(n_bytes_total_map, device_info, num_blocks, shape_size);
-    write_time = ComputeOutputWriteTime(roots, device_info, shape_size);
+    write_time =
+        ComputeOutputWriteTime(roots, device_info, shape_size, 1.0, tile_access);
     exec_time = GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
         compute_time, read_time + write_time);
     // Occupancy is only estimated for fusions with reductions. We should
     // consider expanding this to other fusions.
-    if (NumReductionDimensions(tiled_hlo_computation.tiling_space()) > 0) {
+    if (has_reduction_dims) {
       // Blocks are not pipelined, so the compute of a block only overlaps with
       // the memory accesses of the other blocks resident on the same core.
       const absl::Duration overlap =
           compute_time + read_time + write_time - exec_time;
-      exec_time += overlap / ResidentBlocksPerCore(
-                                 tiled_hlo_computation, block_level_parameters,
+      exec_time += overlap / ResidentBlocksPerCoreFromMaxRegisters(
+                                 largest_tile_registers, block_level_parameters,
                                  estimated_shared_memory_per_block, num_blocks,
                                  device_info);
     }
@@ -1233,17 +1541,19 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
       /*memory_utilization=*/memory_utilization};
 }
 
+template <typename TileAccess = ConcreteTileAccess>
 std::vector<int64_t> GetSequentialTileSizes(
-    const TiledHloComputation& tiled_hlo_computation) {
+    const TiledHloComputation& tiled_hlo_computation,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   const TilingSpace& tiling_space = tiled_hlo_computation.tiling_space();
   std::vector<int64_t> sequential_tile_sizes;
   bool all_dimensions_untiled = true;
   for (const auto& dim : tiling_space.dimensions()) {
     if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
         dim.hlo->opcode() == HloOpcode::kReduce) {
-      CHECK(dim.tile_size.has_value()) << dim.ToString();
-      sequential_tile_sizes.push_back(*dim.tile_size);
-      all_dimensions_untiled &= *dim.tile_size >= dim.dimension_size;
+      int64_t tile_size = tile_access.GetDimTileSize(dim);
+      sequential_tile_sizes.push_back(tile_size);
+      all_dimensions_untiled &= tile_size >= dim.dimension_size;
     }
   }
   // An empty result means that the sequential dimensions are not tiled. Keep it
@@ -1257,8 +1567,10 @@ std::vector<int64_t> GetSequentialTileSizes(
 
 // Returns block-level parameters with the tile sizes that reproduce the tiling
 // of `tiled_hlo_computation`.
+template <typename TileAccess = ConcreteTileAccess>
 BlockLevelParameters BlockLevelParametersForTiling(
-    const TiledHloComputation& tiled_hlo_computation) {
+    const TiledHloComputation& tiled_hlo_computation,
+    const TileAccess& tile_access = ConcreteTileAccess{}) {
   BlockLevelParameters block_level_parameters;
   // The scan dimension is part of the root shape but not a parallel
   // dimension, so its tile size goes to `sequential_tile_sizes`.
@@ -1273,9 +1585,9 @@ BlockLevelParameters BlockLevelParametersForTiling(
     std::vector<int64_t> sequential_tile_sizes;
     for (const TilingSpace::DimensionInfo& dim : dimensions) {
       if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
-        parallel_tile_sizes.push_back(*dim.tile_size);
+        parallel_tile_sizes.push_back(tile_access.GetDimTileSize(dim));
       } else if (dim.type == TilingSpace::DimensionSemantics::kSequential) {
-        sequential_tile_sizes.push_back(*dim.tile_size);
+        sequential_tile_sizes.push_back(tile_access.GetDimTileSize(dim));
       }
     }
     block_level_parameters.output_tile_sizes.resize(
@@ -1288,14 +1600,13 @@ BlockLevelParameters BlockLevelParametersForTiling(
   block_level_parameters.output_tile_sizes.reserve(
       tiled_hlo_computation.roots().size());
   for (const TiledHloInstruction* tiled_root : tiled_hlo_computation.roots()) {
-    absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-        tiled_root->tile(0).GetStaticTileSizes();
-    CHECK_OK(tile_sizes);
-    block_level_parameters.output_tile_sizes.emplace_back(tile_sizes->begin(),
-                                                          tile_sizes->end());
+    llvm::SmallVector<int64_t> tile_sizes =
+        tile_access.GetTileSizes(tiled_root->tile(0));
+    block_level_parameters.output_tile_sizes.emplace_back(tile_sizes.begin(),
+                                                          tile_sizes.end());
   }
   block_level_parameters.sequential_tile_sizes =
-      GetSequentialTileSizes(tiled_hlo_computation);
+      GetSequentialTileSizes(tiled_hlo_computation, tile_access);
   return block_level_parameters;
 }
 
@@ -1428,7 +1739,27 @@ bool ShouldTileReductionDimensions(const HloFusionAdaptor& fusion_adaptor) {
 // padded for the Triton emitter.
 absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
     const TilingSpace::DimensionInfo& dim, bool tile_reduction_dims,
-    const TilingSpace& tiling_space) {
+    const TilingSpace& tiling_space, const se::DeviceDescription& device_info) {
+  // Prune tile sizes that unconditionally violate Triton hardware/emitter
+  // limits (`VerifySubsetOfTritonConstraints` or boundary register limit)
+  // before Cartesian product expansion in `GetCandidateTilings`.
+  constexpr int64_t kMaxMMADimSize = 256;
+  int64_t max_tile_size = std::numeric_limits<int64_t>::max();
+  if (dim.hlo != nullptr && (dim.hlo->opcode() == HloOpcode::kDot ||
+                             dim.hlo->opcode() == HloOpcode::kScaledDot ||
+                             dim.hlo->opcode() == HloOpcode::kRaggedDot)) {
+    max_tile_size = std::min(max_tile_size, kMaxMMADimSize);
+  }
+  if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
+    max_tile_size = std::min(max_tile_size, kMaxTensorNumElements);
+    const int64_t max_boundary_elements = static_cast<int64_t>(
+        kFractionOfRegistersEstimatedForBoundaryAndIotaTiles *
+        device_info.registers_per_block_limit());
+    if (max_boundary_elements > 0) {
+      max_tile_size = std::min(max_tile_size, max_boundary_elements);
+    }
+  }
+
   std::vector<int64_t> sizes;
   if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
       dim.hlo->opcode() == HloOpcode::kReduce) {
@@ -1439,11 +1770,18 @@ absl::StatusOr<std::vector<int64_t>> SelectDimensionTileSizes(
              dim.dimension_size <= kMaxRowLocalScanDimSize) {
     sizes = {dim.dimension_size};
   } else {
-    ABSL_ASSIGN_OR_RETURN(sizes,
-                          GetPowerOf2TileSizesInRange(dim.dimension_size));
+    ABSL_ASSIGN_OR_RETURN(
+        sizes,
+        GetPowerOf2TileSizesInRange(dim.dimension_size, /*min_tile_size=*/1,
+                                    max_tile_size));
   }
   // Triton emitter requires powers of two sizes.
   llvm::SmallVector<int64_t> padded = GetPaddedTileSizes(sizes);
+  if (max_tile_size < std::numeric_limits<int64_t>::max()) {
+    llvm::erase_if(padded, [max_tile_size](int64_t tile_size) {
+      return tile_size > max_tile_size;
+    });
+  }
   return std::vector<int64_t>(padded.begin(), padded.end());
 }
 
@@ -1530,30 +1868,235 @@ struct BaseTilingSpace {
   std::unique_ptr<TilingSpace> tiling_space;
 };
 
-// Evaluates a single tiling candidate: clones `base->tiling_space`, assigns
-// `padded_tile_sizes` to the clone, tiles the fusion and estimates its run
-// time. Returns std::nullopt if the candidate cannot be tiled or if it
-// violates Triton constraints.
-//
-// If `mlir_context_pool` is not null, the clone is rebound to a context
-// borrowed from the pool, so that concurrent evaluations do not contend on a
-// single mlir::MLIRContext.
-absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
+struct ScoredCandidate {
+  size_t original_index = 0;
+  llvm::SmallVector<int64_t, 4> padded_tile_sizes;
+  absl::Duration symbolic_exec_time = absl::InfiniteDuration();
+  bool might_cse = false;
+};
+
+int64_t EvaluatePaddedTileSize(const OpTile& tile,
+                               absl::Span<const int64_t> variable_values) {
+  int64_t result = 1;
+  for (const DimTile& dim_tile : tile.dim_tiles()) {
+    result *= llvm::PowerOf2Ceil(dim_tile.size.Evaluate(variable_values));
+  }
+  return result;
+}
+
+// Pre-decoded symbolic expression for zero-call inline evaluation of constants
+// and direct variable lookups inside candidate tiling loops.
+struct FastSymbolicExpr {
+  enum class Kind : uint8_t { kInvalid, kConstant, kVariable, kGeneral };
+  Kind kind = Kind::kInvalid;
+  int64_t val = 0;
+  SymbolicExpr expr;
+
+  static FastSymbolicExpr From(SymbolicExpr e, int64_t num_vars) {
+    if (!e) {
+      return {Kind::kInvalid, 0, e};
+    }
+    switch (e.GetType()) {
+      case SymbolicExprType::kConstant:
+        return {Kind::kConstant, e.GetValue(), e};
+      case SymbolicExprType::kVariable: {
+        const int64_t var_id = e.GetValue();
+        if (var_id >= 0 && var_id < num_vars) {
+          return {Kind::kVariable, var_id, e};
+        }
+        return {Kind::kGeneral, 0, e};
+      }
+      default:
+        return {Kind::kGeneral, 0, e};
+    }
+  }
+
+  std::optional<int64_t> SafeEval(
+      absl::Span<const int64_t> variable_values) const {
+    switch (kind) {
+      case Kind::kConstant:
+        return val;
+      case Kind::kVariable:
+        return variable_values[static_cast<size_t>(val)];
+      case Kind::kGeneral:
+        return expr.SafeEvaluate(variable_values);
+      case Kind::kInvalid:
+        return std::nullopt;
+    }
+  }
+
+  int64_t Eval(absl::Span<const int64_t> variable_values) const {
+    if (kind == Kind::kConstant) {
+      return val;
+    }
+    if (kind == Kind::kVariable) {
+      return variable_values[static_cast<size_t>(val)];
+    }
+    return expr.Evaluate(variable_values);
+  }
+};
+
+struct SymbolicEarlyExitInfo {
+  // True when symbolic cost evaluation is exact for non-CSE candidates.
+  bool can_use = false;
+  // True when symbolic cost evaluation is valid as a heuristic ranker under
+  // fast autotuning (also includes `kConcatenate` and small-K `kDot`).
+  bool can_symbolic_rank = false;
+  // Groups of TiledHloInstructions sharing the same HloInstruction* (e.g.
+  // softmax / RMSNorm / cross-entropy diamonds where `x` appears both inside
+  // a reduction and outside), with pre-decoded tile size expressions. A
+  // concrete tiling can only CSE two instructions in a group when their
+  // evaluated tile sizes match for that candidate.
+  std::vector<std::vector<absl::InlinedVector<FastSymbolicExpr, 4>>>
+      duplicate_hlo_groups;
+};
+
+// Analyzes whether evaluating the cost model directly on
+// `symbolic_tiled_computation` matches concrete tiling cost evaluation for
+// candidates where no duplicate-HLO group collides on tile sizes.
+SymbolicEarlyExitInfo AnalyzeSymbolicEarlyExit(
+    const TiledHloComputation& symbolic_tiled_computation, int64_t num_vars) {
+  SymbolicEarlyExitInfo info;
+  constexpr int64_t kMaxMMADimSize = 256;
+  const TilingSpace& tiling_space = symbolic_tiled_computation.tiling_space();
+  bool exact_ok = true;
+  for (const TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
+    if (dim.type == TilingSpace::DimensionSemantics::kReplica ||
+        dim.peer_dim.has_value()) {
+      return info;
+    }
+    // If a dot contracting dim can be covered by a single tile, concrete tiling
+    // may hoist loop-invariant operands out of the dot region.
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+        dim.hlo != nullptr &&
+        (dim.hlo->opcode() == HloOpcode::kDot ||
+         dim.hlo->opcode() == HloOpcode::kScaledDot) &&
+        dim.dimension_size <= kMaxMMADimSize) {
+      exact_ok = false;
+    }
+  }
+  absl::flat_hash_map<const HloInstruction*,
+                      std::vector<const TiledHloInstruction*>>
+      hlo_to_tiled;
+  bool can_rank = true;
+  ForEachInstructionInTiledHloComputation(
+      symbolic_tiled_computation, /*num_blocks_at_root=*/0,
+      [&](const TiledHloInstruction* tiled_hlo,
+          const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
+        if (!can_rank) {
+          return;
+        }
+        const HloInstruction* hlo = tiled_hlo->hlo();
+        switch (hlo->opcode()) {
+          case HloOpcode::kConcatenate:
+            exact_ok = false;
+            break;
+          case HloOpcode::kReduceWindow:
+          case HloOpcode::kScan:
+          case HloOpcode::kRaggedDot:
+          case HloOpcode::kAllGather:
+          case HloOpcode::kReduceScatter:
+            can_rank = false;
+            return;
+          default:
+            break;
+        }
+        hlo_to_tiled[hlo].push_back(tiled_hlo);
+      });
+  if (!can_rank) {
+    return info;
+  }
+  for (auto& [hlo, group] : hlo_to_tiled) {
+    if (group.size() >= 2) {
+      std::vector<absl::InlinedVector<FastSymbolicExpr, 4>> fast_group;
+      fast_group.reserve(group.size());
+      for (const TiledHloInstruction* tiled : group) {
+        const auto& dim_tiles = tiled->tile(0).dim_tiles();
+        absl::InlinedVector<FastSymbolicExpr, 4> fast_sizes;
+        fast_sizes.reserve(dim_tiles.size());
+        for (const DimTile& dt : dim_tiles) {
+          fast_sizes.push_back(FastSymbolicExpr::From(dt.size, num_vars));
+        }
+        fast_group.push_back(std::move(fast_sizes));
+      }
+      info.duplicate_hlo_groups.push_back(std::move(fast_group));
+    }
+  }
+  info.can_symbolic_rank = true;
+  info.can_use = exact_ok;
+  return info;
+}
+
+bool CandidateMightCse(const SymbolicEarlyExitInfo& info,
+                       absl::Span<const int64_t> variable_values) {
+  if (info.duplicate_hlo_groups.empty()) {
+    return false;
+  }
+  for (const auto& group : info.duplicate_hlo_groups) {
+    for (size_t i = 0; i < group.size(); ++i) {
+      const auto& sizes_i = group[i];
+      const size_t rank = sizes_i.size();
+      for (size_t j = i + 1; j < group.size(); ++j) {
+        const auto& sizes_j = group[j];
+        if (sizes_j.size() != rank) {
+          continue;
+        }
+        bool same_sizes = true;
+        for (size_t d = 0; d < rank; ++d) {
+          if (sizes_i[d].Eval(variable_values) !=
+              sizes_j[d].Eval(variable_values)) {
+            same_sizes = false;
+            break;
+          }
+        }
+        if (same_sizes) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+absl::Duration EstimateSymbolicExecTime(
     const HloFusionAdaptor& fusion_adaptor,
-    std::shared_ptr<const BaseTilingSpace> base,
-    absl::Span<const int64_t> padded_tile_sizes,
-    MlirContextPool* mlir_context_pool,
+    const TiledHloComputation& symbolic_tiled_computation,
+    absl::Span<const int64_t> variable_values,
+    absl::Span<const int64_t> expanded_tile_sizes,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
     absl::FunctionRef<int64_t(const HloInstruction*)> flops_fn) {
-  // Cloning is faster than calling TilingSpace::Create() for each tiling
-  // candidate.
-  ABSL_ASSIGN_OR_RETURN(
-      PooledOrFallbackMlirContext context,
-      BorrowMlirContextOr(mlir_context_pool,
-                          base->tiling_space->mlir_context()));
+  SymbolicTileAccess tile_access{variable_values, expanded_tile_sizes};
+  BlockLevelParameters block_level_parameters =
+      BlockLevelParametersForTiling(symbolic_tiled_computation, tile_access);
+  block_level_parameters.num_warps = EstimateNumWarpsImpl(
+      fusion_adaptor, symbolic_tiled_computation, tile_access);
+  if (tile_access.HasInvalidEval()) {
+    return absl::InfiniteDuration();
+  }
+  absl::StatusOr<EstimateRunTimeData> estimate =
+      EstimateRunTimeForTiledHloComputationImpl(
+          fusion_adaptor, symbolic_tiled_computation, block_level_parameters,
+          device_info, shape_size, flops_fn, tile_access,
+          /*check_registers=*/false);
+  if (!estimate.ok() || tile_access.HasInvalidEval()) {
+    return absl::InfiniteDuration();
+  }
+  return estimate->exec_time;
+}
+
+// Evaluates a single tiling candidate using an already-borrowed `mlir_context`:
+// clones `base_tiling_space`, assigns `padded_tile_sizes` to the clone, tiles
+// the fusion, verifies Triton constraints, and estimates its run time.
+absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidateWithContext(
+    const HloFusionAdaptor& fusion_adaptor,
+    const TilingSpace& base_tiling_space,
+    absl::Span<const int64_t> padded_tile_sizes,
+    mlir::MLIRContext* mlir_context, const se::DeviceDescription& device_info,
+    HloCostAnalysis::ShapeSizeFunction shape_size,
+    absl::FunctionRef<int64_t(const HloInstruction*)> flops_fn) {
   std::unique_ptr<TilingSpace> tiling_space =
-      base->tiling_space->Clone(context.get());
+      base_tiling_space.Clone(mlir_context);
   ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(padded_tile_sizes));
   VLOG(3) << "Trying tile sizes " << absl::StrJoin(padded_tile_sizes, ",");
 
@@ -1597,6 +2140,160 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
             << ": exceeds post-tiling register limit";
   }
   return tiled_run_time_data;
+}
+
+tsl::Future<TopKTiledRunTimeDataOrError> EvaluateRemainingCandidates(
+    const HloFusionAdaptor& fusion_adaptor,
+    std::shared_ptr<const BaseTilingSpace> base,
+    std::vector<ScoredCandidate> remaining_candidates,
+    std::vector<std::optional<TiledRunTimeData>> initial_results, int top_k,
+    tsl::Executor* executor, MlirContextPool* mlir_context_pool,
+    const se::DeviceDescription& device_info,
+    HloCostAnalysis::ShapeSizeFunction shape_size,
+    std::function<int64_t(const HloInstruction*)> flops_fn) {
+  constexpr size_t kMinCandidatesPerChunk = 32;
+  const bool run_inline =
+      executor == &tsl::InlineExecutor::Instance() ||
+      remaining_candidates.size() <= kMinCandidatesPerChunk;
+
+  if (run_inline) {
+    for (const ScoredCandidate& cand : remaining_candidates) {
+      ABSL_ASSIGN_OR_RETURN(
+          std::optional<TiledRunTimeData> result,
+          EvaluateCandidateWithContext(fusion_adaptor, *base->tiling_space,
+                                       cand.padded_tile_sizes,
+                                       base->context.get(), device_info,
+                                       shape_size, flops_fn));
+      initial_results[cand.original_index] = std::move(result);
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto candidates,
+        FilterAndSortCandidates(std::move(initial_results), top_k,
+                                fusion_adaptor));
+    return TopKTiledRunTimeDataOrError(std::move(candidates));
+  }
+
+  const size_t max_threads =
+      std::max<size_t>(1, std::thread::hardware_concurrency());
+  const size_t num_chunks = std::min(
+      max_threads,
+      CeilOfRatio(remaining_candidates.size(), kMinCandidatesPerChunk));
+  const size_t chunk_size =
+      CeilOfRatio(remaining_candidates.size(), num_chunks);
+
+  using ChunkResult =
+      std::vector<std::pair<size_t, std::optional<TiledRunTimeData>>>;
+  std::vector<tsl::Future<ChunkResult>> chunk_futures;
+  chunk_futures.reserve(num_chunks);
+
+  for (size_t start = 0; start < remaining_candidates.size();
+       start += chunk_size) {
+    const size_t end =
+        std::min(remaining_candidates.size(), start + chunk_size);
+    std::vector<ScoredCandidate> chunk;
+    chunk.reserve(end - start);
+    for (size_t idx = start; idx < end; ++idx) {
+      chunk.push_back(std::move(remaining_candidates[idx]));
+    }
+    chunk_futures.push_back(tsl::MakeFutureOn(
+        *executor,
+        [base, &fusion_adaptor, device_info = &device_info, shape_size,
+         flops_fn, mlir_context_pool,
+         chunk = std::move(chunk)]() mutable -> absl::StatusOr<ChunkResult> {
+          // Borrow ONE MLIRContext per chunk outside the candidate loop to
+          // avoid locking ObjectPool::mu_ twice per candidate.
+          ABSL_ASSIGN_OR_RETURN(
+              PooledOrFallbackMlirContext chunk_context,
+              BorrowMlirContextOr(mlir_context_pool,
+                                  base->tiling_space->mlir_context()));
+          ChunkResult chunk_results;
+          chunk_results.reserve(chunk.size());
+          for (const ScoredCandidate& cand : chunk) {
+            ABSL_ASSIGN_OR_RETURN(
+                std::optional<TiledRunTimeData> result,
+                EvaluateCandidateWithContext(
+                    fusion_adaptor, *base->tiling_space, cand.padded_tile_sizes,
+                    chunk_context.get(), *device_info, shape_size, flops_fn));
+            chunk_results.emplace_back(cand.original_index, std::move(result));
+          }
+          return chunk_results;
+        }));
+  }
+
+  // Run FilterAndSortCandidates inline on the completing thread (no extra
+  // executor bounce).
+  return tsl::JoinFutures(absl::MakeSpan(chunk_futures))
+      .Map([&fusion_adaptor, top_k,
+            all_results = std::move(initial_results)](
+               const std::vector<ChunkResult>& chunk_results) mutable
+               -> absl::StatusOr<TopKTiledRunTimeDataOrError> {
+        for (const ChunkResult& chunk : chunk_results) {
+          for (const auto& [orig_idx, res] : chunk) {
+            if (res.has_value()) {
+              all_results[orig_idx] = *res;
+            }
+          }
+        }
+        ABSL_ASSIGN_OR_RETURN(
+            auto candidates,
+            FilterAndSortCandidates(std::move(all_results), top_k,
+                                    fusion_adaptor));
+        return TopKTiledRunTimeDataOrError(std::move(candidates));
+      });
+}
+
+// Bound the Cartesian product before enumeration. Never remove the end
+// points, even if that leaves more than the target number of candidates.
+bool DownsampleTileSizes(std::vector<std::vector<int64_t>>& dimensions) {
+  constexpr size_t kLimit = 64;
+  auto exceeds_limit = [&] {
+    size_t product = 1;
+    for (const auto& sizes : dimensions) {
+      if (sizes.empty()) {
+        continue;  // Replica dimension.
+      }
+      if (sizes.size() > kLimit / product) {
+        return true;
+      }
+      product *= sizes.size();
+    }
+    return false;
+  };
+  bool changed = false;
+  while (exceeds_limit()) {
+    auto largest = absl::c_max_element(
+        dimensions,
+        [](const auto& a, const auto& b) { return a.size() < b.size(); });
+    const auto& sizes = *largest;
+    if (sizes.size() <= 2) {
+      break;
+    }
+    std::vector<int64_t> reduced;
+    reduced.reserve(sizes.size());
+    if (sizes.size() > 4) {
+      for (size_t i = 0; i < sizes.size(); ++i) {
+        int64_t v = sizes[i];
+        if (i == 0 || i + 1 == sizes.size() || v == 16 || v == 32 || v == 64 ||
+            v == 128 || v == 256) {
+          reduced.push_back(v);
+        }
+      }
+    }
+    // If preferred powers of two prune too much or nothing, take every
+    // other size and retain the final endpoint.
+    if (reduced.size() == sizes.size() || reduced.size() < 3) {
+      reduced.clear();
+      for (size_t i = 0; i < sizes.size(); i += 2) {
+        reduced.push_back(sizes[i]);
+      }
+      if (reduced.back() != sizes.back()) {
+        reduced.push_back(sizes.back());
+      }
+    }
+    *largest = std::move(reduced);
+    changed = true;
+  }
+  return changed;
 }
 
 tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
@@ -1664,22 +2361,721 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
                    SelectReductionTileSizes(dim, candidate_tiling_space)
                            .size() > 1;
           }) <= kMaxTiledReductions;
-  ABSL_ASSIGN_OR_RETURN(
-      auto tilings, candidate_tiling_space.GetCandidateTilings(
-                        [tile_reduction_dims, &candidate_tiling_space](
-                            const TilingSpace::DimensionInfo& dim) {
-                          return SelectDimensionTileSizes(
-                              dim, tile_reduction_dims, candidate_tiling_space);
-                        }));
+  const bool fast_autotune = FastAutotuneEnabled();
+  auto select_dim_sizes =
+      [tile_reduction_dims, &candidate_tiling_space,
+       &device_info](const TilingSpace::DimensionInfo& dim) {
+        return SelectDimensionTileSizes(dim, tile_reduction_dims,
+                                        candidate_tiling_space, device_info);
+      };
+
+  std::vector<llvm::SmallVector<int64_t, 4>> tilings;
+  const bool space_has_dot = absl::c_any_of(
+      candidate_tiling_space.dimensions(),
+      [](const TilingSpace::DimensionInfo& dim) {
+        return dim.hlo != nullptr &&
+               HloPredicateIsOp<HloOpcode::kDot, HloOpcode::kScaledDot,
+                                HloOpcode::kRaggedDot>(dim.hlo);
+      });
+  if (fast_autotune && !space_has_dot) {
+    const auto& dims = candidate_tiling_space.dimensions();
+    std::vector<std::vector<int64_t>> per_dim_sizes(dims.size());
+    bool has_empty = false;
+    for (size_t i = 0; i < dims.size(); ++i) {
+      const TilingSpace::DimensionInfo& dim = dims[i];
+      if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(per_dim_sizes[i], select_dim_sizes(dim));
+      for (const ConstraintExpression& factor :
+           candidate_tiling_space.constraints()) {
+        ConstraintExpression dim_constraint =
+            factor.ExtractNecessaryConstraintsForVar(dim.id.value());
+        if (dim_constraint.IsAlwaysSatisfied()) {
+          continue;
+        }
+        llvm::erase_if(per_dim_sizes[i], [&](int64_t tile_size) {
+          return !dim_constraint.IsSatisfiedBy({tile_size});
+        });
+      }
+      if (per_dim_sizes[i].empty()) {
+        has_empty = true;
+        break;
+      }
+    }
+    if (!has_empty && DownsampleTileSizes(per_dim_sizes)) {
+      ABSL_ASSIGN_OR_RETURN(
+          tilings,
+          candidate_tiling_space.GetCandidateTilings(
+              [&per_dim_sizes](const TilingSpace::DimensionInfo& dim)
+                  -> absl::StatusOr<std::vector<int64_t>> {
+                return per_dim_sizes[dim.id.value()];
+              }));
+    }
+  }
+  // Multi-variable constraints may rule out every downsampled candidate.
+  if (tilings.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        tilings, candidate_tiling_space.GetCandidateTilings(select_dim_sizes));
+  }
   VLOG(1) << absl::StrCat(
       "TryFindTopKBestTilingsForFusionAsync tiling_space evaluating ",
       tilings.size(), " tilings.");
   VLOG(2) << "TilingSpace for " << GetFusionRootName(fusion_adaptor) << ":\n"
           << candidate_tiling_space;
 
-  std::vector<tsl::Future<std::optional<TiledRunTimeData>>> candidate_futures;
-  candidate_futures.reserve(tilings.size());
+  const int64_t num_dimensions = candidate_tiling_space.num_dimensions();
+  const int64_t num_vars =
+      2 * num_dimensions + candidate_tiling_space.num_rt_vars();
+  llvm::SmallVector<int64_t> variable_values(num_vars, 0);
+  constexpr double kFractionOfSharedMemoryAvailable = 0.5;
+  const double max_shared_memory =
+      kFractionOfSharedMemoryAvailable * device_info.shared_memory_per_core();
+
+  // Pre-flatten instructions, region hierarchy, operand slots, FLOPs,
+  // pre-decoded symbolic tile expressions, and register/shared-memory metadata
+  // once outside the candidate loop so both pre-filtering and fast non-dot
+  // symbolic cost estimation do zero graph traversals, zero
+  // HloFusionAdaptor::ContainsInstruction lookups, zero per-candidate hash-map
+  // allocations, and zero out-of-line SymbolicExpr evaluations for constant or
+  // direct-variable tile dimensions.
+  struct FlatSymbolicNode {
+    const TiledHloInstruction* tiled_hlo;
+    const HloInstruction* hlo;
+    int32_t parent_idx;
+    double max_registers;
+    int64_t regs_per_elem_0;
+    int64_t elem_bytes_0;
+    int64_t flops_per_elem;
+    int32_t operand_slot;
+    int32_t iota_dim;
+    int64_t concat_num;
+    int64_t concat_den;
+    absl::InlinedVector<FastSymbolicExpr, 4> tile0_sizes;
+    absl::InlinedVector<FastSymbolicExpr, 4> tile0_strides;
+    absl::InlinedVector<FastSymbolicExpr, 4> reduce_op0_sizes;
+    int64_t tile0_const_padded_size = 1;
+    int64_t tile0_const_clamped_elements = 1;
+    int64_t tile0_const_iota_size = 1;
+    bool tile0_all_const = false;
+    bool is_root;
+    bool is_in_fusion;
+    bool is_broadcast_or_const;
+    bool is_iota;
+    bool is_array_shape;
+    bool single_tile;
+    bool is_transpose_with_operands;
+    bool is_reduce_with_operands;
+    bool is_reduce_with_regions;
+    bool parent_is_reduce;
+    bool parent_is_concat;
+  };
+  std::vector<FlatSymbolicNode> flat_nodes;
+  std::vector<const HloInstruction*> operand_hlos;
+  std::vector<int64_t> operand_shape_sizes;
+  absl::flat_hash_map<const HloInstruction*, int32_t> operand_to_slot;
+  bool has_shmem_op = false;
+  bool has_dot_op = false;
+  const int64_t prefilter_warp_size = WarpSize(device_info);
+  const auto symbolic_roots = symbolic_tiled_computation->roots();
+  {
+    struct BuildWorkItem {
+      const TiledHloInstruction* tiled_hlo;
+      int32_t parent_idx;
+      int32_t region_id;
+    };
+    absl::InlinedVector<BuildWorkItem, 32> worklist;
+    for (const auto* instruction : symbolic_tiled_computation->instructions()) {
+      worklist.push_back({instruction, /*parent_idx=*/-1, /*region_id=*/-1});
+    }
+    while (!worklist.empty()) {
+      auto [tiled_hlo, parent_idx, region_id] = worklist.back();
+      worklist.pop_back();
+      const HloInstruction* hlo = tiled_hlo->hlo();
+      const HloOpcode op = hlo->opcode();
+      if (op == HloOpcode::kDot || op == HloOpcode::kScaledDot ||
+          op == HloOpcode::kRaggedDot) {
+        has_dot_op = true;
+      }
+      const bool has_operands = !tiled_hlo->operands().empty();
+      const bool is_transpose = has_operands && op == HloOpcode::kTranspose;
+      const bool is_reduce = has_operands && op == HloOpcode::kReduce;
+      const bool is_reduce_with_regions =
+          op == HloOpcode::kReduce && has_operands &&
+          !tiled_hlo->hlo_regions().empty();
+      if (is_transpose || is_reduce) {
+        has_shmem_op = true;
+      }
+      const bool is_root = absl::c_linear_search(symbolic_roots, tiled_hlo);
+      const bool is_in_fusion = fusion_adaptor.ContainsInstruction(hlo);
+      const bool is_iota = op == HloOpcode::kIota;
+      const bool is_array_shape = hlo->shape().IsArray();
+      const int32_t iota_dim =
+          is_iota ? static_cast<int32_t>(
+                        Cast<HloIotaInstruction>(hlo)->iota_dimension())
+                  : 0;
+      const double fraction =
+          (is_root || !is_in_fusion || is_iota)
+              ? kFractionOfRegistersEstimatedForBoundaryAndIotaTiles
+              : 1.0;
+      const double max_regs = fraction * device_info.registers_per_block_limit();
+      const bool single_tile = tiled_hlo->tiles().size() == 1;
+      const int64_t elem_bytes_0 = ShapeUtil::ByteSizeOfPrimitiveType(
+          GetFirstShape(hlo, 0).element_type());
+      const int64_t regs_per_elem_0 =
+          single_tile
+              ? CeilOfRatio(
+                    primitive_util::BitWidth(GetFirstShape(hlo, 0).element_type()),
+                    32)
+              : 0;
+      int32_t operand_slot = -1;
+      int64_t node_flops_per_elem = 0;
+      if (is_in_fusion) {
+        node_flops_per_elem = flops_fn(hlo);
+      } else {
+        auto [it, inserted] =
+            operand_to_slot.emplace(hlo, static_cast<int32_t>(operand_hlos.size()));
+        if (inserted) {
+          operand_hlos.push_back(hlo);
+          operand_shape_sizes.push_back(shape_size(hlo->shape()));
+        }
+        operand_slot = it->second;
+      }
+      bool parent_is_reduce = false;
+      bool parent_is_concat = false;
+      int64_t concat_num = 1;
+      int64_t concat_den = 1;
+      if (parent_idx >= 0) {
+        const HloInstruction* parent_hlo = flat_nodes[parent_idx].hlo;
+        if (parent_hlo->opcode() == HloOpcode::kReduce &&
+            !flat_nodes[parent_idx].tiled_hlo->operands().empty()) {
+          parent_is_reduce = true;
+        } else if (parent_hlo->opcode() == HloOpcode::kConcatenate) {
+          parent_is_concat = true;
+          const int64_t concat_dim = parent_hlo->concatenate_dimension();
+          concat_num =
+              parent_hlo->operand(region_id)->shape().dimensions(concat_dim);
+          concat_den = parent_hlo->shape().dimensions(concat_dim);
+        }
+      }
+
+      // Pre-decode tile(0) size (and stride for operands/roots) expressions
+      // once outside the candidate loop.
+      const auto& dim_tiles = tiled_hlo->tile(0).dim_tiles();
+      absl::InlinedVector<FastSymbolicExpr, 4> tile0_sizes;
+      tile0_sizes.reserve(dim_tiles.size());
+      absl::InlinedVector<FastSymbolicExpr, 4> tile0_strides;
+      if (!is_in_fusion || is_root) {
+        tile0_strides.reserve(dim_tiles.size());
+      }
+      bool tile0_all_const = true;
+      int64_t tile0_const_padded = 1;
+      int64_t tile0_const_clamped = 1;
+      int64_t tile0_const_iota = 1;
+      const auto hlo_dims = (!is_in_fusion && is_array_shape)
+                                ? hlo->shape().dimensions()
+                                : absl::Span<const int64_t>{};
+      for (size_t d = 0; d < dim_tiles.size(); ++d) {
+        FastSymbolicExpr fs =
+            FastSymbolicExpr::From(dim_tiles[d].size, num_vars);
+        if (fs.kind == FastSymbolicExpr::Kind::kConstant && fs.val > 0) {
+          tile0_const_padded *= llvm::PowerOf2Ceil(fs.val);
+          if (!is_in_fusion && d < hlo_dims.size()) {
+            tile0_const_clamped *= std::min(fs.val, hlo_dims[d]);
+          }
+          if (is_iota && static_cast<int32_t>(d) == iota_dim) {
+            tile0_const_iota = fs.val;
+          }
+        } else {
+          tile0_all_const = false;
+        }
+        tile0_sizes.push_back(fs);
+        if (!is_in_fusion || is_root) {
+          tile0_strides.push_back(
+              FastSymbolicExpr::From(dim_tiles[d].stride, num_vars));
+        }
+      }
+      absl::InlinedVector<FastSymbolicExpr, 4> reduce_op0_sizes;
+      if (is_reduce || is_reduce_with_regions) {
+        const auto& op0_dim_tiles = tiled_hlo->operand(0)->tile(0).dim_tiles();
+        reduce_op0_sizes.reserve(op0_dim_tiles.size());
+        for (const DimTile& dt : op0_dim_tiles) {
+          reduce_op0_sizes.push_back(FastSymbolicExpr::From(dt.size, num_vars));
+        }
+      }
+
+      const int32_t my_idx = static_cast<int32_t>(flat_nodes.size());
+      flat_nodes.push_back(FlatSymbolicNode{
+          /*tiled_hlo=*/tiled_hlo,
+          /*hlo=*/hlo,
+          /*parent_idx=*/parent_idx,
+          /*max_registers=*/max_regs,
+          /*regs_per_elem_0=*/regs_per_elem_0,
+          /*elem_bytes_0=*/elem_bytes_0,
+          /*flops_per_elem=*/node_flops_per_elem,
+          /*operand_slot=*/operand_slot,
+          /*iota_dim=*/iota_dim,
+          /*concat_num=*/concat_num,
+          /*concat_den=*/concat_den,
+          /*tile0_sizes=*/std::move(tile0_sizes),
+          /*tile0_strides=*/std::move(tile0_strides),
+          /*reduce_op0_sizes=*/std::move(reduce_op0_sizes),
+          /*tile0_const_padded_size=*/tile0_const_padded,
+          /*tile0_const_clamped_elements=*/tile0_const_clamped,
+          /*tile0_const_iota_size=*/tile0_const_iota,
+          /*tile0_all_const=*/tile0_all_const,
+          /*is_root=*/is_root,
+          /*is_in_fusion=*/is_in_fusion,
+          /*is_broadcast_or_const=*/
+          (op == HloOpcode::kBroadcast || op == HloOpcode::kConstant),
+          /*is_iota=*/is_iota,
+          /*is_array_shape=*/is_array_shape,
+          /*single_tile=*/single_tile,
+          /*is_transpose_with_operands=*/is_transpose,
+          /*is_reduce_with_operands=*/is_reduce,
+          /*is_reduce_with_regions=*/is_reduce_with_regions,
+          /*parent_is_reduce=*/parent_is_reduce,
+          /*parent_is_concat=*/parent_is_concat,
+      });
+      for (const auto& [reg_i, region] :
+           llvm::enumerate(tiled_hlo->hlo_regions())) {
+        for (const auto& child : region.instructions()) {
+          worklist.push_back({&*child, my_idx, static_cast<int32_t>(reg_i)});
+        }
+      }
+    }
+  }
+
+  struct FlatRootInfo {
+    const TiledHloInstruction* root;
+    int64_t output_bytes;
+    bool single_tile;
+    absl::InlinedVector<FastSymbolicExpr, 4> tile0_sizes;
+    absl::InlinedVector<FastSymbolicExpr, 4> tile0_strides;
+  };
+  absl::InlinedVector<FlatRootInfo, 4> flat_roots;
+  flat_roots.reserve(symbolic_roots.size());
+  bool all_roots_single_tile = true;
+  for (const TiledHloInstruction* root : symbolic_roots) {
+    const bool single_tile = root->tiles().size() == 1;
+    all_roots_single_tile &= single_tile;
+    const auto& dim_tiles = root->tile(0).dim_tiles();
+    absl::InlinedVector<FastSymbolicExpr, 4> sizes;
+    absl::InlinedVector<FastSymbolicExpr, 4> strides;
+    sizes.reserve(dim_tiles.size());
+    strides.reserve(dim_tiles.size());
+    for (const DimTile& dt : dim_tiles) {
+      sizes.push_back(FastSymbolicExpr::From(dt.size, num_vars));
+      strides.push_back(FastSymbolicExpr::From(dt.stride, num_vars));
+    }
+    flat_roots.push_back(FlatRootInfo{
+        /*root=*/root,
+        /*output_bytes=*/GetShapeSizeRecursive(root->hlo()->shape(),
+                                               shape_size),
+        /*single_tile=*/single_tile,
+        /*tile0_sizes=*/std::move(sizes),
+        /*tile0_strides=*/std::move(strides),
+    });
+  }
+
+  auto eval_fast_bandwidth_utilization =
+      [&](const Shape& shape, absl::Span<const FastSymbolicExpr> sizes,
+          absl::Span<const FastSymbolicExpr> strides,
+          bool& has_invalid_eval) -> double {
+    const int64_t num_dim_tiles = static_cast<int64_t>(sizes.size());
+    int64_t contiguous_elements = 1;
+    for (const auto dim_idx : shape.layout().minor_to_major()) {
+      if (dim_idx >= num_dim_tiles) {
+        break;
+      }
+      std::optional<int64_t> sz = sizes[dim_idx].SafeEval(variable_values);
+      if (!sz.has_value() || *sz <= 0) {
+        has_invalid_eval = true;
+        break;
+      }
+      const int64_t tile_size = *sz;
+      if (tile_size > 1) {
+        std::optional<int64_t> st = strides[dim_idx].SafeEval(variable_values);
+        if (!st.has_value() || *st <= 0) {
+          has_invalid_eval = true;
+          break;
+        }
+        if (*st != 1) {
+          break;
+        }
+      }
+      const int64_t dim_size = shape.dimensions(dim_idx);
+      contiguous_elements *= std::min(tile_size, dim_size);
+      if (tile_size < dim_size) {
+        break;
+      }
+    }
+    const int64_t contiguous_bytes_accessed =
+        contiguous_elements *
+        ShapeUtil::ByteSizeOfPrimitiveType(shape.element_type());
+    const int64_t transaction_size_bytes =
+        device_info.dram_to_l2_transaction_size_bytes();
+    const int64_t effective_bytes_accessed =
+        transaction_size_bytes *
+        CeilOfRatio(contiguous_bytes_accessed, transaction_size_bytes);
+    return 1.0 * contiguous_bytes_accessed / effective_bytes_accessed;
+  };
+
+  const bool has_reduction_dims =
+      NumReductionDimensions(candidate_tiling_space) > 0;
+  const bool contains_scan_dim = absl::c_any_of(
+      candidate_tiling_space.dimensions(),
+      [](const TilingSpace::DimensionInfo& dim) {
+        return dim.type == TilingSpace::DimensionSemantics::kSequential &&
+               dim.hlo != nullptr && dim.hlo->opcode() == HloOpcode::kScan;
+      });
+  const bool use_fast_flat_symbolic = !has_dot_op && !contains_scan_dim;
+  llvm::SmallVector<std::pair<int64_t, int64_t>, 4> parallel_dims_info;
+  for (const auto& dim : candidate_tiling_space.dimensions()) {
+    if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
+      parallel_dims_info.emplace_back(dim.dimension_size, dim.id.value());
+    }
+  }
+
+  struct FlatOperandReadState {
+    int64_t total_bytes_read = 0;
+    double read_bandwidth_utilization_rate = 1.0;
+    bool seen = false;
+  };
+  absl::InlinedVector<RegionExecutionInfo, 32> flat_region_infos(
+      flat_nodes.size());
+  absl::InlinedVector<RegionExecutionInfo, 32> flat_reduce_child_infos(
+      flat_nodes.size());
+  absl::InlinedVector<FlatOperandReadState, 16> flat_operand_reads(
+      operand_hlos.size());
+
+  auto evaluate_flat_symbolic_exec_time =
+      [&](absl::Span<const int64_t> expanded_tile_sizes) -> absl::Duration {
+    SymbolicTileAccess tile_access{variable_values, expanded_tile_sizes};
+    bool has_invalid_eval = false;
+    int64_t num_blocks = 1;
+    for (const auto& [dim_size, dim_id] : parallel_dims_info) {
+      num_blocks *= CeilOfRatio(dim_size, expanded_tile_sizes[dim_id]);
+    }
+    int64_t num_blocks_at_root = num_blocks;
+    if (!flat_roots.empty()) {
+      const Shape& root_shape = flat_roots.front().root->hlo()->shape();
+      if (!root_shape.IsTuple()) {
+        num_blocks_at_root = 1;
+        const auto root_dims = root_shape.dimensions();
+        const auto& root_sizes = flat_roots.front().tile0_sizes;
+        const size_t n = std::min(root_dims.size(), root_sizes.size());
+        for (size_t d = 0; d < n; ++d) {
+          std::optional<int64_t> val = root_sizes[d].SafeEval(variable_values);
+          if (!val.has_value() || *val <= 0) {
+            return absl::InfiniteDuration();
+          }
+          num_blocks_at_root *= CeilOfRatio(root_dims[d], *val);
+        }
+      }
+    }
+
+    for (auto& op_read : flat_operand_reads) {
+      op_read = FlatOperandReadState{};
+    }
+
+    int64_t flops = 0;
+    int64_t largest_live_tile_for_warps = 1;
+    int64_t largest_tile_registers = 1;
+    int64_t largest_live_tile_for_shmem = 1;
+    int64_t transpose_shmem_per_block = 0;
+    int64_t reduce_shmem_bytes_per_warp = 0;
+
+    for (size_t ni = 0; ni < flat_nodes.size(); ++ni) {
+      const FlatSymbolicNode& node = flat_nodes[ni];
+      RegionExecutionInfo info_cur_hlo;
+      if (node.parent_idx < 0) {
+        info_cur_hlo = RegionExecutionInfo{/*num_blocks=*/num_blocks_at_root};
+      } else if (node.parent_is_reduce) {
+        info_cur_hlo = flat_reduce_child_infos[node.parent_idx];
+      } else if (node.parent_is_concat) {
+        info_cur_hlo = flat_region_infos[node.parent_idx];
+        info_cur_hlo.num_blocks =
+            info_cur_hlo.num_blocks * node.concat_num / node.concat_den;
+      } else {
+        info_cur_hlo = flat_region_infos[node.parent_idx];
+      }
+      flat_region_infos[ni] = info_cur_hlo;
+
+      if (node.is_reduce_with_regions) {
+        RegionExecutionInfo child_info = info_cur_hlo;
+        if (child_info.num_blocks != 0) {
+          for (int64_t dim : node.hlo->dimensions()) {
+            const int64_t dim_size =
+                node.hlo->operand(0)->shape().dimensions(dim);
+            std::optional<int64_t> ts_opt =
+                node.reduce_op0_sizes[dim].SafeEval(variable_values);
+            if (!ts_opt.has_value() || *ts_opt <= 0) {
+              return absl::InfiniteDuration();
+            }
+            const int64_t tile_size = *ts_opt;
+            const int64_t trip_count = CeilOfRatio(dim_size, tile_size);
+            child_info.num_blocks *= trip_count;
+            child_info.in_bound_read_fraction *=
+                static_cast<double>(dim_size) /
+                (trip_count * std::min(tile_size, dim_size));
+          }
+        }
+        flat_reduce_child_infos[ni] = child_info;
+      }
+
+      int64_t padded_tile_size = 1;
+      int64_t clamped_elements = 1;
+      int64_t iota_dim_tile_size = 1;
+      if (node.tile0_all_const) {
+        padded_tile_size = node.tile0_const_padded_size;
+        clamped_elements = node.tile0_const_clamped_elements;
+        iota_dim_tile_size = node.tile0_const_iota_size;
+      } else {
+        const size_t rank = node.tile0_sizes.size();
+        const auto hlo_dims =
+            (node.is_in_fusion || !node.is_array_shape)
+                ? absl::Span<const int64_t>{}
+                : node.hlo->shape().dimensions();
+        for (size_t d = 0; d < rank; ++d) {
+          std::optional<int64_t> val =
+              node.tile0_sizes[d].SafeEval(variable_values);
+          if (!val.has_value() || *val <= 0) {
+            return absl::InfiniteDuration();
+          }
+          const int64_t ts = *val;
+          padded_tile_size *= llvm::PowerOf2Ceil(ts);
+          if (!node.is_in_fusion && d < hlo_dims.size()) {
+            clamped_elements *= std::min(ts, hlo_dims[d]);
+          }
+          if (node.is_iota && static_cast<int32_t>(d) == node.iota_dim) {
+            iota_dim_tile_size = ts;
+          }
+        }
+      }
+
+      // Compute live tile size for EstimateNumWarps in the same pass.
+      int64_t live_tile_size = 1;
+      if (node.is_root || !node.is_in_fusion) {
+        live_tile_size = padded_tile_size;
+      } else if (node.is_broadcast_or_const) {
+        live_tile_size = 1;
+      } else {
+        const int64_t base_pts =
+            node.is_iota ? llvm::PowerOf2Ceil(iota_dim_tile_size)
+                         : padded_tile_size;
+        if (!node.is_array_shape) {
+          live_tile_size = base_pts;
+        } else {
+          constexpr int64_t kBytesPerRegister = 4;
+          const int64_t element_bytes =
+              std::min<int64_t>(node.elem_bytes_0, kBytesPerRegister);
+          live_tile_size =
+              CeilOfRatio(base_pts * element_bytes, kBytesPerRegister);
+        }
+      }
+      largest_live_tile_for_warps =
+          std::max(largest_live_tile_for_warps, live_tile_size);
+
+      if (has_reduction_dims) {
+        int64_t num_registers = 0;
+        if (node.single_tile) {
+          num_registers = node.regs_per_elem_0 * padded_tile_size;
+        } else {
+          num_registers =
+              NumRegisters(*node.tiled_hlo, [&](const OpTile& tile) {
+                return tile_access.GetPaddedSize(tile);
+              });
+        }
+        largest_tile_registers =
+            std::max(largest_tile_registers, num_registers);
+      }
+
+      if (has_shmem_op) {
+        largest_live_tile_for_shmem =
+            std::max(largest_live_tile_for_shmem, padded_tile_size);
+        if (node.is_transpose_with_operands) {
+          transpose_shmem_per_block = std::max(
+              transpose_shmem_per_block, padded_tile_size * node.elem_bytes_0);
+        } else if (node.is_reduce_with_operands) {
+          int64_t operand_tile_size = 1;
+          for (const FastSymbolicExpr& expr : node.reduce_op0_sizes) {
+            std::optional<int64_t> val = expr.SafeEval(variable_values);
+            if (!val.has_value() || *val <= 0) {
+              return absl::InfiniteDuration();
+            }
+            operand_tile_size *= llvm::PowerOf2Ceil(*val);
+          }
+          const int64_t reduced_tile_size =
+              operand_tile_size / std::max<int64_t>(1, padded_tile_size);
+          if (reduced_tile_size > prefilter_warp_size) {
+            int64_t tile_bytes = padded_tile_size * node.elem_bytes_0;
+            for (int64_t k = 1; k < node.tiled_hlo->tiles().size(); ++k) {
+              tile_bytes +=
+                  tile_access.GetPaddedSize(node.tiled_hlo->tile(k)) *
+                  ShapeUtil::ByteSizeOfPrimitiveType(
+                      GetFirstShape(node.hlo, k).element_type());
+            }
+            reduce_shmem_bytes_per_warp =
+                std::max(reduce_shmem_bytes_per_warp, tile_bytes);
+          }
+        }
+      }
+
+      if (node.is_in_fusion) {
+        flops += node.flops_per_elem * info_cur_hlo.num_blocks *
+                 padded_tile_size;
+      } else {
+        const int64_t num_elements = info_cur_hlo.num_blocks * clamped_elements;
+        const int64_t tile_bytes_read =
+            std::llround(node.elem_bytes_0 * num_elements *
+                         info_cur_hlo.in_bound_read_fraction);
+        const double dram_utilization = eval_fast_bandwidth_utilization(
+            GetFirstShape(node.hlo, 0), node.tile0_sizes, node.tile0_strides,
+            has_invalid_eval);
+        if (has_invalid_eval) {
+          return absl::InfiniteDuration();
+        }
+        FlatOperandReadState& op_read = flat_operand_reads[node.operand_slot];
+        op_read.seen = true;
+        op_read.total_bytes_read += tile_bytes_read;
+        op_read.read_bandwidth_utilization_rate =
+            std::min(op_read.read_bandwidth_utilization_rate, dram_utilization);
+      }
+    }
+
+    if (tile_access.HasInvalidEval() || has_invalid_eval) {
+      return absl::InfiniteDuration();
+    }
+
+    const int64_t num_warps = GetNumWarps(largest_live_tile_for_warps);
+    const int64_t num_threads = num_warps * prefilter_warp_size;
+    const absl::Duration compute_time = GpuPerformanceModelBase::ComputeTime(
+        device_info, flops, num_blocks, num_threads);
+
+    absl::Duration read_time = absl::ZeroDuration();
+    for (size_t slot = 0; slot < flat_operand_reads.size(); ++slot) {
+      const FlatOperandReadState& op_read = flat_operand_reads[slot];
+      if (!op_read.seen) {
+        continue;
+      }
+      const int64_t dram_bytes =
+          std::min(operand_shape_sizes[slot], op_read.total_bytes_read);
+      read_time += GpuPerformanceModelBase::ReadTimeWithDRAMHeuristic(
+          device_info, num_blocks, /*n_bytes_net=*/dram_bytes,
+          /*n_bytes_total=*/op_read.total_bytes_read,
+          /*element_type=*/operand_hlos[slot]->shape().element_type(),
+          /*hbm_bandwidth_utilization_rate=*/
+          op_read.read_bandwidth_utilization_rate);
+    }
+
+    absl::Duration write_time = absl::ZeroDuration();
+    if (all_roots_single_tile) {
+      for (const FlatRootInfo& root_info : flat_roots) {
+        const double utilization = eval_fast_bandwidth_utilization(
+            GetFirstShape(root_info.root->hlo(), 0), root_info.tile0_sizes,
+            root_info.tile0_strides, has_invalid_eval);
+        if (has_invalid_eval) {
+          return absl::InfiniteDuration();
+        }
+        const double bytes_per_second =
+            utilization * device_info.memory_bandwidth();
+        write_time +=
+            absl::Seconds(root_info.output_bytes / bytes_per_second);
+      }
+    } else {
+      write_time = ComputeOutputWriteTime(symbolic_roots, device_info,
+                                          shape_size, 1.0, tile_access);
+      if (tile_access.HasInvalidEval()) {
+        return absl::InfiniteDuration();
+      }
+    }
+
+    absl::Duration exec_time =
+        GpuPerformanceModelBase::CombineComputeAndMemoryAccessTime(
+            compute_time, read_time + write_time);
+    if (has_reduction_dims) {
+      const int64_t estimated_shared_memory_per_block =
+          has_shmem_op
+              ? std::max(transpose_shmem_per_block,
+                         reduce_shmem_bytes_per_warp *
+                             GetNumWarps(largest_live_tile_for_shmem))
+              : 0;
+      BlockLevelParameters blp;
+      blp.num_warps = num_warps;
+      const absl::Duration overlap =
+          compute_time + read_time + write_time - exec_time;
+      exec_time += overlap / ResidentBlocksPerCoreFromMaxRegisters(
+                                 largest_tile_registers, blp,
+                                 estimated_shared_memory_per_block, num_blocks,
+                                 device_info);
+    }
+    return exec_time;
+  };
+
+  // Fast O(rank) parallel-tile product upper bound for the common single-root
+  // array case when every parallel dimension maps directly to a root tile dim.
+  llvm::SmallVector<size_t, 4> root_parallel_cand_positions;
+  int64_t max_root_parallel_product = std::numeric_limits<int64_t>::max();
+  if (symbolic_roots.size() == 1 &&
+      symbolic_roots.front()->hlo()->shape().IsArray() &&
+      device_info.registers_per_block_limit() > 0) {
+    llvm::SmallVector<int64_t, 8> root_tile_var_ids;
+    for (const FastSymbolicExpr& fs : flat_roots.front().tile0_sizes) {
+      if (fs.kind == FastSymbolicExpr::Kind::kVariable) {
+        root_tile_var_ids.push_back(fs.val);
+      }
+    }
+    size_t cand_pos = 0;
+    for (const TilingSpace::DimensionInfo& dim :
+         candidate_tiling_space.dimensions()) {
+      if (dim.type == TilingSpace::DimensionSemantics::kReplica) {
+        continue;
+      }
+      if (dim.type == TilingSpace::DimensionSemantics::kParallel &&
+          absl::c_linear_search(root_tile_var_ids,
+                                num_dimensions + dim.id.value())) {
+        root_parallel_cand_positions.push_back(cand_pos);
+      }
+      ++cand_pos;
+    }
+    if (!root_parallel_cand_positions.empty()) {
+      const int64_t root_regs_per_elem = std::max<int64_t>(
+          1, CeilOfRatio(primitive_util::BitWidth(
+                             symbolic_roots.front()->hlo()->shape().element_type()),
+                         32));
+      max_root_parallel_product =
+          static_cast<int64_t>(
+              kFractionOfRegistersEstimatedForBoundaryAndIotaTiles *
+              device_info.registers_per_block_limit()) /
+          root_regs_per_elem;
+    }
+  }
+
+  SymbolicEarlyExitInfo symbolic_info =
+      top_k > 0 ? AnalyzeSymbolicEarlyExit(*symbolic_tiled_computation, num_vars)
+                : SymbolicEarlyExitInfo{};
+  std::vector<ScoredCandidate> scored_candidates;
+  scored_candidates.reserve(tilings.size());
+  size_t num_might_cse = 0;
+
   for (llvm::SmallVector<int64_t, 4>& padded_tile_sizes : tilings) {
+    if (!root_parallel_cand_positions.empty()) {
+      int64_t parallel_prod = 1;
+      bool exceeds_reg_limit = false;
+      for (size_t pos : root_parallel_cand_positions) {
+        int64_t ts = padded_tile_sizes[pos];
+        if (ts > max_root_parallel_product / parallel_prod) {
+          exceeds_reg_limit = true;
+          break;
+        }
+        parallel_prod *= ts;
+      }
+      if (exceeds_reg_limit) {
+        continue;
+      }
+    }
+
     // Early pruning invalid candidates as an optimization.
     if (Decision decision = VerifySubsetOfTritonConstraints(
             padded_tile_sizes, *base->tiling_space, device_info);
@@ -1691,49 +3087,207 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
       continue;
     }
 
-    if (!internal::DoesTilingFitInRegisters(fusion_adaptor,
-                                            *symbolic_tiled_computation,
-                                            padded_tile_sizes, device_info)) {
+    llvm::SmallVector<int64_t, 4> expanded_tile_sizes =
+        candidate_tiling_space.ExpandTileSizes(padded_tile_sizes);
+    absl::c_copy(expanded_tile_sizes,
+                 variable_values.begin() + num_dimensions);
+    auto get_padded_tile_size = [&](const OpTile& tile) {
+      return EvaluatePaddedTileSize(tile, variable_values);
+    };
+
+    bool all_fit_in_registers = true;
+    int64_t largest_live_tile_size = 1;
+    int64_t transpose_shmem_per_block = 0;
+    int64_t reduce_shmem_bytes_per_warp = 0;
+    for (const FlatSymbolicNode& info : flat_nodes) {
+      int64_t padded_0 = 1;
+      if (info.tile0_all_const) {
+        padded_0 = info.tile0_const_padded_size;
+      } else {
+        for (const FastSymbolicExpr& expr : info.tile0_sizes) {
+          padded_0 *= llvm::PowerOf2Ceil(expr.Eval(variable_values));
+        }
+      }
+      int64_t num_registers =
+          info.single_tile
+              ? info.regs_per_elem_0 * padded_0
+              : NumRegisters(*info.tiled_hlo, get_padded_tile_size);
+      if (num_registers > info.max_registers) {
+        all_fit_in_registers = false;
+        break;
+      }
+      if (has_shmem_op) {
+        largest_live_tile_size = std::max(largest_live_tile_size, padded_0);
+        if (info.is_transpose_with_operands) {
+          transpose_shmem_per_block =
+              std::max(transpose_shmem_per_block, padded_0 * info.elem_bytes_0);
+        } else if (info.is_reduce_with_operands) {
+          int64_t operand_tile_size = 1;
+          for (const FastSymbolicExpr& expr : info.reduce_op0_sizes) {
+            operand_tile_size *=
+                llvm::PowerOf2Ceil(expr.Eval(variable_values));
+          }
+          const int64_t reduced_tile_size =
+              operand_tile_size / std::max<int64_t>(1, padded_0);
+          if (reduced_tile_size > prefilter_warp_size) {
+            int64_t tile_bytes = padded_0 * info.elem_bytes_0;
+            for (int64_t k = 1; k < info.tiled_hlo->tiles().size(); ++k) {
+              tile_bytes +=
+                  EvaluatePaddedTileSize(info.tiled_hlo->tile(k),
+                                         variable_values) *
+                  ShapeUtil::ByteSizeOfPrimitiveType(
+                      GetFirstShape(info.tiled_hlo->hlo(), k).element_type());
+            }
+            reduce_shmem_bytes_per_warp =
+                std::max(reduce_shmem_bytes_per_warp, tile_bytes);
+          }
+        }
+      }
+    }
+    if (!all_fit_in_registers) {
       VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
               << "] Pre-filtering candidate exceeding register limit: "
               << absl::StrJoin(padded_tile_sizes, ",");
       continue;
     }
 
-    if (!internal::DoesTilingFitInSharedMemory(
-            *symbolic_tiled_computation, padded_tile_sizes, device_info)) {
+    if (has_shmem_op &&
+        std::max(transpose_shmem_per_block,
+                 reduce_shmem_bytes_per_warp *
+                     GetNumWarps(largest_live_tile_size)) > max_shared_memory) {
       VLOG(3) << "Pre-filtering candidate exceeding shared memory limit: "
               << absl::StrJoin(padded_tile_sizes, ",");
       continue;
     }
 
-    candidate_futures.push_back(tsl::MakeFutureOn(
-        *executor,
-        [base, &fusion_adaptor, device_info = &device_info, shape_size,
-         flops_fn, mlir_context_pool,
-         padded_tile_sizes = std::move(padded_tile_sizes)]() mutable {
-          return EvaluateCandidate(fusion_adaptor, std::move(base),
-                                   padded_tile_sizes, mlir_context_pool,
-                                   *device_info, shape_size, flops_fn);
-        }));
+    absl::Duration symbolic_exec_time = absl::InfiniteDuration();
+    bool might_cse = false;
+    const bool want_symbolic_score =
+        symbolic_info.can_use ||
+        (fast_autotune && symbolic_info.can_symbolic_rank);
+    if (want_symbolic_score) {
+      might_cse = CandidateMightCse(symbolic_info, variable_values);
+      if (might_cse) {
+        ++num_might_cse;
+      }
+      if (fast_autotune || !might_cse) {
+        symbolic_exec_time =
+            use_fast_flat_symbolic
+                ? evaluate_flat_symbolic_exec_time(expanded_tile_sizes)
+                : EstimateSymbolicExecTime(
+                      fusion_adaptor, *symbolic_tiled_computation,
+                      variable_values, expanded_tile_sizes, device_info,
+                      shape_size, flops_fn);
+      } else {
+        symbolic_exec_time = absl::ZeroDuration();
+      }
+    }
+
+    scored_candidates.push_back(ScoredCandidate{
+        /*original_index=*/scored_candidates.size(),
+        std::move(padded_tile_sizes),
+        symbolic_exec_time,
+        might_cse,
+    });
   }
 
-  if (candidate_futures.empty()) {
+  if (scored_candidates.empty()) {
     VLOG(1) << "Found 0 valid tiling candidates.";
     return TopKTiledRunTimeDataOrError(
         absl::InlinedVector<TiledRunTimeData, 4>{});
   }
 
-  return tsl::JoinFutures(absl::MakeSpan(candidate_futures))
-      .Map(*executor,
-           [&fusion_adaptor,
-            top_k](std::vector<std::optional<TiledRunTimeData>> results)
-               -> absl::StatusOr<TopKTiledRunTimeDataOrError> {
-             ABSL_ASSIGN_OR_RETURN(auto candidates, FilterAndSortCandidates(
-                                                        std::move(results),
-                                                        top_k, fusion_adaptor));
-             return TopKTiledRunTimeDataOrError(std::move(candidates));
-           });
+  std::vector<std::optional<TiledRunTimeData>> all_results(
+      scored_candidates.size());
+
+  // The bounded search ranks all candidates by estimated cost. The exact
+  // search evaluates potential CSEs first, then uses symbolic costs as lower
+  // bounds until a concrete evaluation disagrees.
+  const size_t k = static_cast<size_t>(top_k);
+  const bool bounded = fast_autotune && symbolic_info.can_symbolic_rank;
+  const bool exact =
+      symbolic_info.can_use && num_might_cse <= std::max<size_t>(k * 4, 24);
+  if ((bounded || exact) && scored_candidates.size() > k) {
+    auto rank = [](const ScoredCandidate& cand) {
+      return std::pair(cand.symbolic_exec_time, cand.original_index);
+    };
+    absl::c_sort(scored_candidates,
+                 [&](const ScoredCandidate& a, const ScoredCandidate& b) {
+                   if (!bounded && a.might_cse != b.might_cse) {
+                     return a.might_cse;
+                   }
+                   return rank(a) < rank(b);
+                 });
+
+    const size_t min_valid = top_k == 1 ? 2 : std::max<size_t>(k * 2, 4);
+    const size_t max_evals = top_k == 1 ? 4 : std::max<size_t>(k * 4, 8);
+    size_t limit = scored_candidates.size();
+    if (!bounded && executor != &tsl::InlineExecutor::Instance()) {
+      limit = std::min(limit, num_might_cse + std::max<size_t>(k * 2, 16));
+    }
+    bool estimates_exact =
+        !bounded || (symbolic_info.can_use && !num_might_cse);
+    absl::InlinedVector<std::pair<absl::Duration, size_t>, 4> best;
+    size_t valid = 0;
+    size_t idx = 0;
+    auto cannot_improve = [&](const ScoredCandidate& cand) {
+      return estimates_exact && !cand.might_cse && best.size() >= k &&
+             rank(cand) > best.back();
+    };
+    for (; idx < limit; ++idx) {
+      const ScoredCandidate& cand = scored_candidates[idx];
+      if (cannot_improve(cand) ||
+          (bounded && valid >= k && (valid >= min_valid || idx >= max_evals))) {
+        idx = scored_candidates.size();
+        break;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          std::optional<TiledRunTimeData> result,
+          EvaluateCandidateWithContext(fusion_adaptor, *base->tiling_space,
+                                       cand.padded_tile_sizes,
+                                       base->context.get(), device_info,
+                                       shape_size, flops_fn));
+      if (!result.has_value()) {
+        continue;
+      }
+      ++valid;
+      const absl::Duration time = result->runtime_data.exec_time;
+      all_results[cand.original_index] = std::move(result);
+      if (!cand.might_cse && time != cand.symbolic_exec_time) {
+        estimates_exact = false;
+        if (!bounded) {
+          ++idx;
+          break;
+        }
+      }
+      best.emplace_back(time, cand.original_index);
+      absl::c_sort(best);
+      if (best.size() > k) {
+        best.resize(k);
+      }
+      // A valid result at the end of the prefix may rule out the tail
+      // before any parallel tasks have to be scheduled.
+      if (idx + 1 == limit && limit < scored_candidates.size() &&
+          cannot_improve(scored_candidates[limit])) {
+        idx = scored_candidates.size();
+        break;
+      }
+    }
+
+    if (idx == scored_candidates.size()) {
+      ABSL_ASSIGN_OR_RETURN(auto candidates,
+                            FilterAndSortCandidates(std::move(all_results),
+                                                    top_k, fusion_adaptor));
+      return TopKTiledRunTimeDataOrError(std::move(candidates));
+    }
+    scored_candidates.erase(scored_candidates.begin(),
+                            scored_candidates.begin() + idx);
+  }
+
+  return EvaluateRemainingCandidates(
+      fusion_adaptor, std::move(base), std::move(scored_candidates),
+      std::move(all_results), top_k, executor, mlir_context_pool, device_info,
+      shape_size, std::move(flops_fn));
 }
 
 }  // namespace
@@ -1889,20 +3443,7 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTriton(
 int64_t GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation) {
-  // Decide on the number of warps to use based on the largest live tile size
-  // at any given point within the computation.
-  int64_t largest_live_tile_size = 1;
-  const auto roots = tiled_hlo_computation.roots();
-  ForEachInstructionInTiledHloComputation(
-      tiled_hlo_computation, /*num_blocks_at_root=*/1,
-      [&](const TiledHloInstruction* tiled_hlo,
-          const RegionExecutionInfo& /*info_cur_hlo*/, bool /*in_dot_region*/) {
-        bool is_root = absl::c_linear_search(roots, tiled_hlo);
-        largest_live_tile_size = std::max(
-            largest_live_tile_size,
-            GetLiveTileSizeForNumWarps(fusion_adaptor, tiled_hlo, is_root));
-      });
-  return GetNumWarps(largest_live_tile_size);
+  return EstimateNumWarpsImpl(fusion_adaptor, tiled_hlo_computation);
 }
 
 namespace internal {
@@ -1972,30 +3513,27 @@ GpuPerformanceModelWithIndexingAnalysis::TryFindBestTilingForFusionAsync(
   }
   return TryFindTopKBestTilingsForFusionAsync(fusion_adaptor, /*top_k=*/1,
                                               executor)
-      .Map(*executor,
-           [&fusion_adaptor](const TopKTiledRunTimeDataOrError& top_k_result)
+      .Map([&fusion_adaptor](const TopKTiledRunTimeDataOrError& top_k_result)
                -> TiledRunTimeDataOrError {
-             if (std::holds_alternative<FusionDecision>(top_k_result)) {
-               return std::get<FusionDecision>(top_k_result);
-             }
-             const auto& tilings =
-                 std::get<absl::InlinedVector<TiledRunTimeData, 4>>(
-                     top_k_result);
-             if (tilings.empty()) {
-               return FusionDecision::Forbid("No valid tilings found.");
-             }
-             VLOG(1)
-                 << "TryFindBestTilingForFusionAsync "
-                 << fusion_adaptor.GetRoots().front().instruction().ToString(
-                        HloPrintOptions::ShortParsable())
-                 << " best output_tile_sizes ["
-                 << absl::StrJoin(
-                        tilings.front()
-                            .block_level_parameters.output_tile_sizes.front(),
-                        ",")
-                 << "], exec_time " << tilings.front().runtime_data.exec_time;
-             return tilings.front();
-           });
+        if (std::holds_alternative<FusionDecision>(top_k_result)) {
+          return std::get<FusionDecision>(top_k_result);
+        }
+        const auto& tilings =
+            std::get<absl::InlinedVector<TiledRunTimeData, 4>>(top_k_result);
+        if (tilings.empty()) {
+          return FusionDecision::Forbid("No valid tilings found.");
+        }
+        VLOG(1) << "TryFindBestTilingForFusionAsync "
+                << fusion_adaptor.GetRoots().front().instruction().ToString(
+                       HloPrintOptions::ShortParsable())
+                << " best output_tile_sizes ["
+                << absl::StrJoin(
+                       tilings.front()
+                           .block_level_parameters.output_tile_sizes.front(),
+                       ",")
+                << "], exec_time " << tilings.front().runtime_data.exec_time;
+        return tilings.front();
+      });
 }
 
 }  // namespace gpu

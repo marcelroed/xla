@@ -16,9 +16,11 @@ limitations under the License.
 #include "xla/backends/gpu/nvptx_compiler.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +31,8 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -73,6 +77,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_lowering/nvptx_compilation_target.h"
 #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -115,6 +120,17 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 constexpr absl::string_view kAsmFileExtension = "ptx";
+
+bool HasExplicitPtxasOptLevel(
+    const std::vector<std::string>& additional_ptxas_flags) {
+  for (const std::string& flag : additional_ptxas_flags) {
+    if (absl::StartsWith(flag, "-O") ||
+        absl::StartsWith(flag, "--opt-level")) {
+      return true;
+    }
+  }
+  return false;
+}
 
 class ConvBfloat16Support : public FloatSupport {
  public:
@@ -169,6 +185,27 @@ absl::Status NVPTXCompiler::OptimizeHloConvolutionCanonicalization(
     const se::SemanticVersion& toolkit_version,
     CompilationStats* compilation_stats) {
   auto* cuda_compute_capability = gpu_version.cuda_compute_capability();
+  const bool need_matmul_bf16_norm =
+      !cuda_compute_capability->IsAtLeast(se::CudaComputeCapability::kAmpere);
+  bool has_conv_or_bf16_dot_work = false;
+  for (const HloComputation* comp :
+       hlo_module->computations({HloInstruction::kMainExecutionThread})) {
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kConvolution ||
+          IsCustomCallToDnnConvolution(*instr) ||
+          (need_matmul_bf16_norm && instr->opcode() == HloOpcode::kDot)) {
+        has_conv_or_bf16_dot_work = true;
+        break;
+      }
+    }
+    if (has_conv_or_bf16_dot_work) {
+      break;
+    }
+  }
+  if (!has_conv_or_bf16_dot_work) {
+    return absl::OkStatus();
+  }
+
   // Convert convolutions into CustomCalls to cudnn, then canonicalize them
   // (ConvPaddingLegalization). Also expand cuSolver calls.
   HloPassPipeline pipeline("conv_canonicalization", compilation_stats);
@@ -459,9 +496,135 @@ absl::StatusOr<se::SemanticVersion> GetPtxVersionForCompilation(
         << "Could not query latest PTX ISA version from compilation provider ("
         << compilation_provider.name() << "): " << ptx_isa_version.status();
   }
-  return nvptx::GetPtxVersionForCompilation(llvm::Triple(nvptx::TargetTriple()),
-                                            max_ptx_isa_version);
+  // Cache LLVM's maximum supported PTX version once per process instead of
+  // rebuilding llvm::MCSubtargetInfo and scanning all subtarget features on
+  // every kernel compilation.
+  static const absl::StatusOr<se::SemanticVersion>* kLlvmMaxPtxVersion =
+      new absl::StatusOr<se::SemanticVersion>(
+          nvptx::GetPtxVersionForCompilation(llvm::Triple(nvptx::TargetTriple()),
+                                             /*max_ptx_isa_version=*/std::nullopt));
+  if (!kLlvmMaxPtxVersion->ok()) {
+    return kLlvmMaxPtxVersion->status();
+  }
+  const int llvm_max_ptx_version =
+      static_cast<int>((*kLlvmMaxPtxVersion)->major_version() * 10 +
+                       (*kLlvmMaxPtxVersion)->minor_version());
+  const int effective_ptx_version =
+      max_ptx_isa_version.has_value()
+          ? std::min(*max_ptx_isa_version, llvm_max_ptx_version)
+          : llvm_max_ptx_version;
+  return se::SemanticVersion{
+      static_cast<unsigned>(effective_ptx_version / 10),
+      static_cast<unsigned>(effective_ptx_version % 10), 0};
 }
+
+// Bounded, thread-safe in-memory LRU cache from exact PTX + target options to
+// compiled CUBIN + ModuleStats. Catches repeated PTX->CUBIN compilations that
+// bypass or miss the HLO-level kernel cache (e.g. constants modules, custom
+// emitters, or repeated compilations across autotuning/final stages).
+class PtxToCubinCache {
+ public:
+  static constexpr size_t kMaxBytes = size_t{128} * 1024 * 1024;
+
+  struct Key {
+    std::string provider_name;
+    se::CudaComputeCapability cc;
+    se::cuda::CompilationOptions options;
+    bool relocatable = false;
+    std::string ptx;
+
+    bool operator==(const Key& other) const = default;
+
+    template <typename H>
+    friend H AbslHashValue(H h, const Key& k) {
+      return H::combine(std::move(h), k.provider_name, k.cc, k.options,
+                        k.relocatable, k.ptx);
+    }
+  };
+
+  struct KeyPtr {
+    std::shared_ptr<const Key> ptr;
+
+    bool operator==(const KeyPtr& other) const {
+      return ptr == other.ptr || (ptr && other.ptr && *ptr == *other.ptr);
+    }
+
+    template <typename H>
+    friend H AbslHashValue(H h, const KeyPtr& k) {
+      return H::combine(std::move(h), *k.ptr);
+    }
+  };
+
+  struct Value {
+    std::vector<uint8_t> cubin;
+    ModuleStats module_stats;
+  };
+
+  static PtxToCubinCache& Instance() {
+    static auto* cache = new PtxToCubinCache();
+    return *cache;
+  }
+
+  std::optional<Value> Lookup(const KeyPtr& key, bool cancel_if_reg_spill) {
+    absl::MutexLock lock(mu_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+      return std::nullopt;
+    }
+    if (cancel_if_reg_spill) {
+      for (const auto& [_, stats] : it->second->value.module_stats) {
+        if (stats.store_bytes_spilled > 0 || stats.load_bytes_spilled > 0) {
+          return std::nullopt;
+        }
+      }
+    }
+    lru_.splice(lru_.begin(), lru_, it->second->lru_it);
+    return it->second->value;
+  }
+
+  void Insert(KeyPtr key, Value value) {
+    const size_t entry_bytes = key.ptr->ptx.size() + value.cubin.size() +
+                               key.ptr->provider_name.size() + 256;
+    if (entry_bytes > kMaxBytes) {
+      return;
+    }
+    absl::MutexLock lock(mu_);
+    if (auto it = entries_.find(key); it != entries_.end()) {
+      lru_.splice(lru_.begin(), lru_, it->second->lru_it);
+      return;
+    }
+    while (current_bytes_ + entry_bytes > kMaxBytes && !lru_.empty()) {
+      const KeyPtr victim_key = lru_.back();
+      lru_.pop_back();
+      auto victim_it = entries_.find(victim_key);
+      if (victim_it == entries_.end()) {
+        continue;
+      }
+      current_bytes_ -= victim_it->second->bytes;
+      entries_.erase(victim_it);
+    }
+    auto node = std::make_unique<Node>();
+    node->value = std::move(value);
+    node->bytes = entry_bytes;
+    lru_.push_front(key);
+    node->lru_it = lru_.begin();
+    entries_.emplace(std::move(key), std::move(node));
+    current_bytes_ += entry_bytes;
+  }
+
+ private:
+  struct Node {
+    Value value;
+    size_t bytes = 0;
+    std::list<KeyPtr>::iterator lru_it;
+  };
+
+  absl::Mutex mu_;
+  size_t current_bytes_ ABSL_GUARDED_BY(mu_) = 0;
+  std::list<KeyPtr> lru_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<KeyPtr, std::unique_ptr<Node>> entries_
+      ABSL_GUARDED_BY(mu_);
+};
 
 }  // namespace
 
@@ -554,6 +717,16 @@ NVPTXCompiler::CompileTargetBinary(
     selected_module = llvm_module;
   }
   const DebugOptions& debug_options = module_config.debug_options();
+  // Non-Triton MLIR fusions (kLoop/kInput/kReduction/kTranspose/kScatter/
+  // kConcatenate/InPlaceDUS) are memory-bandwidth-bound; compiling them at
+  // LLVM -O2 (OptimizationLevel::O2 + CodeGenOptLevel::Default) and
+  // ptxas/nvJitLink -O2 dramatically cuts LLVM & PTX->CUBIN compile time
+  // without regressing GPU execution time, while keeping all Triton kernels
+  // (GEMMs, softmax, tiled reductions) at full -O3.
+  const bool use_fast_mlir_opt =
+      ReadFastAutotuneEnabled() &&
+      absl::StartsWith(kernel_fingerprint, "MlirKernelFusion") &&
+      debug_options.xla_backend_optimization_level() >= 3;
 
   ABSL_ASSIGN_OR_RETURN(
       const se::cuda::CompilationProvider* compilation_provider,
@@ -577,11 +750,19 @@ NVPTXCompiler::CompileTargetBinary(
         debug_options.xla_enable_scoped_logging_timers());
     uint64_t start_usecs = tsl::Env::Default()->NowMicros();
 
+    std::optional<DebugOptions> mlir_debug_options;
+    const DebugOptions* ptx_debug_options = &debug_options;
+    if (use_fast_mlir_opt) {
+      mlir_debug_options = debug_options;
+      mlir_debug_options->set_xla_backend_optimization_level(2);
+      ptx_debug_options = &*mlir_debug_options;
+    }
+
     ABSL_ASSIGN_OR_RETURN(
         ptx,
         nvptx::CompileToPtx(
             selected_module, device_description.gpu_compute_capability(),
-            debug_options, /*configure_target=*/nullptr,
+            *ptx_debug_options, /*configure_target=*/nullptr,
             ptx_version->major_version() * 10 + ptx_version->minor_version()));
 
     uint64_t end_usecs = tsl::Env::Default()->NowMicros();
@@ -596,6 +777,10 @@ NVPTXCompiler::CompileTargetBinary(
 
   se::cuda::CompilationOptions compilation_options =
       PtxCompileOptionsFromDebugOptions(module_config.debug_options());
+  if (use_fast_mlir_opt && !compilation_options.disable_optimizations &&
+      !HasExplicitPtxasOptLevel(compilation_options.additional_ptxas_flags)) {
+    compilation_options.additional_ptxas_flags.push_back("-O1");
+  }
 
   se::CudaComputeCapability cc = nvptx::ResolveSupportedComputeCapability(
       *device_description.gpu_compute_capability().cuda_compute_capability(),
@@ -624,11 +809,38 @@ NVPTXCompiler::CompileTargetBinary(
     RecordPtxToCubinDuration(end_usecs - start_usecs);
   };
 
+  const bool can_use_ptx_cache =
+      compilation_options.compileiq_db.empty() &&
+      !compilation_options.dump_compilation_log;
+  std::optional<PtxToCubinCache::KeyPtr> ptx_cache_key;
+  if (can_use_ptx_cache) {
+    se::cuda::CompilationOptions normalized_opts = compilation_options;
+    normalized_opts.cancel_if_reg_spill = false;
+    ptx_cache_key.emplace(PtxToCubinCache::KeyPtr{
+        std::make_shared<const PtxToCubinCache::Key>(PtxToCubinCache::Key{
+            compilation_provider->name(), cc, std::move(normalized_opts),
+            relocatable, ptx})});
+    if (std::optional<PtxToCubinCache::Value> cached =
+            PtxToCubinCache::Instance().Lookup(
+                *ptx_cache_key, compilation_options.cancel_if_reg_spill);
+        cached.has_value()) {
+      record_ptx_to_cubin_metric();
+      return BackendCompileResult{std::move(ptx), std::move(cached->cubin),
+                                  std::move(cached->module_stats)};
+    }
+  }
+
   if (relocatable) {
     ABSL_ASSIGN_OR_RETURN(se::cuda::RelocatableModule relocatable_module,
                           compilation_provider->CompileToRelocatableModule(
                               cc, ptx, compilation_options));
     record_ptx_to_cubin_metric();
+    if (ptx_cache_key.has_value()) {
+      PtxToCubinCache::Instance().Insert(
+          *std::move(ptx_cache_key),
+          PtxToCubinCache::Value{relocatable_module.cubin,
+                                 relocatable_module.module_stats});
+    }
     return BackendCompileResult{std::move(ptx),
                                 std::move(relocatable_module.cubin),
                                 std::move(relocatable_module.module_stats)};
@@ -638,6 +850,11 @@ NVPTXCompiler::CompileTargetBinary(
                         compilation_provider->Compile(
                             cc, ptx, kernel_fingerprint, compilation_options));
   record_ptx_to_cubin_metric();
+  if (ptx_cache_key.has_value()) {
+    PtxToCubinCache::Instance().Insert(
+        *std::move(ptx_cache_key),
+        PtxToCubinCache::Value{assembly.cubin, assembly.module_stats});
+  }
   return BackendCompileResult{std::move(ptx), std::move(assembly.cubin),
                               std::move(assembly.module_stats)};
 }

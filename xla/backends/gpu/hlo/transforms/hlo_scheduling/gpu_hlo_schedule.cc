@@ -850,6 +850,82 @@ bool IsDUSWithHost(const HloInstruction* instr) {
           IsHostShape(instr->shape()));
 }
 
+bool ShapeHasHostMemorySpace(const Shape& shape) {
+  if (!shape.IsTuple()) {
+    return IsHostShape(shape);
+  }
+  for (const Shape& subshape : shape.tuple_shapes()) {
+    if (ShapeHasHostMemorySpace(subshape)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct ModuleScheduleOpFlags {
+  // True if `module` contains any async, collective, P2P, host-transfer, or
+  // scheduling-group-annotated instruction that the Latency Hiding Scheduler
+  // can overlap or transform.
+  bool has_async_or_collectives = false;
+  // True if `module` contains collectives, P2P, host memory transfers, or
+  // explicit scheduling-group annotations (excluding local device-only async
+  // ops such as dynamic-slice-fusion async wrappers).
+  bool has_collective_or_host_or_annotated = false;
+};
+
+ModuleScheduleOpFlags ClassifyModuleScheduleOps(const HloModule& module) {
+  ModuleScheduleOpFlags flags;
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (hlo_query::IsCollectiveCommunicationOp(instr->opcode()) ||
+          IsCollectiveFusion(*instr) ||
+          ShapeHasHostMemorySpace(instr->shape()) || IsDUSWithHost(instr) ||
+          instr->has_frontend_attribute("_scheduling_group_id")) {
+        flags.has_async_or_collectives = true;
+        flags.has_collective_or_host_or_annotated = true;
+        return flags;
+      }
+      switch (instr->opcode()) {
+        case HloOpcode::kSend:
+        case HloOpcode::kSendDone:
+        case HloOpcode::kRecv:
+        case HloOpcode::kRecvDone:
+        case HloOpcode::kCopyStart:
+        case HloOpcode::kCopyDone:
+        case HloOpcode::kAllGatherStart:
+        case HloOpcode::kAllGatherDone:
+        case HloOpcode::kAllReduceStart:
+        case HloOpcode::kAllReduceDone:
+        case HloOpcode::kCollectivePermuteStart:
+        case HloOpcode::kCollectivePermuteDone:
+          flags.has_async_or_collectives = true;
+          flags.has_collective_or_host_or_annotated = true;
+          return flags;
+        default:
+          break;
+      }
+      if (instr->IsAsynchronous()) {
+        flags.has_async_or_collectives = true;
+        if (const auto* async_instr = DynCast<HloAsyncInstruction>(instr)) {
+          const HloInstruction* wrapped =
+              async_instr->async_wrapped_instruction();
+          if (hlo_query::IsCollectiveCommunicationOp(wrapped->opcode()) ||
+              IsCollectiveFusion(*wrapped) ||
+              ShapeHasHostMemorySpace(wrapped->shape()) ||
+              IsDUSWithHost(wrapped)) {
+            flags.has_collective_or_host_or_annotated = true;
+            return flags;
+          }
+        }
+      }
+    }
+  }
+  return flags;
+}
+
 // Delays MoveToHostAsyncStart as late as possible
 // to achieve better overlapping with computation.
 // The only pattern we are seeing is async start of a fusion with a dynamic
@@ -1078,9 +1154,101 @@ absl::Status RunLatencyHidingSchedulerPasses(
   return pipeline.Run(module).status();
 }
 
+// Memory scheduler that runs PostOrderScheduler first when memory_limit is
+// known, the module is non-trivial, and there are no async/collective ops.
+// If the post-order schedule's peak memory is comfortably below the memory
+// limit (<= 85%), return it immediately instead of running ListMemoryScheduler
+// and DFSMemoryScheduler (saving 2 full scheduler runs + 2 full HeapSimulator
+// passes). Otherwise fall back to evaluating ListMemoryScheduler and
+// DFSMemoryScheduler as well and choosing the minimum-memory schedule.
+class GpuAdaptiveMemoryScheduler : public ModuleSchedulerAlgorithm {
+ public:
+  GpuAdaptiveMemoryScheduler(const GpuAliasInfo* alias_info,
+                             BufferValue::SizeFunction size_function,
+                             SchedulerPostprocessor postprocessor,
+                             uint64_t memory_limit, bool allow_fast_path)
+      : ModuleSchedulerAlgorithm(alias_info),
+        size_function_(std::move(size_function)),
+        postprocessor_(std::move(postprocessor)),
+        memory_limit_(memory_limit),
+        allow_fast_path_(allow_fast_path) {}
+
+  absl::StatusOr<HloSchedule> Run(
+      HloModule* module, const HloAliasAnalysis& alias_analysis,
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      int64_t* peak_memory) const override {
+    if (!allow_fast_path_ || memory_limit_ == 0) {
+      DefaultMemoryScheduler default_scheduler(alias_info_, &size_function_,
+                                               postprocessor_);
+      return default_scheduler.Run(module, alias_analysis, execution_threads,
+                                   peak_memory);
+    }
+
+    int64_t post_order_memory = 0;
+    PostOrderScheduler post_order_scheduler(alias_info_, &size_function_,
+                                            postprocessor_);
+    ABSL_ASSIGN_OR_RETURN(
+        HloSchedule post_order_sequence,
+        post_order_scheduler.Run(module, alias_analysis, execution_threads,
+                                 &post_order_memory));
+    VLOG(2) << "Min-memory post order sequence: " << post_order_memory
+            << " bytes";
+
+    const uint64_t fast_path_threshold = (memory_limit_ / 20) * 17;
+    if (post_order_memory >= 0 &&
+        static_cast<uint64_t>(post_order_memory) <= fast_path_threshold) {
+      VLOG(2) << "Fast-pathing memory scheduler with post-order schedule ("
+              << post_order_memory << " <= 85% of limit " << memory_limit_
+              << " bytes)";
+      if (peak_memory != nullptr) {
+        *peak_memory = post_order_memory;
+      }
+      return post_order_sequence;
+    }
+
+    int64_t list_memory = 0;
+    ListMemoryScheduler list_scheduler(alias_info_, &size_function_,
+                                       postprocessor_);
+    ABSL_ASSIGN_OR_RETURN(
+        HloSchedule list_sequence,
+        list_scheduler.Run(module, alias_analysis, execution_threads,
+                           &list_memory));
+    VLOG(2) << "Min-memory list sequence: " << list_memory << " bytes";
+
+    int64_t dfs_memory = 0;
+    DFSMemoryScheduler dfs_scheduler(alias_info_, &size_function_,
+                                     postprocessor_);
+    ABSL_ASSIGN_OR_RETURN(
+        HloSchedule dfs_sequence,
+        dfs_scheduler.Run(module, alias_analysis, execution_threads,
+                          &dfs_memory));
+    VLOG(2) << "Min-memory dfs sequence: " << dfs_memory << " bytes";
+
+    const int64_t min_memory =
+        std::min({list_memory, dfs_memory, post_order_memory});
+    if (peak_memory != nullptr) {
+      *peak_memory = min_memory;
+    }
+    if (min_memory == list_memory) {
+      return list_sequence;
+    }
+    if (min_memory == dfs_memory) {
+      return dfs_sequence;
+    }
+    return post_order_sequence;
+  }
+
+ private:
+  BufferValue::SizeFunction size_function_;
+  SchedulerPostprocessor postprocessor_;
+  uint64_t memory_limit_;
+  bool allow_fast_path_;
+};
+
 absl::StatusOr<HloSchedule> ScheduleGpuModuleWithMemoryScheduler(
     HloModule* module, const GpuAliasInfo* alias_info, int64_t pointer_size,
-    int64_t* peak_memory_bytes) {
+    uint64_t memory_limit, bool allow_fast_path, int64_t* peak_memory_bytes) {
+  tsl::profiler::TraceMe traceme("ScheduleGpuModuleWithMemoryScheduler");
   BufferValue::SizeFunction size_func =
       [pointer_size](const BufferValue& buffer) -> int64_t {
     const Shape& shape = buffer.shape();
@@ -1090,13 +1258,25 @@ absl::StatusOr<HloSchedule> ScheduleGpuModuleWithMemoryScheduler(
     }
     return ShapeUtil::ByteSizeOf(shape, pointer_size);
   };
-  return ScheduleModule(module,
-                        DefaultMemoryScheduler(alias_info, std::move(size_func),
-                                               PostProcessSchedule),
-                        /*execution_threads=*/
-                        {HloInstruction::kMainExecutionThread,
-                         HloInstruction::kParallelExecutionThread},
-                        peak_memory_bytes);
+  // Memory scheduling only schedules non-fusion computations, so skipping
+  // fusion-internal dataflow/alias analysis avoids O(fused_ops) work with
+  // identical scheduling results.
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloAliasAnalysis> alias_analysis,
+      HloAliasAnalysis::Run(module, alias_info, /*is_passthrough=*/nullptr,
+                            /*skip_fusion_computations=*/true));
+  GpuAdaptiveMemoryScheduler algorithm(alias_info, std::move(size_func),
+                                       PostProcessSchedule, memory_limit,
+                                       allow_fast_path);
+  const absl::flat_hash_set<absl::string_view> execution_threads = {
+      HloInstruction::kMainExecutionThread,
+      HloInstruction::kParallelExecutionThread};
+  ABSL_ASSIGN_OR_RETURN(
+      HloSchedule schedule,
+      algorithm.Run(module, *alias_analysis, execution_threads,
+                    peak_memory_bytes));
+  ABSL_RETURN_IF_ERROR(schedule.Verify());
+  return schedule;
 }
 
 }  // end namespace
@@ -1216,10 +1396,18 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
     mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("ScheduleGpuModule");
 
-  // Tag the module with its 128 bit fingerprint. The fingerprint should include
-  // instruction name with ids.
+  // Only tag the module with its 128-bit fingerprint when PGLE is configured.
+  const bool use_pgle =
+      !module->config().fdo_profile().empty() ||
+      !module->config()
+           .debug_options()
+           .xla_gpu_pgle_profile_file_or_directory_path()
+           .empty();
   std::string fingerprint =
-      TagWithFingerprint(module, HloModuleFingerprintStage::kBeforeScheduling);
+      use_pgle
+          ? TagWithFingerprint(module,
+                               HloModuleFingerprintStage::kBeforeScheduling)
+          : std::string();
   uint64_t memory_limit =
       GetSchedulerMemoryLimit(*module, gpu_device_info, pointer_size);
 
@@ -1233,10 +1421,17 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
   // We need to run it anyway because LHS relies on it.
   // See `xla::LatencyHidingScheduler::Run`.
   ABSL_RETURN_IF_ERROR(RunP2PSchedulePreparation(module));
+  const ModuleScheduleOpFlags op_flags = ClassifyModuleScheduleOps(*module);
+  const bool allow_memory_scheduler_fast_path =
+      !op_flags.has_collective_or_host_or_annotated && !use_pgle &&
+      !module->config().debug_options().xla_gpu_collect_cost_model_stats() &&
+      memory_limit > 0 && module->instruction_count() >= 256;
   int64_t peak_memory_bytes;
   ABSL_ASSIGN_OR_RETURN(
       HloSchedule schedule,
       ScheduleGpuModuleWithMemoryScheduler(module, alias_info, pointer_size,
+                                           memory_limit,
+                                           allow_memory_scheduler_fast_path,
                                            &peak_memory_bytes));
   ABSL_RETURN_IF_ERROR(module->set_schedule(std::move(schedule)));
 
@@ -1244,8 +1439,13 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
       IsLHSEnabled(*module, fingerprint, gpu_device_info);
 
   // Run Latency Hiding Scheduler (LHS). It maximizes the compute-communication
-  // overlap, potentially at the cost of memory usage.
-  if (enable_latency_hiding_scheduler) {
+  // overlap, potentially at the cost of memory usage. Skip when there are no
+  // async/collective/p2p/host-transfer/annotated ops to overlap (unless PGLE
+  // or cost-model stats collection is active).
+  if (enable_latency_hiding_scheduler &&
+      (use_pgle ||
+       module->config().debug_options().xla_gpu_collect_cost_model_stats() ||
+       op_flags.has_async_or_collectives)) {
     ABSL_RETURN_IF_ERROR(RunLatencyHidingSchedulerPasses(
         module, pointer_size, fingerprint, memory_limit, gpu_device_info,
         mlir_context, alias_info));

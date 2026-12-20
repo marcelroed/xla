@@ -501,7 +501,7 @@ ENTRY main {
   EXPECT_LT(peak, baseline_peak);
 }
 
-TEST_F(ConstantFillCopyRewriterTest, LeavesCopiesInsideWhileBodyAlone) {
+TEST_F(ConstantFillCopyRewriterTest, RewritesCopiesInsideWhileBody) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule test
 fill_body {
@@ -521,8 +521,243 @@ ENTRY main {
   p = f32[512,512]{1,0} parameter(0)
   ROOT loop = f32[512,512]{1,0} while(p), condition=condition, body=body
 })"));
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  const HloInstruction* fill = body->GetInstructionWithName("fill");
   ConstantFillCopyRewriter pass;
   ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(body->root_instruction(), fill);
+  EXPECT_EQ(body->GetInstructionWithName("copy"), nullptr);
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(ConstantFillCopyRewriterTest,
+       RematerializesMultiConsumerFillInsideWhileBodyAndReducesPeak) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule test
+sum {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+fill_body {
+  zero = f32[] constant(0)
+  ROOT broadcast = f32[512,512]{1,0} broadcast(zero), dimensions={}
+}
+condition {
+  p = (f32[1,512]{1,0}, f32[]) parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+body {
+  p = (f32[1,512]{1,0}, f32[]) parameter(0)
+  update = f32[1,512]{1,0} get-tuple-element(p), index=0
+  zero = s32[] constant(0)
+  one = s32[] constant(1)
+  initial_sum = f32[] constant(0)
+  fill = f32[512,512]{1,0} fusion(), kind=kLoop, calls=fill_body
+  copy = f32[512,512]{1,0} copy(fill)
+  early = f32[512,512]{1,0} dynamic-update-slice(copy, update, zero, zero)
+  early_sum = f32[] reduce(early, initial_sum), dimensions={0,1}, to_apply=sum
+  middle = f32[1024,1024]{1,0} broadcast(early_sum), dimensions={}
+  middle_sum = f32[] reduce(middle, initial_sum), dimensions={0,1}, to_apply=sum
+  late_update = f32[1,512]{1,0} broadcast(middle_sum), dimensions={}
+  late = f32[512,512]{1,0} dynamic-update-slice(fill, late_update, one, zero)
+  late_sum = f32[] reduce(late, initial_sum), dimensions={0,1}, to_apply=sum
+  ROOT out = (f32[1,512]{1,0}, f32[]) tuple(update, late_sum)
+}
+ENTRY main {
+  u = f32[1,512]{1,0} parameter(0)
+  acc = f32[] parameter(1)
+  init = (f32[1,512]{1,0}, f32[]) tuple(u, acc)
+  ROOT loop = (f32[1,512]{1,0}, f32[]) while(init),
+      condition=condition, body=body
+})"));
+  auto baseline = module->Clone();
+  const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  GpuAliasInfo alias_info(device);
+  auto size = [](const BufferValue& buffer) {
+    return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+  };
+  int64_t baseline_peak = 0;
+  ASSERT_OK_AND_ASSIGN(
+      auto baseline_schedule,
+      ScheduleModule(baseline.get(), &alias_info, size, {}, &baseline_peak));
+  ASSERT_OK(baseline_schedule.Verify());
+
+  ConstantFillCopyRewriter pass;
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+  HloComputation* body = module->GetComputationWithName("body");
+  ASSERT_NE(body, nullptr);
+  EXPECT_EQ(body->GetInstructionWithName("copy"), nullptr);
+
+  int64_t peak = 0;
+  ASSERT_OK_AND_ASSIGN(
+      auto schedule,
+      ScheduleModule(module.get(), &alias_info, size, {}, &peak));
+  ASSERT_OK(schedule.Verify());
+  EXPECT_LT(peak, baseline_peak);
+}
+
+TEST_F(ConstantFillCopyRewriterTest,
+       RewritesWhileInitCopiesInNonEntryAndAnchorsAfterPriorWhile) {
+  // Inside an outer while body, CopyFusion does not run. Rewriting same-
+  // consumer copies of a fill feeding a second while's init tuple must anchor
+  // the fills after the first while so ListMemoryScheduler cannot hoist them
+  // before the first while.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule test
+
+fill_big_body {
+  zero = f32[] constant(0)
+  ROOT broadcast = f32[1024,1024]{1,0} broadcast(zero), dimensions={}
+}
+
+fill_med_body {
+  zero = f32[] constant(0)
+  ROOT broadcast = f32[512,512]{1,0} broadcast(zero), dimensions={}
+}
+
+inner_cond_1 {
+  p = (s32[], f32[1024,1024]{1,0}) parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+
+inner_body_1 {
+  p = (s32[], f32[1024,1024]{1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[1024,1024]{1,0} get-tuple-element(p), index=1
+  nx = f32[1024,1024]{1,0} negate(x)
+  ROOT out = (s32[], f32[1024,1024]{1,0}) tuple(i, nx)
+}
+
+inner_cond_2 {
+  p = (s32[], f32[1024,1024]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}) parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+
+inner_body_2 {
+  p = (s32[], f32[1024,1024]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = f32[1024,1024]{1,0} get-tuple-element(p), index=1
+  a0 = f32[512,512]{1,0} get-tuple-element(p), index=2
+  a1 = f32[512,512]{1,0} get-tuple-element(p), index=3
+  a2 = f32[512,512]{1,0} get-tuple-element(p), index=4
+  na0 = f32[512,512]{1,0} negate(a0)
+  na1 = f32[512,512]{1,0} negate(a1)
+  na2 = f32[512,512]{1,0} negate(a2)
+  ROOT out = (s32[], f32[1024,1024]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0})
+      tuple(i, x, na0, na1, na2)
+}
+
+outer_cond {
+  p = f32[512,512]{1,0} parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+
+outer_body {
+  p = f32[512,512]{1,0} parameter(0)
+  zero_i = s32[] constant(0)
+  fill_big = f32[1024,1024]{1,0} fusion(), kind=kLoop, calls=fill_big_body
+  init_1 = (s32[], f32[1024,1024]{1,0}) tuple(zero_i, fill_big)
+  while_1 = (s32[], f32[1024,1024]{1,0}) while(init_1),
+      condition=inner_cond_1, body=inner_body_1
+  w1_out = f32[1024,1024]{1,0} get-tuple-element(while_1), index=1
+  fill_med = f32[512,512]{1,0} fusion(), kind=kLoop, calls=fill_med_body
+  c1 = f32[512,512]{1,0} copy(fill_med)
+  c2 = f32[512,512]{1,0} copy(fill_med)
+  init_2 = (s32[], f32[1024,1024]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0})
+      tuple(zero_i, w1_out, fill_med, c1, c2)
+  while_2 = (s32[], f32[1024,1024]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0})
+      while(init_2), condition=inner_cond_2, body=inner_body_2
+  ROOT out = f32[512,512]{1,0} get-tuple-element(while_2), index=2
+}
+
+ENTRY main {
+  p = f32[512,512]{1,0} parameter(0)
+  ROOT outer = f32[512,512]{1,0} while(p), condition=outer_cond, body=outer_body
+})"));
+  ConstantFillCopyRewriter pass;
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+
+  HloComputation* outer_body = module->GetComputationWithName("outer_body");
+  ASSERT_NE(outer_body, nullptr);
+  EXPECT_EQ(outer_body->GetInstructionWithName("c1"), nullptr);
+  EXPECT_EQ(outer_body->GetInstructionWithName("c2"), nullptr);
+
+  const HloInstruction* while_1 = outer_body->GetInstructionWithName("while_1");
+  const HloInstruction* init_2 = outer_body->GetInstructionWithName("init_2");
+  ASSERT_NE(while_1, nullptr);
+  ASSERT_NE(init_2, nullptr);
+  const HloInstruction* f0 = init_2->operand(2);
+  const HloInstruction* f1 = init_2->operand(3);
+  const HloInstruction* f2 = init_2->operand(4);
+  EXPECT_NE(f0, f1);
+  EXPECT_NE(f1, f2);
+  EXPECT_NE(f0, f2);
+  EXPECT_THAT(f0->control_predecessors(), ::testing::Contains(while_1));
+  EXPECT_THAT(f1->control_predecessors(), ::testing::Contains(while_1));
+  EXPECT_THAT(f2->control_predecessors(), ::testing::Contains(while_1));
+
+  // Verify ListMemoryScheduler schedules all three fills strictly after
+  // while_1.
+  const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  GpuAliasInfo alias_info(device);
+  BufferValue::SizeFunction size = [](const BufferValue& buffer) {
+    return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+  };
+  ListMemoryScheduler list_scheduler(&alias_info, &size);
+  ASSERT_OK_AND_ASSIGN(HloSchedule schedule,
+                       ScheduleModule(module.get(), list_scheduler));
+  ASSERT_OK(schedule.Verify());
+  const auto& seq = schedule.sequence(outer_body).instructions();
+  int pos_w1 = -1;
+  int pos_f0 = -1;
+  int pos_f1 = -1;
+  int pos_f2 = -1;
+  for (int i = 0; i < static_cast<int>(seq.size()); ++i) {
+    if (seq[i] == while_1) {
+      pos_w1 = i;
+    } else if (seq[i] == f0) {
+      pos_f0 = i;
+    } else if (seq[i] == f1) {
+      pos_f1 = i;
+    } else if (seq[i] == f2) {
+      pos_f2 = i;
+    }
+  }
+  ASSERT_GE(pos_w1, 0);
+  EXPECT_GT(pos_f0, pos_w1);
+  EXPECT_GT(pos_f1, pos_w1);
+  EXPECT_GT(pos_f2, pos_w1);
+}
+
+TEST_F(ConstantFillCopyRewriterTest,
+       RespectsExecutionThreadsInNonEntryComputation) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule test
+fill_body {
+  zero = f32[] constant(0)
+  ROOT broadcast = f32[512,512]{1,0} broadcast(zero), dimensions={}
+}
+condition {
+  p = f32[512,512]{1,0} parameter(0)
+  ROOT stop = pred[] constant(false)
+}
+body {
+  p = f32[512,512]{1,0} parameter(0)
+  fill = f32[512,512]{1,0} fusion(), kind=kLoop, calls=fill_body
+  ROOT copy = f32[512,512]{1,0} copy(fill)
+}
+ENTRY main {
+  p = f32[512,512]{1,0} parameter(0)
+  ROOT loop = f32[512,512]{1,0} while(p), condition=condition, body=body
+})"));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       ConstantFillCopyRewriter().Run(module.get(), {"other"}));
   EXPECT_FALSE(changed);
 }
 

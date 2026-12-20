@@ -15,13 +15,16 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/fusion/hoist_fusion_boundary_bitcasts.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -39,6 +42,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/service/instruction_fusion.h"
@@ -243,18 +247,35 @@ absl::StatusOr<bool> HoistRootBitcasts(
   return has_changed;
 }
 
-absl::Status RecalculateOptimalTilingIfTiled(
-    HloFusionInstruction* fusion_instruction,
-    const se::DeviceDescription& device_info,
+absl::Status RecalculateOptimalTilings(
+    const std::vector<HloFusionInstruction*>& modified_triton_fusions,
+    const DebugOptions& debug_options, const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
     mlir::MLIRContext* mlir_context, tsl::thread::ThreadPool* thread_pool,
     MlirContextPool* mlir_context_pool) {
-  if (!IsGenericTritonFusion(*fusion_instruction)) {
+  if (modified_triton_fusions.empty()) {
     return absl::OkStatus();
   }
 
-  const DebugOptions& debug_options =
-      fusion_instruction->GetModule()->config().debug_options();
+  // Group structurally identical Triton fusions by canonical computation
+  // fingerprint so tiling search runs once per unique fusion structure instead
+  // of once per layer/instance.
+  const HloPrintOptions fingerprint_options =
+      HloPrintOptions::Fingerprint().set_print_original_value(false);
+  std::vector<std::vector<HloFusionInstruction*>> groups;
+  absl::flat_hash_map<std::string, size_t> fingerprint_to_group;
+  fingerprint_to_group.reserve(modified_triton_fusions.size());
+  for (HloFusionInstruction* fusion : modified_triton_fusions) {
+    std::string fp =
+        fusion->fused_instructions_computation()->ToString(fingerprint_options);
+    auto [it, inserted] =
+        fingerprint_to_group.emplace(std::move(fp), groups.size());
+    if (inserted) {
+      groups.emplace_back();
+    }
+    groups[it->second].push_back(fusion);
+  }
+
   HloFusionAnalysisCache fusion_analysis_cache(device_info);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
       &device_info, &fusion_analysis_cache, shape_size, mlir_context,
@@ -262,41 +283,76 @@ absl::Status RecalculateOptimalTilingIfTiled(
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
       mlir_context_pool);
 
-  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
-      HloFusionAdaptor::ForInstruction(fusion_instruction);
-  tsl::Executor* tiling_search_executor =
-      (thread_pool != nullptr && mlir_context_pool != nullptr)
-          ? thread_pool->AsExecutor()
-          : nullptr;
-  ABSL_ASSIGN_OR_RETURN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
-                        indexing_performance_model
-                            .TryFindBestTilingForFusionAsync(
-                                *fusion_adaptor, tiling_search_executor)
-                            .Await());
+  std::vector<absl::StatusOr<TiledRunTimeDataOrError>> results(groups.size());
+  const bool can_parallelize = thread_pool != nullptr &&
+                               mlir_context_pool != nullptr &&
+                               thread_pool->CurrentThreadId() == -1;
 
-  // As of 2026-10-20, no pass that runs before this one can produce a
-  // fusion that becomes untileable after hoisting bitcasts.
-  //
-  // Tiling propagation walks backwards from the root(s), so hoisting params
-  // can never make a fusion untileable.
-  //
-  // The only earlier pass that can create bitcast root is
-  // MultiOutputFusion, but that one doesn't create tiled fusions.
-  TF_RET_CHECK(
-      std::holds_alternative<TiledRunTimeData>(tiled_runtime_data_or_error))
-      << "Hoisting bitcasts created an untileable fusion, recovery "
-         "is not supported yet: "
-      << fusion_instruction->ToString() << "; "
-      << std::get<FusionDecision>(tiled_runtime_data_or_error).Explain();
+  if (can_parallelize && groups.size() > 1) {
+    // Evaluate unique groups concurrently across the thread pool. Inside each
+    // worker, pass nullptr (inline executor) so `.Await()` cannot deadlock the
+    // pool.
+    thread_pool->ParallelFor(
+        static_cast<int64_t>(groups.size()),
+        tsl::thread::ThreadPool::SchedulingParams::Fixed(1),
+        [&](int64_t begin, int64_t end) {
+          for (int64_t g = begin; g < end; ++g) {
+            std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+                HloFusionAdaptor::ForInstruction(groups[g].front());
+            results[g] = indexing_performance_model
+                             .TryFindBestTilingForFusionAsync(
+                                 *fusion_adaptor, /*executor=*/nullptr)
+                             .Await();
+          }
+        });
+  } else {
+    tsl::Executor* tiling_search_executor =
+        can_parallelize ? thread_pool->AsExecutor() : nullptr;
+    for (size_t g = 0; g < groups.size(); ++g) {
+      std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+          HloFusionAdaptor::ForInstruction(groups[g].front());
+      results[g] = indexing_performance_model
+                       .TryFindBestTilingForFusionAsync(*fusion_adaptor,
+                                                        tiling_search_executor)
+                       .Await();
+    }
+  }
 
-  TiledRunTimeData tiled_runtime_data =
-      std::get<TiledRunTimeData>(std::move(tiled_runtime_data_or_error));
-  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig backend_config,
-                        fusion_instruction->backend_config<GpuBackendConfig>());
-  *backend_config.mutable_fusion_backend_config()
-       ->mutable_block_level_fusion_config() =
-      tiled_runtime_data.block_level_parameters.ToBlockLevelFusionConfig();
-  return fusion_instruction->set_backend_config(backend_config);
+  for (size_t g = 0; g < groups.size(); ++g) {
+    ABSL_ASSIGN_OR_RETURN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
+                          std::move(results[g]));
+    HloFusionInstruction* representative = groups[g].front();
+
+    // As of 2026-10-20, no pass that runs before this one can produce a
+    // fusion that becomes untileable after hoisting bitcasts.
+    //
+    // Tiling propagation walks backwards from the root(s), so hoisting params
+    // can never make a fusion untileable.
+    //
+    // The only earlier pass that can create bitcast root is
+    // MultiOutputFusion, but that one doesn't create tiled fusions.
+    TF_RET_CHECK(
+        std::holds_alternative<TiledRunTimeData>(tiled_runtime_data_or_error))
+        << "Hoisting bitcasts created an untileable fusion, recovery "
+           "is not supported yet: "
+        << representative->ToString() << "; "
+        << std::get<FusionDecision>(tiled_runtime_data_or_error).Explain();
+
+    const auto block_level_config =
+        std::get<TiledRunTimeData>(tiled_runtime_data_or_error)
+            .block_level_parameters.ToBlockLevelFusionConfig();
+    for (HloFusionInstruction* fusion_instruction : groups[g]) {
+      ABSL_ASSIGN_OR_RETURN(
+          GpuBackendConfig backend_config,
+          fusion_instruction->backend_config<GpuBackendConfig>());
+      *backend_config.mutable_fusion_backend_config()
+           ->mutable_block_level_fusion_config() = block_level_config;
+      ABSL_RETURN_IF_ERROR(
+          fusion_instruction->set_backend_config(backend_config));
+    }
+  }
+
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -305,6 +361,7 @@ absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool has_changed = false;
+  std::vector<HloFusionInstruction*> modified_triton_fusions;
 
   for (HloComputation* computation :
        module->MakeComputationSorted(execution_threads)) {
@@ -325,11 +382,15 @@ absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
       continue;
     }
 
-    ABSL_RETURN_IF_ERROR(RecalculateOptimalTilingIfTiled(
-        fusion_instruction, device_info_, shape_size_, mlir_context_,
-        thread_pool_, mlir_context_pool_));
+    if (IsGenericTritonFusion(*fusion_instruction)) {
+      modified_triton_fusions.push_back(fusion_instruction);
+    }
     has_changed = true;
   }
+
+  ABSL_RETURN_IF_ERROR(RecalculateOptimalTilings(
+      modified_triton_fusions, module->config().debug_options(), device_info_,
+      shape_size_, mlir_context_, thread_pool_, mlir_context_pool_));
 
   if (has_changed && module->has_schedule()) {
     ABSL_RETURN_IF_ERROR(module->schedule().Update(execution_threads));

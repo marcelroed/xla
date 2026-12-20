@@ -55,6 +55,12 @@ absl::StatusOr<std::unique_ptr<xla::HloModule>> ConvertStablehloToHlo(
 absl::Status ConvertStablehloToHloProto(mlir::ModuleOp module,
                                         xla::HloProto* hlo_proto);
 
+// Convert StableHLO module to HloModuleProto with tuple options.
+absl::Status ConvertStablehloToHloProtoWithOptions(mlir::ModuleOp module,
+                                                   xla::HloProto* hlo_proto,
+                                                   bool use_tuple_args,
+                                                   bool return_tuple);
+
 // Convert StableHLO module to HloModule.
 // DO NOT USE THIS METHOD WITHOUT A GOOD REASON. Prefer ConvertStablehloToHlo.
 // Currently it exists to satisfy the PJRT compilation APIs where a framework

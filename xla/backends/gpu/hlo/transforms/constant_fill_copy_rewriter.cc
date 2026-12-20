@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/constant_fill_copy_rewriter.h"
 
 #include <cstdint>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
@@ -28,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/preprocess_utils.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/decision.h"
 #include "xla/shape_util.h"
@@ -69,6 +71,13 @@ bool IsConstantOrIotaFillBody(const HloComputation& computation) {
          hlo_query::IsBroadcastOfScalarConstant(*root);
 }
 
+bool IsIndependentConstantFill(const HloInstruction* instr) {
+  return instr->opcode() == HloOpcode::kFusion &&
+         instr->fusion_kind() == HloInstruction::FusionKind::kLoop &&
+         instr->operand_count() == 0 &&
+         IsConstantOrIotaFillBody(*instr->fused_instructions_computation());
+}
+
 bool ConsumesCopyDirectlyOrViaBitcasts(const HloInstruction& succ,
                                        const HloInstruction& copy) {
   return absl::c_any_of(succ.operands(), [&](const HloInstruction* operand) {
@@ -79,7 +88,46 @@ bool ConsumesCopyDirectlyOrViaBitcasts(const HloInstruction& succ,
   });
 }
 
-Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
+bool ShouldAnchorForConsumer(const HloInstruction* consumer) {
+  if (preprocess::FeedsWhileLoop(consumer)) {
+    return true;
+  }
+  switch (consumer->opcode()) {
+    case HloOpcode::kScatter:
+    case HloOpcode::kDynamicUpdateSlice:
+    case HloOpcode::kFusion:
+    case HloOpcode::kCustomCall:
+      return true;
+    default:
+      return false;
+  }
+}
+
+absl::Status AnchorFillToSingleConsumer(
+    HloInstruction* fill, const preprocess::TopoIndex& topo_table) {
+  if (!fill->control_successors().empty() || fill->user_count() != 1) {
+    return absl::OkStatus();
+  }
+  HloInstruction* consumer = fill->users()[0];
+  if (consumer->opcode() == HloOpcode::kBitcast) {
+    if (consumer->user_count() != 1 || !consumer->control_successors().empty()) {
+      return absl::OkStatus();
+    }
+    consumer = consumer->users()[0];
+  }
+  if (!ShouldAnchorForConsumer(consumer)) {
+    return absl::OkStatus();
+  }
+
+  return preprocess::AnchorFillToConsumer(
+      fill, consumer, topo_table, [](const HloInstruction* producer) {
+        return producer->opcode() == HloOpcode::kBroadcast ||
+               IsIndependentConstantFill(producer);
+      });
+}
+
+Decision CanReplaceCopyWithFill(const HloInstruction& copy,
+                                bool is_entry_computation) {
   const HloInstruction* source = copy.operand(0);
   if (!copy.shape().IsArray() || copy.shape() != source->shape() ||
       copy.has_sharding() || copy.IsDead()) {
@@ -128,8 +176,9 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
     // CopyFusion cannot fold copies with control dependencies.
     return Decision::Allow();
   }
-  // Leave copies for CopyFusion only if no other use forces the fill early.
-  if (copy.user_count() == 1 &&
+  // CopyFusion only runs on the entry computation. Leave copies there for
+  // CopyFusion if no other use forces the fill early.
+  if (is_entry_computation && copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
         return HasNoOtherConsumer(user, copy.users()[0]);
       })) {
@@ -144,51 +193,92 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
 absl::StatusOr<bool> ConstantFillCopyRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  HloComputation* entry = module->entry_computation();
-  if (!HloInstruction::IsThreadIncluded(entry->execution_thread(),
-                                        execution_threads)) {
-    return false;
-  }
   bool changed = false;
-  // Each decision sees the replacements and ordering constraints left by
-  // earlier rewrites.
-  for (HloInstruction* copy : entry->MakeInstructionPostOrder()) {
-    if (copy->opcode() != HloOpcode::kCopy) {
+  for (HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
+    if (computation->IsAsyncComputation()) {
       continue;
     }
-    if (Decision decision = CanReplaceCopyWithFill(*copy);
-        decision.IsForbidden()) {
-      VLOG(4) << "Not rematerializing " << copy->name() << ": "
-              << decision.Explain();
-      continue;
-    }
-    HloInstruction* source = copy->mutable_operand(0);
-    HloInstruction* fill = source->opcode() == HloOpcode::kBitcast
-                               ? source->mutable_operand(0)
-                               : source;
-    const bool keep_copy = !copy->control_successors().empty();
-    HloInstruction* replacement = source;
-    if (keep_copy || fill->user_count() > 1) {
-      // The retained copy or another user still needs the original fill.
-      replacement = entry->AddInstruction(fill->Clone("rematerialized"));
+    const bool is_entry_computation =
+        computation == module->entry_computation();
+    std::vector<HloInstruction*> post_order =
+        computation->MakeInstructionPostOrder();
+    preprocess::TopoIndex topo_table;
+    std::vector<HloInstruction*> fills_to_anchor;
+    absl::flat_hash_set<const HloInstruction*> seen_original_fills;
+    std::vector<HloInstruction*> touched_original_fills;
+
+    // Each decision sees the replacements and ordering constraints left by
+    // earlier rewrites.
+    for (HloInstruction* copy : post_order) {
+      if (copy->opcode() != HloOpcode::kCopy) {
+        continue;
+      }
+      if (Decision decision =
+              CanReplaceCopyWithFill(*copy, is_entry_computation);
+          decision.IsForbidden()) {
+        VLOG(4) << "Not rematerializing " << copy->name() << ": "
+                << decision.Explain();
+        continue;
+      }
+      // Preserve the original ordering before replacing any instructions.
+      if (topo_table.empty()) {
+        topo_table.reserve(post_order.size());
+        for (int64_t i = 0; i < post_order.size(); ++i) {
+          topo_table.emplace(post_order[i], i);
+        }
+      }
+      HloInstruction* source = copy->mutable_operand(0);
+      HloInstruction* fill = source->opcode() == HloOpcode::kBitcast
+                                 ? source->mutable_operand(0)
+                                 : source;
+      const bool keep_copy = !copy->control_successors().empty();
+      HloInstruction* replacement_fill = fill;
+      HloInstruction* replacement = source;
+      const bool cloned = keep_copy || fill->user_count() > 1;
+      if (cloned) {
+        // The retained copy or another user still needs the original fill.
+        replacement_fill =
+            computation->AddInstruction(fill->Clone("rematerialized"));
+        replacement = replacement_fill;
+        if (keep_copy) {
+          // The copy may have to read the fill before an in-place update.
+          // Keep that ordering and order the new fill after the copy so its
+          // consumers still follow all of the copy's control predecessors.
+          ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(replacement));
+        }
+        if (source != fill) {
+          replacement = computation->AddInstruction(
+              HloInstruction::CreateBitcast(copy->shape(), replacement));
+        }
+      }
       if (keep_copy) {
-        // The copy may have to read the fill before an in-place update.
-        // Keep that ordering and order the new fill after the copy so its
-        // consumers still follow all of the copy's control predecessors.
-        ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(replacement));
+        // Control successors do not keep the copy's destination buffer live.
+        ABSL_RETURN_IF_ERROR(copy->ReplaceAllUsesWith(replacement));
+      } else {
+        ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(copy, replacement));
+        if (cloned) {
+          fills_to_anchor.push_back(replacement_fill);
+        }
       }
-      if (source != fill) {
-        replacement = entry->AddInstruction(
-            HloInstruction::CreateBitcast(copy->shape(), replacement));
+      if (seen_original_fills.insert(fill).second) {
+        touched_original_fills.push_back(fill);
+      }
+      changed = true;
+    }
+
+    // Anchor newly rematerialized fills and any original fill that now has a
+    // single consumer, after all copy decisions in this computation finish so
+    // adding control edges does not block rewriting sibling copies of the same
+    // fill.
+    for (HloInstruction* fill : fills_to_anchor) {
+      ABSL_RETURN_IF_ERROR(AnchorFillToSingleConsumer(fill, topo_table));
+    }
+    for (HloInstruction* fill : touched_original_fills) {
+      if (!fill->HasControlDependencies()) {
+        ABSL_RETURN_IF_ERROR(AnchorFillToSingleConsumer(fill, topo_table));
       }
     }
-    if (keep_copy) {
-      // Control successors do not keep the copy's destination buffer live.
-      ABSL_RETURN_IF_ERROR(copy->ReplaceAllUsesWith(replacement));
-    } else {
-      ABSL_RETURN_IF_ERROR(entry->ReplaceInstruction(copy, replacement));
-    }
-    changed = true;
   }
   return changed;
 }

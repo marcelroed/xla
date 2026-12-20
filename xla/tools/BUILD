@@ -86,6 +86,31 @@ xla_cc_binary(
 )
 
 xla_cc_binary(
+    name = "hlo-preprocess",
+    testonly = True,
+    srcs = ["hlo_preprocess_main.cc"],
+    deps = [
+        ":hlo_module_loader",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms:clone_broadcast_for_mutators",
+        "//xla/hlo/transforms:hlo_graph_analyzer",
+        "//xla/hlo/transforms:preopt_hlo_cleanup",
+        "//xla/hlo/transforms:scan_tape_remat",
+        "//xla/hlo/transforms:unrolled_subgraph_outliner",
+        "//xla/hlo/transforms/simplifiers:hlo_dce",
+        "//xla/service:hlo_proto_cc",
+        "//xla/service:hlo_verifier",
+        "//xla/tsl/platform:env",
+        "//xla/tsl/util:command_line_flags",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:str_format",
+        "@tsl//tsl/platform:platform_port",
+    ],
+)
+
+xla_cc_binary(
     name = "hlo-opt",
     testonly = True,
     linkopts = ["-Wl,-rpath,$$ORIGIN/../lit_lib"],
