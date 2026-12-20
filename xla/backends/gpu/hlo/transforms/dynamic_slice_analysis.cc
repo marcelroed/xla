@@ -469,6 +469,8 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
 
   std::vector<ResolvedOffset> resolved_offsets;
   FunctionalDependencies functional_dependencies;
+  int32_t sliced_dim = -1;
+  int32_t sliced_dim_count = 0;
 
   // Iterate over each dimension's offset operand of the DS/DUS.
   for (int32_t i = 0; i < rank; ++i) {
@@ -476,7 +478,12 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
 
     // Skip dimensions where the slice covers the full extent or the offset is
     // a compile-time constant — these don't depend on the induction variable.
-    if (IsZeroOffset(instr, i) || operand->opcode() == HloOpcode::kConstant) {
+    if (IsZeroOffset(instr, i)) {
+      continue;
+    }
+    sliced_dim = i;
+    ++sliced_dim_count;
+    if (operand->opcode() == HloOpcode::kConstant) {
       continue;
     }
 
@@ -588,30 +595,37 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
     return std::nullopt;
   }
 
-  // A common scan indexes one dimension directly with a unit counter.
-  // Prove its range once instead of constructing an evaluator per iteration.
-  // Require full extent in every other dimension (even for constant indices).
-  if (init_step.init == 0 && init_step.step == 1 && trip_count > 1 &&
-      trip_count <= INT32_MAX &&
+  // Forward and reverse scans index a single dimension with i or last - i.
+  // Check the endpoints once. All other dimensions must have full extent,
+  // including those indexed by constants. Leave clamping to the general case.
+  if (sliced_dim_count == 1 && init_step.init == 0 && init_step.step == 1 &&
+      trip_count > 1 && trip_count <= INT32_MAX &&
       (induction_var->shape().element_type() == S32 ||
        induction_var->shape().element_type() == S64)) {
-    std::optional<int64_t> stride;
-    for (int32_t i = 0; i < rank; ++i) {
-      if (IsZeroOffset(instr, i)) {
-        continue;
+    const HloInstruction* index =
+        instr->operand(first_offset_index + sliced_dim);
+    const int64_t stride = (*strides)[sliced_dim];
+    const int64_t last = trip_count - 1;
+    const int64_t limit = slice_input_shape.dimensions(sliced_dim) -
+                          GetSliceSize(instr, sliced_dim);
+    if (stride > 0 && last <= limit) {
+      if (index == induction_var) {
+        return DynamicSliceDescriptor{
+            while_loop, front.loop_index,
+            DynamicSliceDescriptor::Linear{0, stride}};
       }
-      if (stride.has_value() ||
-          instr->operand(i + first_offset_index) != induction_var ||
-          trip_count - 1 >
-              slice_input_shape.dimensions(i) - GetSliceSize(instr, i)) {
-        stride.reset();
-        break;
+      if (index->opcode() == HloOpcode::kSubtract &&
+          index->operand(1) == induction_var &&
+          index->operand(0)->opcode() == HloOpcode::kConstant &&
+          LiteralUtil::LiteralAsScalarInt64(index->operand(0)->literal()) ==
+              last) {
+        auto [start, overflow] = OverflowSafeMultiply(last, stride);
+        if (!overflow) {
+          return DynamicSliceDescriptor{
+              while_loop, front.loop_index,
+              DynamicSliceDescriptor::Linear{start, -stride}};
+        }
       }
-      stride = (*strides)[i];
-    }
-    if (stride.has_value() && *stride > 0) {
-      return DynamicSliceDescriptor{while_loop, front.loop_index,
-                                    DynamicSliceDescriptor::Linear{0, *stride}};
     }
   }
 
