@@ -2286,7 +2286,10 @@ cc_library(
     name = "preprocess_utils",
     srcs = ["preprocess_utils.cc"],
     hdrs = ["preprocess_utils.h"],
-    visibility = ["//xla/backends/gpu/hlo/transforms:__pkg__"],
+    visibility = [
+        "//xla/backends/gpu/hlo/transforms:__pkg__",
+        "//xla/hlo/transforms/simplifiers:__pkg__",
+    ],
     deps = [
         "//xla:shape_util",
         "//xla:status_macros",

@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/transforms/preprocess_utils.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/graphcycles/graphcycles.h"
@@ -871,9 +872,138 @@ void UpdateGraphForMergedDot(
   dep_graph.UpdateForMergedDot(dots_to_merge);
 }
 
+struct WhileInvarianceInfo {
+  HloInstruction* while_op = nullptr;
+  absl::flat_hash_map<const HloInstruction*, int64_t> passthrough_gte_to_slot;
+  absl::flat_hash_set<const HloInstruction*> is_invariant;
+};
+
+bool IsSafeInvariantWeightOp(const HloInstruction* inst) {
+  if (inst->HasSideEffect() || !inst->control_predecessors().empty() ||
+      !inst->control_successors().empty() || !inst->shape().IsArray() ||
+      inst->shape().is_dynamic()) {
+    return false;
+  }
+  switch (inst->opcode()) {
+    case HloOpcode::kConstant:
+    case HloOpcode::kIota:
+    case HloOpcode::kBroadcast:
+    case HloOpcode::kReshape:
+    case HloOpcode::kBitcast:
+    case HloOpcode::kBitcastConvert:
+    case HloOpcode::kTranspose:
+    case HloOpcode::kConvert:
+    case HloOpcode::kSlice:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kReverse:
+    case HloOpcode::kPad:
+    case HloOpcode::kNegate:
+    case HloOpcode::kAbs:
+    case HloOpcode::kAdd:
+    case HloOpcode::kSubtract:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kMaximum:
+    case HloOpcode::kMinimum:
+      return true;
+    default:
+      return false;
+  }
+}
+
+WhileInvarianceInfo ComputeWhileInvariance(HloInstruction* while_op) {
+  WhileInvarianceInfo info;
+  info.while_op = while_op;
+  HloComputation* body = while_op->while_body();
+  HloInstruction* body_param = body->parameter_instruction(0);
+  for (const HloInstruction* u : body_param->users()) {
+    if (u->opcode() == HloOpcode::kGetTupleElement &&
+        preprocess::IsWhilePassthroughSlot(while_op, u->tuple_index())) {
+      info.passthrough_gte_to_slot[u] = u->tuple_index();
+      info.is_invariant.insert(u);
+    }
+  }
+  for (const HloInstruction* inst : body->MakeInstructionPostOrder()) {
+    if (info.is_invariant.contains(inst) || !IsSafeInvariantWeightOp(inst)) {
+      continue;
+    }
+    bool all_inv = true;
+    for (const HloInstruction* op : inst->operands()) {
+      if (!info.is_invariant.contains(op)) {
+        all_inv = false;
+        break;
+      }
+    }
+    if (all_inv) {
+      info.is_invariant.insert(inst);
+    }
+  }
+  return info;
+}
+
+// Returns the sliced dimension if all concat operand sources in `group` plus
+// optional `extra` are unit-stride contiguous slices of a single base tensor
+// along exactly one dimension; otherwise returns std::nullopt.
+std::optional<int64_t> FindContiguousSliceDim(
+    absl::Span<const DotOperandUsage> group,
+    const DotOperandUsage* extra = nullptr) {
+  const size_t total = group.size() + (extra != nullptr ? 1 : 0);
+  if (total < 2) {
+    return std::nullopt;
+  }
+  auto get_src = [&](size_t idx) -> const HloInstruction* {
+    return idx < group.size() ? group[idx].concat_operand_source
+                              : extra->concat_operand_source;
+  };
+  const HloInstruction* first = get_src(0);
+  if (first->opcode() != HloOpcode::kSlice) {
+    return std::nullopt;
+  }
+  const HloInstruction* base = first->operand(0);
+  const int64_t rank = first->shape().dimensions().size();
+  int64_t diff_dim = -1;
+  for (size_t i = 0; i < total; ++i) {
+    const HloInstruction* s = get_src(i);
+    if (s->opcode() != HloOpcode::kSlice || s->operand(0) != base ||
+        s->shape().dimensions().size() != rank) {
+      return std::nullopt;
+    }
+    for (int64_t d = 0; d < rank; ++d) {
+      if (s->slice_strides(d) != 1) {
+        return std::nullopt;
+      }
+      if (i > 0 && (s->slice_starts(d) != first->slice_starts(d) ||
+                    s->slice_limits(d) != first->slice_limits(d))) {
+        if (diff_dim == -1) {
+          diff_dim = d;
+        } else if (diff_dim != d) {
+          return std::nullopt;
+        }
+      }
+    }
+  }
+  if (diff_dim < 0) {
+    return std::nullopt;
+  }
+  std::vector<std::pair<int64_t, int64_t>> intervals;
+  intervals.reserve(total);
+  for (size_t i = 0; i < total; ++i) {
+    const HloInstruction* s = get_src(i);
+    intervals.emplace_back(s->slice_starts(diff_dim),
+                           s->slice_limits(diff_dim));
+  }
+  absl::c_sort(intervals);
+  for (size_t i = 1; i < intervals.size(); ++i) {
+    if (intervals[i - 1].second != intervals[i].first) {
+      return std::nullopt;
+    }
+  }
+  return diff_dim;
+}
+
 absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
     absl::Span<const DotOperandUsage> compatible_dots,
-    LazyDependencyGraph& dep_graph, int64_t max_size_to_merge) {
+    LazyDependencyGraph& dep_graph, const DotMerger::Options& options,
+    const WhileInvarianceInfo* while_info) {
   // Number of flops that take the same time as a write of a single byte to HBM.
   // This depends on the GPU a lot, but 290 is what we on a typical modern
   // GPU (as of 2026).
@@ -908,11 +1038,13 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
 
   const int64_t shared_op_bytes =
       ShapeUtil::ByteSizeOfElements(shared_op->shape());
+  const int64_t concat_bytes_per_nc =
+      batch * contracting *
+      ShapeUtil::ByteSizeOfPrimitiveType(concat_op->shape().element_type());
   const int64_t concat_and_out_bytes_per_nc =
-      batch * (contracting * ShapeUtil::ByteSizeOfPrimitiveType(
-                                 concat_op->shape().element_type()) +
-               shared_nc * ShapeUtil::ByteSizeOfPrimitiveType(
-                               first.dot->shape().element_type()));
+      concat_bytes_per_nc +
+      batch * shared_nc *
+          ShapeUtil::ByteSizeOfPrimitiveType(first.dot->shape().element_type());
 
   // The cost of a dot (before or after the merge) per non-contracting
   // element, in "HBM transfer bytes" (but also includes flops by dividing by
@@ -934,6 +1066,11 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
     return absl::OkStatus();
   };
 
+  auto is_invariant_concat = [&](const DotOperandUsage& u) -> bool {
+    return while_info != nullptr &&
+           while_info->is_invariant.contains(u.concat_operand_source);
+  };
+
   // Try all dots as seeds, and append dots of increasing size (as they come
   // sorted by non-contracting dimension size), skipping those that are
   // connected to already chosen dots. Stop when the next dot would exceed the
@@ -946,9 +1083,10 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
     group_indices.push_back(i);
     int64_t sum_nc = first_dot.concat_nc_size;
     const int64_t max_allowed_nc = sum_nc * kMaxNonContractingRatio;
+    bool group_all_invariant = is_invariant_concat(first_dot);
 
     for (size_t j = i + 1; j < compatible_dots.size(); ++j) {
-      if (concat_and_out_bytes_per_nc * sum_nc > max_size_to_merge) {
+      if (concat_and_out_bytes_per_nc * sum_nc > options.max_size_to_merge) {
         break;
       }
 
@@ -962,6 +1100,34 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
           cost_per_nc * next_sum + (group.size() + 1) * shared_op_bytes;
       if (shared_op_bytes * group.size() / sum_runtime <= kMinSavingsRatio) {
         continue;
+      }
+
+      const bool cand_invariant = is_invariant_concat(cand_dot);
+      const int64_t total_concat_bytes = concat_bytes_per_nc * next_sum;
+      const bool will_hoist_invariant =
+          options.hoist_invariant_concat_from_while && group_all_invariant &&
+          cand_invariant && total_concat_bytes <= options.max_hoist_bytes;
+
+      // Do not spoil an already-hoistable loop-invariant weight group inside a
+      // while loop by adding a non-invariant operand.
+      if (options.hoist_invariant_concat_from_while && group.size() >= 2 &&
+          group_all_invariant && !cand_invariant) {
+        continue;
+      }
+
+      if (options.require_profitable_concat && !will_hoist_invariant) {
+        const bool zero_cost_slices =
+            FindContiguousSliceDim(group, &cand_dot).has_value();
+        if (!zero_cost_slices) {
+          const double activation_read_savings =
+              static_cast<double>(group.size()) *
+              static_cast<double>(shared_op_bytes);
+          if (activation_read_savings <
+              options.min_activation_to_concat_ratio *
+                  static_cast<double>(total_concat_bytes)) {
+            continue;
+          }
+        }
       }
 
       ABSL_RETURN_IF_ERROR(ensure_ids());
@@ -980,20 +1146,39 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
       group.push_back(cand_dot);
       group_indices.push_back(j);
       sum_nc = next_sum;
+      group_all_invariant = group_all_invariant && cand_invariant;
     }
 
     if (group.size() >= 2) {
-      // Both Triton emitter and gemm fusion builder are happier when there's
-      // less misaligned access. To make them enjoy life as much as possible,
-      // let's sort the operands so that the ones that are multiples of higher
-      // powers of 2 are first.
-      absl::c_sort(
-          group, [](const DotOperandUsage& a, const DotOperandUsage& b) {
-            // We want tz and size descending, but unique_id ascending, so swap
-            // a and b for two first fields.
-            return std::make_tuple(b.tz, b.concat_nc_size, a.dot->unique_id()) <
-                   std::make_tuple(a.tz, a.concat_nc_size, b.dot->unique_id());
-          });
+      if (std::optional<int64_t> slice_dim = FindContiguousSliceDim(group);
+          slice_dim.has_value()) {
+        // Order contiguous slices by ascending start offset so downstream
+        // AlgebraicSimplifier can fold `concat(slice[0:a], slice[a:b])` to a
+        // zero-cost slice/identity of the base tensor.
+        absl::c_sort(
+            group, [&](const DotOperandUsage& a, const DotOperandUsage& b) {
+              return std::make_tuple(
+                         a.concat_operand_source->slice_starts(*slice_dim),
+                         a.dot->unique_id()) <
+                     std::make_tuple(
+                         b.concat_operand_source->slice_starts(*slice_dim),
+                         b.dot->unique_id());
+            });
+      } else {
+        // Both Triton emitter and gemm fusion builder are happier when there's
+        // less misaligned access. To make them enjoy life as much as possible,
+        // let's sort the operands so that the ones that are multiples of higher
+        // powers of 2 are first.
+        absl::c_sort(
+            group, [](const DotOperandUsage& a, const DotOperandUsage& b) {
+              // We want tz and size descending, but unique_id ascending, so
+              // swap a and b for two first fields.
+              return std::make_tuple(b.tz, b.concat_nc_size,
+                                     a.dot->unique_id()) <
+                     std::make_tuple(a.tz, a.concat_nc_size,
+                                     b.dot->unique_id());
+            });
+      }
       return group;
     }
   }
@@ -1004,7 +1189,8 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
 absl::StatusOr<HloInstruction*> MergeCluster(
     const EquivalenceKey& key, absl::Span<const DotOperandUsage> dots,
     LazyDependencyGraph& dep_graph, ReplacementMap& replacements,
-    int64_t max_size_to_merge) {
+    const DotMerger::Options& options, const WhileInvarianceInfo* while_info,
+    std::vector<HloInstruction*>& hoistable_concats) {
   std::vector<DotOperandUsage> compatible_dots =
       GetUnmergedDots(dots, replacements);
   if (compatible_dots.size() < 2) {
@@ -1013,7 +1199,7 @@ absl::StatusOr<HloInstruction*> MergeCluster(
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DotOperandUsage> dots_to_merge,
-      FindDotsToMerge(compatible_dots, dep_graph, max_size_to_merge));
+      FindDotsToMerge(compatible_dots, dep_graph, options, while_info));
 
   if (dots_to_merge.size() < 2) {
     return nullptr;
@@ -1074,6 +1260,17 @@ absl::StatusOr<HloInstruction*> MergeCluster(
   ABSL_ASSIGN_OR_RETURN(HloInstruction * concatenated_concat_op,
                         CreateConcatenatedOperand(
                             new_shared_op, transformed_concat_ops, concat_dim));
+
+  if (options.hoist_invariant_concat_from_while && while_info != nullptr &&
+      concatenated_concat_op->shape().IsArray() &&
+      !concatenated_concat_op->shape().is_dynamic() &&
+      ShapeUtil::ByteSizeOf(concatenated_concat_op->shape()) <=
+          options.max_hoist_bytes &&
+      absl::c_all_of(dots_to_merge, [&](const DotOperandUsage& u) {
+        return while_info->is_invariant.contains(u.concat_operand_source);
+      })) {
+    hoistable_concats.push_back(concatenated_concat_op);
+  }
 
   // Make the new dot.
   HloInstruction* dot_lhs =
@@ -1146,9 +1343,105 @@ absl::Status SimplifyConsumerChain(HloInstruction* chain_start) {
   return absl::OkStatus();
 }
 
+absl::Status HoistInvariantConcatsOutOfWhile(
+    HloInstruction* while_op, std::vector<HloInstruction*> concats,
+    absl::flat_hash_map<const HloComputation*, HloInstruction*>& body_to_while,
+    int64_t max_hoist_bytes) {
+  while (while_op != nullptr && !concats.empty()) {
+    HloComputation* body = while_op->while_body();
+    HloComputation* parent = while_op->parent();
+    HloInstruction* old_init = while_op->mutable_operand(0);
+    WhileInvarianceInfo info = ComputeWhileInvariance(while_op);
+
+    std::vector<HloInstruction*> to_hoist;
+    absl::flat_hash_set<const HloInstruction*> seen;
+    for (HloInstruction* c : concats) {
+      if (c->parent() != body || c->user_count() == 0 ||
+          !seen.insert(c).second || !info.is_invariant.contains(c) ||
+          !c->shape().IsArray() || c->shape().is_dynamic() ||
+          ShapeUtil::ByteSizeOf(c->shape()) > max_hoist_bytes) {
+        continue;
+      }
+      bool has_mutating_user = false;
+      for (const HloInstruction* u : c->users()) {
+        for (int64_t oi = 0; oi < u->operand_count(); ++oi) {
+          if (u->operand(oi) == c && preprocess::IsInPlaceMutatingUse(u, oi)) {
+            has_mutating_user = true;
+            break;
+          }
+        }
+        if (has_mutating_user) {
+          break;
+        }
+      }
+      if (!has_mutating_user) {
+        to_hoist.push_back(c);
+      }
+    }
+    if (to_hoist.empty()) {
+      break;
+    }
+
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*> body_to_parent;
+    std::function<HloInstruction*(const HloInstruction*)> clone_to_parent =
+        [&](const HloInstruction* u) -> HloInstruction* {
+      if (auto it = body_to_parent.find(u); it != body_to_parent.end()) {
+        return it->second;
+      }
+      if (auto it = info.passthrough_gte_to_slot.find(u);
+          it != info.passthrough_gte_to_slot.end()) {
+        HloInstruction* parent_val = old_init->mutable_operand(it->second);
+        body_to_parent[u] = parent_val;
+        return parent_val;
+      }
+      std::vector<HloInstruction*> new_ops;
+      new_ops.reserve(u->operand_count());
+      for (const HloInstruction* op : u->operands()) {
+        new_ops.push_back(clone_to_parent(op));
+      }
+      HloInstruction* cloned = parent->AddInstruction(
+          u->CloneWithNewOperands(u->shape(), new_ops));
+      body_to_parent[u] = cloned;
+      return cloned;
+    };
+
+    std::vector<HloInstruction*> hoisted_in_parent;
+    hoisted_in_parent.reserve(to_hoist.size());
+    for (HloInstruction* c : to_hoist) {
+      hoisted_in_parent.push_back(clone_to_parent(c));
+    }
+
+    VLOG(1) << "DotMerger hoisting " << hoisted_in_parent.size()
+            << " loop-invariant concatenated operand(s) out of "
+            << while_op->name() << " into " << parent->name();
+
+    const int64_t first_slot = while_op->shape().tuple_shapes().size();
+    ABSL_ASSIGN_OR_RETURN(
+        HloInstruction * new_while,
+        preprocess::RebuildWhileTuple(while_op, /*drop_indices=*/{},
+                                      hoisted_in_parent));
+    body_to_while[body] = new_while;
+
+    for (size_t k = 0; k < to_hoist.size(); ++k) {
+      ABSL_RETURN_IF_ERROR(to_hoist[k]->ReplaceAllUsesWith(
+          body->root_instruction()->mutable_operand(first_slot + k)));
+    }
+    ABSL_RETURN_IF_ERROR(
+        preprocess::RemoveDeadWhileBodyInstructions(body, to_hoist));
+
+    // Continue hoisting outward if `parent` is itself a safe while body.
+    auto outer_it = body_to_while.find(parent);
+    while_op = outer_it != body_to_while.end() ? outer_it->second : nullptr;
+    concats = std::move(hoisted_in_parent);
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<bool> MergeDots(
-    HloComputation* comp, int64_t max_size_to_merge,
-    std::function<int64_t(const HloInstruction* dot)> queue_id) {
+    HloComputation* comp, const DotMerger::Options& options,
+    std::function<int64_t(const HloInstruction* dot)> queue_id,
+    absl::flat_hash_map<const HloComputation*, HloInstruction*>&
+        body_to_while) {
   // Fast exit if the computation has fewer than 2 merge-eligible kDot ops.
   int eligible_dots = 0;
   for (const HloInstruction* instr : comp->instructions()) {
@@ -1191,6 +1484,15 @@ absl::StatusOr<bool> MergeDots(
     return false;
   }
 
+  std::optional<WhileInvarianceInfo> while_info;
+  HloInstruction* enclosing_while = nullptr;
+  if (options.hoist_invariant_concat_from_while) {
+    if (auto it = body_to_while.find(comp); it != body_to_while.end()) {
+      enclosing_while = it->second;
+      while_info = ComputeWhileInvariance(enclosing_while);
+    }
+  }
+
   if (VLOG_IS_ON(3)) {
     VLOG(3) << "Initial equivalence classes:";
     for (const auto& [key, values] : equivalence_classes) {
@@ -1227,15 +1529,18 @@ absl::StatusOr<bool> MergeDots(
   // replacements. We'll apply all replacements at the end of the pass.
   ReplacementMap replacements;
   std::vector<HloInstruction*> merged_dots;
+  std::vector<HloInstruction*> hoistable_concats;
 
   for (const auto& [key, values] : equivalence_classes) {
     // Try merging all dots in this equivalence class repeatedly until no more
     // merging is possible. We may have several iterations because dots of one
     // cluster may have dependencies on each other so cannot be merged together.
     while (true) {
-      ABSL_ASSIGN_OR_RETURN(HloInstruction * new_dot,
-                            MergeCluster(key, values, dep_graph, replacements,
-                                         max_size_to_merge));
+      ABSL_ASSIGN_OR_RETURN(
+          HloInstruction * new_dot,
+          MergeCluster(key, values, dep_graph, replacements, options,
+                       while_info.has_value() ? &*while_info : nullptr,
+                       hoistable_concats));
       if (!new_dot) {
         if (VLOG_IS_ON(3)) {
           std::vector<DotOperandUsage> unmerged =
@@ -1284,6 +1589,13 @@ absl::StatusOr<bool> MergeDots(
     }
   }
 
+  if (options.hoist_invariant_concat_from_while && enclosing_while != nullptr &&
+      !hoistable_concats.empty()) {
+    ABSL_RETURN_IF_ERROR(HoistInvariantConcatsOutOfWhile(
+        enclosing_while, std::move(hoistable_concats), body_to_while,
+        options.max_hoist_bytes));
+  }
+
   return !replacements.empty();
 }
 
@@ -1292,11 +1604,29 @@ absl::StatusOr<bool> MergeDots(
 absl::StatusOr<bool> DotMerger::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  if (options_.max_size_to_merge <= 0) {
+    return false;
+  }
+  absl::flat_hash_map<const HloComputation*, HloInstruction*> body_to_while;
+  if (options_.hoist_invariant_concat_from_while) {
+    absl::flat_hash_map<const HloComputation*, int> comp_use_counts =
+        preprocess::ComputeComputationUseCounts(*module);
+    for (HloComputation* comp :
+         module->MakeNonfusionComputations(execution_threads)) {
+      for (HloInstruction* inst : comp->instructions()) {
+        if (inst->opcode() == HloOpcode::kWhile &&
+            preprocess::CanSafelyRebuildWhile(inst, comp_use_counts)) {
+          body_to_while[inst->while_body()] = inst;
+        }
+      }
+    }
+  }
   bool changed = false;
   for (HloComputation* comp :
        module->MakeNonfusionComputations(execution_threads)) {
-    ABSL_ASSIGN_OR_RETURN(bool changed_computation,
-                          MergeDots(comp, max_size_to_merge_, queue_id_));
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed_computation,
+        MergeDots(comp, options_, queue_id_, body_to_while));
     changed |= changed_computation;
   }
   return changed;

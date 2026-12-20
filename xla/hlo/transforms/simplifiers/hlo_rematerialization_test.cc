@@ -3669,5 +3669,129 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(HloRematerialization::RematAlgorithm::kAlwaysRemat,
                       HloRematerialization::RematAlgorithm::kPeakPriority));
 
+class ComputeCostRematerializationTest : public RematerializationTestBase {
+ protected:
+  absl::StatusOr<std::unique_ptr<HloModule>> RunComputeCostRemat(
+      absl::string_view hlo, int64_t memory_limit_bytes, int block_size_limit,
+      bool use_compute_cost) {
+    TF_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                        ParseAndReturnVerifiedModule(hlo));
+    HloMemoryScheduler scheduler(&alias_info_, [](const BufferValue& buffer) {
+      return ByteSizeOf(buffer.shape());
+    });
+    TF_RETURN_IF_ERROR(scheduler.Run(module.get()).status());
+    HloCostAnalysis cost_analysis(ByteSizeOf);
+    HloRematerialization::RematerializationModeConfig mode(
+        /*recompute=*/true, /*compress=*/false, /*host_offload=*/false);
+    HloRematerialization::Options opts(
+        cost_analysis, mode, memory_limit_bytes, block_size_limit,
+        /*block_rematerialization_factor=*/1,
+        /*min_remat_size=*/0, /*compact_shape_function=*/nullptr);
+    opts.use_compute_cost_for_recompute = use_compute_cost;
+    HloRematerialization::RematerializationSizes sizes;
+    HloRematerialization remat(std::move(opts), sizes);
+    TF_ASSIGN_OR_RETURN(bool changed, remat.Run(module.get()));
+    EXPECT_TRUE(changed);
+    return module;
+  }
+};
+
+TEST_F(ComputeCostRematerializationTest,
+       PrefersCheapPointwiseOverCustomGemmFusion) {
+  // Both `heavy_gemm` (32 KiB) and `cheap_pw` (24 KiB) are live across
+  // `peak_op` (64 KiB). Total peak = 16 (a) + 32 (b) + 32 (heavy) + 24 (cheap)
+  // + 64 (peak_op) = 168 KiB. With a 152 KiB limit, rematerializing either
+  // `heavy_gemm` (saves 32 KiB) or `cheap_pw` (saves 24 KiB) satisfies the
+  // limit. Compute-cost-aware rematerialization must choose `cheap_pw`.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule compute_cost_remat
+
+%triton_gemm (a: f32[64,64], b: f32[64,128]) -> f32[64,128] {
+  %a = f32[64,64]{1,0} parameter(0)
+  %b = f32[64,128]{1,0} parameter(1)
+  ROOT %d = f32[64,128]{1,0} dot(%a, %b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+%cheap_bcast_neg (x: f32[64,64]) -> f32[96,64] {
+  %x = f32[64,64]{1,0} parameter(0)
+  %s = f32[32,64]{1,0} slice(%x), slice={[0:32], [0:64]}
+  %c = f32[96,64]{1,0} concatenate(%x, %s), dimensions={0}
+  ROOT %n = f32[96,64]{1,0} negate(%c)
+}
+
+ENTRY %entry {
+  %a = f32[64,64]{1,0} parameter(0)
+  %b = f32[64,128]{1,0} parameter(1)
+  %heavy_gemm = f32[64,128]{1,0} fusion(%a, %b), kind=kCustom, calls=%triton_gemm
+  %cheap_pw = f32[96,64]{1,0} fusion(%a), kind=kLoop, calls=%cheap_bcast_neg
+  %fwd_use = f32[] custom-call(%heavy_gemm, %cheap_pw), custom_call_target="FwdUse"
+  %peak_op = f32[128,128]{1,0} custom-call(%fwd_use), custom_call_target="Peak"
+  %peak_summary = f32[] custom-call(%peak_op), custom_call_target="Summary"
+  ROOT %sink = f32[] custom-call(%peak_summary, %heavy_gemm, %cheap_pw), custom_call_target="Sink"
+}
+)hlo";
+
+  // With compute-cost weighting: `cheap_pw` is rematerialized, `heavy_gemm` is NOT.
+  ASSERT_OK_AND_ASSIGN(
+      auto weighted_mod,
+      RunComputeCostRemat(kHlo, /*memory_limit_bytes=*/104 * 1024,
+                          /*block_size_limit=*/4, /*use_compute_cost=*/true));
+  const HloInstruction* w_sink =
+      weighted_mod->entry_computation()->root_instruction();
+  EXPECT_EQ(w_sink->operand(1)->name(), "heavy_gemm");
+  EXPECT_EQ(w_sink->operand(2)->name(), "cheap_pw.remat");
+
+  // Without compute-cost weighting: `heavy_gemm` (larger) is rematerialized first.
+  ASSERT_OK_AND_ASSIGN(
+      auto unweighted_mod,
+      RunComputeCostRemat(kHlo, /*memory_limit_bytes=*/104 * 1024,
+                          /*block_size_limit=*/4, /*use_compute_cost=*/false));
+  const HloInstruction* u_sink =
+      unweighted_mod->entry_computation()->root_instruction();
+  EXPECT_EQ(u_sink->operand(1)->name(), "heavy_gemm.remat");
+}
+
+TEST_F(ComputeCostRematerializationTest,
+       RematerializesMultiOpCheapChainOverHeavyDot) {
+  // `cheap_step1` (bf16[128,64] -> f32[128,64], 32 KiB) feeds `cheap_step2`
+  // (f32[128,64], 32 KiB) which is live across `peak_op`. Rematerializing
+  // `cheap_step2` alone frees 0 bytes because `cheap_step1` stays live, whereas
+  // rematerializing the 2-op block `[cheap_step1, cheap_step2]` (weight 1+2=3)
+  // frees 32 KiB without touching `heavy_gemm` (32 KiB, weight 256).
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule multi_op_cheap_chain
+
+%triton_gemm (a: f32[64,64], b: f32[64,128]) -> f32[64,128] {
+  %a = f32[64,64]{1,0} parameter(0)
+  %b = f32[64,128]{1,0} parameter(1)
+  ROOT %d = f32[64,128]{1,0} dot(%a, %b), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY %entry {
+  %a = f32[64,64]{1,0} parameter(0)
+  %b = f32[64,128]{1,0} parameter(1)
+  %x_bf16 = bf16[128,64]{1,0} parameter(2)
+  %heavy_gemm = f32[64,128]{1,0} fusion(%a, %b), kind=kCustom, calls=%triton_gemm
+  %cheap_step1 = f32[128,64]{1,0} convert(%x_bf16)
+  %cheap_step2 = f32[128,64]{1,0} negate(%cheap_step1)
+  %fwd_use = f32[] custom-call(%heavy_gemm, %cheap_step2), custom_call_target="FwdUse"
+  %peak_op = f32[128,128]{1,0} custom-call(%fwd_use), custom_call_target="Peak"
+  %peak_summary = f32[] custom-call(%peak_op), custom_call_target="Summary"
+  ROOT %sink = f32[] custom-call(%peak_summary, %heavy_gemm, %cheap_step2), custom_call_target="Sink"
+}
+)hlo";
+
+  // Non-parameter live peak at peak_op: heavy_gemm(32K) + cheap_step2(32K) +
+  // peak_op(64K) = 128K. Limit = 104K requires freeing >= 24K.
+  ASSERT_OK_AND_ASSIGN(
+      auto weighted_mod,
+      RunComputeCostRemat(kHlo, /*memory_limit_bytes=*/104 * 1024,
+                          /*block_size_limit=*/4, /*use_compute_cost=*/true));
+  const HloInstruction* w_sink =
+      weighted_mod->entry_computation()->root_instruction();
+  EXPECT_EQ(w_sink->operand(1)->name(), "heavy_gemm");
+  EXPECT_EQ(w_sink->operand(2)->name(), "cheap_step2.remat");
+}
+
 }  // namespace
 }  // namespace xla

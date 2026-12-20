@@ -5280,4 +5280,72 @@ ENTRY main {
   }
 }
 
+TEST_F(BFloat16PropagationTest, PreservesF32MinusBF16ResidualSplit) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule residual_split
+    ENTRY main {
+      mask = bf16[4,4] parameter(0)
+      x = f32[4,4] parameter(1)
+      hi = bf16[4,4] convert(x)
+      hi_f32 = f32[4,4] convert(hi)
+      rest = f32[4,4] subtract(x, hi_f32)
+      mid = bf16[4,4] convert(rest)
+      mid_f32 = f32[4,4] convert(mid)
+      lo_f32 = f32[4,4] subtract(rest, mid_f32)
+      lo = bf16[4,4] convert(lo_f32)
+      d0 = f32[4,4] dot(mask, hi), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      d1 = f32[4,4] dot(mask, mid), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      d2 = f32[4,4] dot(mask, lo), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      sum0 = f32[4,4] add(d0, d1)
+      ROOT sum1 = f32[4,4] add(sum0, d2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+
+  // Even when the backend supports native BF16 subtract (e.g., Hopper+),
+  // BFloat16Propagation must not narrow `rest = x - f32(bf16(x))` to BF16.
+  class SubtractBf16Support : public TestBFloat16Support {
+   public:
+    bool SupportsLowPrecisionOperand(const HloInstruction& hlo,
+                                     int64_t operand_index) const override {
+      if (hlo.opcode() == HloOpcode::kSubtract) {
+        return true;
+      }
+      return TestBFloat16Support::SupportsLowPrecisionOperand(hlo,
+                                                              operand_index);
+    }
+    bool SupportsLowPrecisionOutput(const HloInstruction& hlo) const override {
+      if (hlo.opcode() == HloOpcode::kSubtract) {
+        return true;
+      }
+      return TestBFloat16Support::SupportsLowPrecisionOutput(hlo);
+    }
+  };
+
+  SubtractBf16Support bf16_support;
+  bf16_support.SetSupportsMixedPrecisions(HloOpcode::kSubtract, false);
+  EXPECT_FALSE(PropagatePrecision(module.get(), &bf16_support));
+  const HloInstruction* rest = FindInstruction(module.get(), "rest");
+  ASSERT_NE(rest, nullptr);
+  EXPECT_EQ(rest->shape().element_type(), F32);
+  const HloInstruction* lo_f32 = FindInstruction(module.get(), "lo_f32");
+  ASSERT_NE(lo_f32, nullptr);
+  EXPECT_EQ(lo_f32->shape().element_type(), F32);
+
+  // Even when mixed-precision subtract is supported, the residual inputs
+  // (x, hi_f32, rest, mid_f32) must remain F32 so residuals never cancel to 0.
+  bf16_support.SetSupportsMixedPrecisions(HloOpcode::kSubtract, true);
+  EXPECT_TRUE(PropagatePrecision(module.get(), &bf16_support));
+  rest = FindInstruction(module.get(), "rest");
+  ASSERT_NE(rest, nullptr);
+  EXPECT_EQ(rest->shape().element_type(), F32);
+  EXPECT_EQ(rest->operand(0)->shape().element_type(), F32);
+  EXPECT_EQ(rest->operand(1)->shape().element_type(), F32);
+  lo_f32 = FindInstruction(module.get(), "lo_f32");
+  ASSERT_NE(lo_f32, nullptr);
+  EXPECT_EQ(lo_f32->operand(0)->shape().element_type(), F32);
+  EXPECT_EQ(lo_f32->operand(1)->shape().element_type(), F32);
+}
+
 }  // namespace xla

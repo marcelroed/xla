@@ -46,6 +46,14 @@ struct PreoptCleanupOptions {
 
   // Maximum byte size of a single hoisted loop-invariant tensor.
   int64_t max_hoist_bytes = 4 * 1024 * 1024;
+
+  // Maximum byte size for hoisting a loop-invariant strictly narrowing cast
+  // (e.g., f32 -> bf16 weight cast) of a passthrough while tuple slot.
+  int64_t max_narrowing_cast_hoist_bytes = 32 * 1024 * 1024;
+
+  // Prune dead / unused while-loop tuple slots (including passthrough slots
+  // made dead after hoisting invariant weight casts).
+  bool prune_unused_while_slots = true;
 };
 
 struct PreoptCleanupReport {
@@ -54,6 +62,8 @@ struct PreoptCleanupReport {
   int64_t duplicate_pure_calls = 0;
   int64_t hoistable_while_invariants = 0;
   int64_t hoistable_while_invariant_bytes = 0;
+  int64_t unused_while_slots = 0;
+  int64_t unused_while_slot_bytes = 0;
 };
 
 // Read-only analysis reporting pre-opt HLO cleanup opportunities in `module`.
