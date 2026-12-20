@@ -20,7 +20,9 @@ limitations under the License.
 
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
+#include "absl/status/statusor.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "xla/codegen/kernel_source.h"
@@ -57,6 +59,24 @@ class TritonKernelSource final : public KernelSource {
     error_ctx_provider_ = std::move(provider);
   }
 
+  // Generates the module of the same kernel with smaller tiles for its loops.
+  // Each call returns smaller tiles than the one before, and an error once
+  // there are none.
+  using SmallerTilesProvider = absl::AnyInvocable<
+      absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>(mlir::MLIRContext&)>;
+
+  // The tiles of the loops of a kernel are held in shared memory, and how much
+  // of it a kernel needs is only known once it is lowered. With a provider, a
+  // kernel that does not fit is generated again with smaller tiles instead of
+  // failing the compilation.
+  void set_smaller_tiles_provider(SmallerTilesProvider provider) {
+    smaller_tiles_provider_ = std::move(provider);
+  }
+
+  SmallerTilesProvider TakeSmallerTilesProvider() {
+    return std::move(smaller_tiles_provider_);
+  }
+
   const absl::AnyInvocable<std::string() const>& error_context_provider()
       const {
     return error_ctx_provider_;
@@ -65,6 +85,7 @@ class TritonKernelSource final : public KernelSource {
  private:
   mlir::OwningOpRef<mlir::ModuleOp> module_;
   absl::AnyInvocable<std::string() const> error_ctx_provider_;
+  SmallerTilesProvider smaller_tiles_provider_;
 };
 
 }  // namespace xla::gpu

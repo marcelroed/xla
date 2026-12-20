@@ -1,0 +1,55 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-2 --rel_error_bound=1e-2 %s
+
+// The gradient of the values of an attention layer, as GemmChainFusion fuses
+// it: `P^T dO` contracts the queries, so the kernel walks over the queries and
+// each of its blocks covers a tile of keys.
+
+fusion {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,2,128,16]{3,2,1,0} parameter(1)
+  d_o = bf16[2,2,64,16]{3,2,1,0} parameter(2)
+  row_max = f32[2,2,64]{2,1,0} parameter(3)
+  row_sum = f32[2,2,64]{2,1,0} parameter(4)
+  scores_bf16 = bf16[2,2,64,128]{3,2,1,0} dot(q, k), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  scores = f32[2,2,64,128]{3,2,1,0} convert(scores_bf16)
+  row_max_b = f32[2,2,64,128]{3,2,1,0} broadcast(row_max), dimensions={0,1,2}
+  shifted = f32[2,2,64,128]{3,2,1,0} subtract(scores, row_max_b)
+  e = f32[2,2,64,128]{3,2,1,0} exponential(shifted)
+  row_sum_b = f32[2,2,64,128]{3,2,1,0} broadcast(row_sum), dimensions={0,1,2}
+  p = f32[2,2,64,128]{3,2,1,0} divide(e, row_sum_b)
+  p_bf16 = bf16[2,2,64,128]{3,2,1,0} convert(p)
+  ROOT d_v = bf16[2,2,128,16]{3,2,1,0} dot(p_bf16, d_o), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+}
+
+// CHECK:       xtile.entry_func @triton_fn(%[[Q:.*]]: memref<2x2x64x16xbf16>, %[[K:.*]]: memref<2x2x128x16xbf16>, %[[DO:.*]]: memref<2x2x64x16xbf16>, %[[MAX:.*]]: memref<2x2x64xf32>, %[[SUM:.*]]: memref<2x2x64xf32>, %[[OUT:.*]]: memref<2x2x128x16xbf16>
+
+// The 64 queries are covered by one step, so the loop is gone: a block
+// computes the 64 x 32 weights of all queries for its 32 keys, and their
+// product with the 64 x 16 cotangents of the output.
+// CHECK-DAG:   xtile.extract %[[Q]]{{.*}} [1, 1, 64, 16]
+// CHECK-DAG:   xtile.extract %[[K]]{{.*}} [1, 1, 32, 16]
+// CHECK:       tt.dot {{.*}} tensor<64x16xbf16> * tensor<16x32xbf16> -> tensor<64x32xf32>
+// CHECK:       __nv_expf
+// CHECK:       xtile.extract %[[DO]]{{.*}} [1, 1, 64, 16]
+// CHECK:       tt.dot {{.*}} tensor<32x64xbf16> * tensor<64x16xbf16> -> tensor<32x16xf32>
+// CHECK:       xtile.insert {{.*}} into %[[OUT]]{{.*}} [1, 1, 32, 16]
+
+ENTRY main {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,2,128,16]{3,2,1,0} parameter(1)
+  d_o = bf16[2,2,64,16]{3,2,1,0} parameter(2)
+  row_max = f32[2,2,64]{2,1,0} parameter(3)
+  row_sum = f32[2,2,64]{2,1,0} parameter(4)
+  ROOT _ = bf16[2,2,128,16]{3,2,1,0} fusion(q, k, d_o, row_max, row_sum),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1","32","16"]}],
+        "sequential_tile_sizes":["64","16"],
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}

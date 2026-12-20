@@ -904,5 +904,79 @@ ENTRY entry {
           ::testing::HasSubstr("Shared memory size limit exceeded")));
 }
 
+TEST_F(TritonEmitterDevicelessTest,
+       GeneratesSmallerLoopTilesIfSharedMemoryIsExceeded) {
+  // The product of attention weights and values. Each step of the loop over
+  // the keys computes a tile of the weights from the queries and the keys. The
+  // tiles of the operands of both dots are held in shared memory.
+  constexpr absl::string_view kHloText = R"(
+triton_computation {
+  q = bf16[2,256,16] parameter(0)
+  k = bf16[2,1024,16] parameter(1)
+  v = bf16[2,1024,16] parameter(2)
+  scores = bf16[2,256,1024] dot(q, k), lhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={2}
+  weights = bf16[2,256,1024] exponential(scores)
+  ROOT o = bf16[2,256,16] dot(weights, v), lhs_batch_dims={0}, lhs_contracting_dims={2}, rhs_batch_dims={0}, rhs_contracting_dims={1}
+}
+
+ENTRY entry {
+  q = bf16[2,256,16] parameter(0)
+  k = bf16[2,1024,16] parameter(1)
+  v = bf16[2,1024,16] parameter(2)
+  ROOT r = bf16[2,256,16] fusion(q, k, v),
+    kind=kCustom, calls=triton_computation,
+    backend_config={"fusion_backend_config": {
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config": {
+        "output_tiles":[{"sizes": ["1","32","16"]}],
+        "sequential_tile_sizes":["256","16"],
+        "num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const HloFusionInstruction* fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  const BlockLevelParameters block_level_parameters =
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          gpu_backend_config.fusion_backend_config()
+              .block_level_fusion_config());
+  se::DeviceDescription dev_info = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  const llvm::Triple triple(nvptx::TargetTriple());
+  const std::string data_layout = nvptx::DataLayout();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  ASSERT_OK_AND_ASSIGN(
+      TritonWrapperResult result,
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context));
+  const int64_t shared_memory_of_requested_tiles = result.shmem_bytes;
+  ASSERT_GT(shared_memory_of_requested_tiles, 0);
+
+  // On a device with less shared memory than that, the kernel is generated
+  // with smaller tiles along the keys instead of failing.
+  dev_info.set_shared_memory_per_block_optin(shared_memory_of_requested_tiles -
+                                             1);
+  ASSERT_OK_AND_ASSIGN(
+      result, TritonWrapper("test_fn", *fusion,
+                            dev_info.gpu_compute_capability(), dev_info,
+                            block_level_parameters, triple, data_layout,
+                            mlir_context));
+  EXPECT_LT(result.shmem_bytes, shared_memory_of_requested_tiles);
+
+  // The tiles of the loops cannot become arbitrarily small.
+  dev_info.set_shared_memory_per_block_optin(1);
+  EXPECT_THAT(
+      TritonWrapper("test_fn", *fusion, dev_info.gpu_compute_capability(),
+                    dev_info, block_level_parameters, triple, data_layout,
+                    mlir_context),
+      absl_testing::StatusIs(
+          absl::StatusCode::kResourceExhausted,
+          ::testing::HasSubstr("Shared memory size limit exceeded")));
+}
+
 }  // namespace
 }  // namespace xla::gpu

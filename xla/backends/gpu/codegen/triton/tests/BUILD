@@ -73,6 +73,7 @@ deviceless_tests = [
     "concat/concat_strided_slice_misaligned.hlo",
     "constraints/max_tensor_elements_violation.hlo",
     "dot/duplicate_dot_operand.hlo",
+    "gemm_chain/attention_softmax_max.hlo",
     "normalization/chained_rms_norms.hlo",
     "normalization/masked_log_softmax_two_reductions.hlo",
     "normalization/rms_norm_backward_two_reductions.hlo",

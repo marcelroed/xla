@@ -395,6 +395,45 @@ absl::StatusOr<TritonKernelSource> ParseTritonModule(
   return TritonKernelSource(std::move(triton_module));
 }
 
+namespace {
+
+// Returns a provider of the module of the kernel of `fusion` with smaller
+// tiles for its loops than `parameters` has.
+//
+// The loops of a kernel walk over the contracting dimensions of its dots, and
+// the tiles of the operands of a dot are held in shared memory. How much of it
+// a kernel needs is only known once Triton has lowered it. The passes that
+// choose the tile sizes estimate it, and a kernel that needs more than there
+// is can be generated with smaller tiles: the tiles of the result stay the
+// same, so the launch dimensions of the kernel do not change.
+TritonKernelSource::SmallerTilesProvider MakeSmallerTilesProvider(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const se::DeviceDescription& device_info, BlockLevelParameters parameters) {
+  return [fn_name = std::string(fn_name), &fusion, device_info,
+          parameters = std::move(parameters)](MLIRContext& mlir_context) mutable
+             -> absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> {
+    // The tensor cores need 16 elements along each dimension of a matrix.
+    constexpr int64_t kMinTileSize = 16;
+    const int64_t largest =
+        *absl::c_max_element(parameters.sequential_tile_sizes);
+    if (largest <= kMinTileSize) {
+      return absl::ResourceExhaustedError(
+          "The loops of the kernel cannot be tiled any smaller.");
+    }
+    for (int64_t& tile_size : parameters.sequential_tile_sizes) {
+      if (tile_size == largest) {
+        tile_size /= 2;
+      }
+    }
+    ABSL_ASSIGN_OR_RETURN(TritonKernelSource source,
+                          CreateTritonModule(fn_name, fusion, device_info,
+                                             parameters, mlir_context));
+    return std::move(source).TakeModule();
+  };
+}
+
+}  // namespace
+
 absl::StatusOr<TritonKernelSource> CreateTritonModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
@@ -490,6 +529,10 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
         fusion.fused_instructions_computation()->ToString(
             HloPrintOptions::ShortParsable()));
   });
+  if (!block_level_parameters.sequential_tile_sizes.empty()) {
+    kernel_source.set_smaller_tiles_provider(MakeSmallerTilesProvider(
+        fn_name, fusion, device_info, block_level_parameters));
+  }
   return kernel_source;
 }
 
@@ -646,11 +689,26 @@ absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(
     const llvm::Triple& target_triple, const std::string& data_layout,
     TritonKernelSource triton_source, mlir::MLIRContext& mlir_context,
     bool is_xla_fusion) {
-  ABSL_ASSIGN_OR_RETURN(
-      triton_source,
-      LowerTritonToLlvmDialect(kernel_name, hlo_module, device_info,
-                               block_level_parameters, std::move(triton_source),
-                               mlir_context, is_xla_fusion));
+  TritonKernelSource::SmallerTilesProvider smaller_tiles =
+      triton_source.TakeSmallerTilesProvider();
+  absl::StatusOr<TritonKernelSource> lowered = LowerTritonToLlvmDialect(
+      kernel_name, hlo_module, device_info, block_level_parameters,
+      std::move(triton_source), mlir_context, is_xla_fusion);
+  while (absl::IsResourceExhausted(lowered.status()) && smaller_tiles) {
+    absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> module =
+        smaller_tiles(mlir_context);
+    if (!module.ok()) {
+      break;
+    }
+    VLOG(1) << "Generating " << kernel_name
+            << " with smaller tiles for its loops: "
+            << lowered.status().message();
+    lowered = LowerTritonToLlvmDialect(
+        kernel_name, hlo_module, device_info, block_level_parameters,
+        TritonKernelSource(std::move(*module)), mlir_context, is_xla_fusion);
+  }
+  ABSL_RETURN_IF_ERROR(lowered.status());
+  triton_source = std::move(*lowered);
 
   auto llvm_context = std::make_unique<llvm::LLVMContext>();
   const se::GpuComputeCapability& gpu_cc = device_info.gpu_compute_capability();

@@ -136,6 +136,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:gpu_copy_async_wrapper",
         "//xla/backends/gpu/hlo/transforms:gpu_cost_model_stats_collection",
         "//xla/backends/gpu/hlo/transforms:dot_output_transpose_folding",
+        "//xla/backends/gpu/hlo/transforms:gemm_chain_fusion",
         "//xla/backends/gpu/hlo/transforms:gpu_transpose_folding",
         "//xla/backends/gpu/hlo/transforms:group_collectives_by_key",
         "//xla/backends/gpu/hlo/transforms:layout_assignment",
