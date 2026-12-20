@@ -206,6 +206,63 @@ const RawDusCase kRawDusCases[] = {
   dus = bf16[4,8] dynamic-update-slice(acc, update_tile, z, two_it))"),
 };
 
+TEST_F(DusAccumulatorZeroInitEliminationTest, RejectsObservablePartialTape) {
+  const RawDusCase scan("PartialRead", false, 0);
+  for (const std::string& hlo :
+       {absl::StrReplaceAll(
+            MakeRawDusHlo(scan),
+            {{"ROOT lt = pred[] compare(it, limit), direction=LT",
+              R"hlo(lt = pred[] compare(it, limit), direction=LT
+  tape = bf16[4,8] get-tuple-element(p), index=1
+  part = bf16[1,1] slice(tape), slice={[3:4], [0:1]}
+  scalar = bf16[] reshape(part)
+  ok = pred[] compare(scalar, scalar), direction=EQ
+  ROOT both = pred[] and(ok, lt))hlo"}}),
+        absl::StrReplaceAll(
+            MakeRawDusHlo(scan),
+            {{"ROOT r = bf16[4,8] get-tuple-element(w), index=1",
+              "ROOT r = ((s32[], bf16[4,8]), (s32[], bf16[4,8])) tuple(init, "
+              "w)"}}),
+        MakeRawDusHlo(scan.WithBodyDus(R"hlo(  z = s32[] constant(0)
+  partial = bf16[4,8] dynamic-update-slice(acc, update, it, z)
+  dus = bf16[4,8] negate(partial))hlo")),
+        MakeRawDusHlo(scan.WithBodyDus(R"hlo(  z = s32[] constant(0)
+  last = s32[] constant(3)
+  is_first = pred[] compare(it, z), direction=EQ
+  idx = s32[] select(is_first, z, last)
+  dus = bf16[4,8] dynamic-update-slice(acc, update, idx, z))hlo"))}) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    EnableFlag(module.get());
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         DusAccumulatorZeroInitElimination().Run(module.get()));
+    EXPECT_FALSE(changed);
+    EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
+  }
+}
+
+TEST_F(DusAccumulatorZeroInitEliminationTest, SharedBroadcastAndOptOut) {
+  const RawDusCase scan("SharedBroadcast", true, 1);
+  std::string hlo = absl::StrReplaceAll(
+      MakeRawDusHlo(scan), {{"ROOT r = bf16[4,8] get-tuple-element(w), index=1",
+                             R"hlo(r = bf16[4,8] get-tuple-element(w), index=1
+  ROOT pair = (bf16[4,8], bf16[4,8]) tuple(r, zero_init))hlo"}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  EnableFlag(module.get(), false);
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_FALSE(changed);
+  EnableFlag(module.get());
+  ASSERT_OK_AND_ASSIGN(changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_TRUE(changed);
+  EXPECT_EQ(CountAllocateBuffers(module.get()), 1);
+  EXPECT_EQ(
+      module->entry_computation()->root_instruction()->operand(1)->opcode(),
+      HloOpcode::kBroadcast);
+  ASSERT_OK(module->Verify());
+}
+
 class DusRawDusParam : public DusAccumulatorZeroInitEliminationTest,
                        public ::testing::WithParamInterface<RawDusCase> {};
 

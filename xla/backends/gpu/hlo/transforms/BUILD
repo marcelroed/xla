@@ -411,6 +411,7 @@ cc_library(
     srcs = ["dus_accumulator_zero_init_elimination.cc"],
     hdrs = ["dus_accumulator_zero_init_elimination.h"],
     deps = [
+        "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
@@ -418,9 +419,6 @@ cc_library(
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/utils:hlo_query",
-        "//xla/service:constant_value",
-        "//xla/service:value_range",
-        "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
