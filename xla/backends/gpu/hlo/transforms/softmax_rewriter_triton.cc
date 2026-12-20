@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/softmax_rewriter_triton.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -33,6 +34,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
@@ -42,6 +44,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
@@ -56,6 +59,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
@@ -678,6 +682,642 @@ DiamondMatchingDecision MatchesTritonCompatibleClosedReductionDiamondImpl(
   return producer;
 }
 
+// A row reduction region generalizes the normalization diamond: it holds any
+// number of reductions of the rows of a tensor together with the elementwise
+// instructions that produce the rows, that combine the reduced values, and
+// that use the reduced values on the rows again. Examples are the forward and
+// backward passes of RMSNorm, which reuse the reciprocal norm several times,
+// and a masked log-softmax, which needs the maximum and the sum of each row.
+//
+// Triton computes such a region for one row at a time, so every operand is
+// read once however many reductions there are. The native emitters need one
+// kernel per reduction and one for the instructions after it.
+//
+// The fusion of a region writes its result to memory, and it does not take
+// part in the multi-output fusion of the native emitters. A region therefore
+// replaces exactly the kernels of its instructions if no user of its root can
+// be fused. If the only user of the root can be fused, the native emitters
+// keep the result in registers; it then is the root of a region if writing it
+// and reading it back moves fewer bytes than the reduction kernels read that
+// the region replaces. Other results are not the root of a region.
+//
+// The role of an instruction follows from its shape: the rows have the shape
+// of the root, and the reductions are along the minor dimension. All shapes
+// have the default layout, so that a row is contiguous in every operand.
+enum class RegionRole {
+  kRow,                 // Elementwise, has the shape of the rows.
+  kReduced,             // Elementwise, has the shape of the reduced rows.
+  kReductionBroadcast,  // Expands a reduced value along the rows.
+  kOperandBroadcast,    // Any other broadcast, its operand is an operand.
+  kReduce,
+  kConstant,  // Scalar constant, possibly converted.
+};
+
+struct RowReductionRegion {
+  HloInstruction* root = nullptr;
+  absl::flat_hash_map<const HloInstruction*, RegionRole> roles;
+};
+
+// Bounds the time to match, to tile and to compile one region.
+constexpr int64_t kMaxRegionSize = 128;
+
+// Returns whether the fusion passes could fuse `instr` with its producer, so
+// that the result of the producer is not written to memory.
+bool IsFusibleConsumer(const HloInstruction& instr) {
+  if (!instr.IsFusible()) {
+    return false;
+  }
+  if (instr.IsElementwise()) {
+    return true;
+  }
+  switch (instr.opcode()) {
+    case HloOpcode::kFusion:
+      return instr.fusion_kind() != HloInstruction::FusionKind::kCustom ||
+             IsGenericTritonFusion(instr);
+    case HloOpcode::kBitcast:
+    case HloOpcode::kBroadcast:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kCopy:
+    case HloOpcode::kDynamicSlice:
+    case HloOpcode::kDynamicUpdateSlice:
+    case HloOpcode::kGather:
+    case HloOpcode::kPad:
+    case HloOpcode::kReduce:
+    case HloOpcode::kReduceWindow:
+    case HloOpcode::kReshape:
+    case HloOpcode::kReverse:
+    case HloOpcode::kScatter:
+    case HloOpcode::kSlice:
+    case HloOpcode::kTranspose:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// How the fusion passes treat the result of an instruction.
+enum class ResultUse {
+  // No user can be fused with the instruction, e.g. the users are GEMMs,
+  // tuples or loops. The result is written to memory, and no kernel shares the
+  // computation of the instruction with another one.
+  kWrittenToMemory,
+  // The only user can be fused with the instruction, which then keeps the
+  // result in registers.
+  kFusedIntoSingleUser,
+  // Several users, and some of them can be fused with the instruction. The
+  // fusion passes may duplicate the instruction, or compute it together with
+  // some of the users in a multi-output fusion.
+  kShared,
+};
+
+// Bitcasts are fused into their users first, so they do not count as users
+// themselves.
+ResultUse ClassifyResultUse(const HloInstruction* instr) {
+  if (instr == instr->parent()->root_instruction()) {
+    return ResultUse::kWrittenToMemory;
+  }
+  int64_t num_fusible_users = 0;
+  int64_t num_other_users = 0;
+  absl::flat_hash_set<const HloInstruction*> visited = {instr};
+  std::vector<const HloInstruction*> worklist = {instr};
+  while (!worklist.empty()) {
+    const HloInstruction* current = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : current->users()) {
+      if (user->opcode() == HloOpcode::kBitcast &&
+          user != user->parent()->root_instruction()) {
+        if (visited.insert(user).second) {
+          worklist.push_back(user);
+        }
+      } else if (IsFusibleConsumer(*user)) {
+        ++num_fusible_users;
+      } else {
+        ++num_other_users;
+      }
+    }
+  }
+  if (num_fusible_users == 0) {
+    return ResultUse::kWrittenToMemory;
+  }
+  return num_fusible_users == 1 && num_other_users == 0
+             ? ResultUse::kFusedIntoSingleUser
+             : ResultUse::kShared;
+}
+
+bool IsScalarConstant(const HloInstruction* instr) {
+  return instr->opcode() == HloOpcode::kConstant &&
+         ShapeUtil::IsScalar(instr->shape());
+}
+
+class RowReductionRegionMatcher {
+ public:
+  RowReductionRegionMatcher(HloInstruction* root,
+                            const se::GpuComputeCapability& cc)
+      : root_(root), cc_(cc) {}
+
+  std::optional<RowReductionRegion> Match() {
+    const Shape& row_shape = root_->shape();
+    if (!root_->IsElementwise() || root_->operand_count() == 0 ||
+        !row_shape.IsArray() || row_shape.is_unbounded_dynamic() ||
+        row_shape.dimensions().size() < 2 || !row_shape.has_layout() ||
+        !IsTritonSupportedInstructionForFusion(*root_, cc_)) {
+      return std::nullopt;
+    }
+    const ResultUse result_use = ClassifyResultUse(root_);
+    if (result_use == ResultUse::kShared ||
+        !LayoutUtil::IsMonotonicWithDim0Major(row_shape.layout())) {
+      return std::nullopt;
+    }
+    reduced_dimension_ = row_shape.dimensions().size() - 1;
+    if (row_shape.dimensions(reduced_dimension_) <= 1) {
+      return std::nullopt;
+    }
+    row_dimensions_.assign(row_shape.dimensions().begin(),
+                           row_shape.dimensions().end());
+    reduced_dimensions_ = row_dimensions_;
+    reduced_dimensions_.erase(reduced_dimensions_.begin() + reduced_dimension_);
+
+    RowReductionRegion region;
+    region.root = root_;
+    absl::flat_hash_set<const HloInstruction*> excluded;
+    while (true) {
+      if (!Collect(excluded, region.roles)) {
+        return std::nullopt;
+      }
+      if (!ExcludeEscapingRows(region.roles, excluded) &&
+          !ExcludeCostlyDuplicates(region.roles, excluded)) {
+        break;
+      }
+    }
+    const bool has_reduction =
+        absl::c_any_of(region.roles, [](const auto& instr_and_role) {
+          return instr_and_role.second == RegionRole::kReduce;
+        });
+    if (!has_reduction) {
+      return std::nullopt;
+    }
+    for (const HloInstruction* operand : Operands(root_, region.roles, {})) {
+      if (!HasDefaultLayout(operand->shape()) || SplitsNativeFusion(operand)) {
+        return std::nullopt;
+      }
+    }
+    if (result_use == ResultUse::kFusedIntoSingleUser &&
+        BytesReadByReplacedReductions(region.roles) <=
+            2 * ShapeUtil::ByteSizeOfElements(row_shape)) {
+      return std::nullopt;
+    }
+    return region;
+  }
+
+ private:
+  using Roles = absl::flat_hash_map<const HloInstruction*, RegionRole>;
+
+  static bool HasDefaultLayout(const Shape& shape) {
+    return shape.IsArray() && !shape.is_unbounded_dynamic() &&
+           shape.has_layout() &&
+           LayoutUtil::IsMonotonicWithDim0Major(shape.layout());
+  }
+
+  bool HasDimensions(const HloInstruction* instr,
+                     absl::Span<const int64_t> dimensions) const {
+    return HasDefaultLayout(instr->shape()) &&
+           absl::MakeConstSpan(instr->shape().dimensions()) == dimensions;
+  }
+
+  // An elementwise operand of the region is an instruction that Triton cannot
+  // generate. The native emitters would have fused it with the instructions of
+  // the region, so that its result stays in registers. As an operand of a
+  // Triton fusion it is written to memory and read back.
+  bool SplitsNativeFusion(const HloInstruction* instr) const {
+    return instr->IsElementwise() && instr->operand_count() > 0 &&
+           !IsTritonSupportedInstructionForFusion(*instr, cc_);
+  }
+
+  bool IsReductionBroadcast(const HloInstruction* broadcast) const {
+    if (!HasDimensions(broadcast, row_dimensions_) ||
+        !HasDimensions(broadcast->operand(0), reduced_dimensions_) ||
+        broadcast->dimensions().size() != reduced_dimensions_.size()) {
+      return false;
+    }
+    for (int64_t i = 0; i < broadcast->dimensions().size(); ++i) {
+      if (broadcast->dimensions(i) != (i < reduced_dimension_ ? i : i + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Returns the role that `instr` has in the region if it is part of it.
+  std::optional<RegionRole> Classify(const HloInstruction* instr) const {
+    if (instr->HasSideEffect() || instr->HasControlDependencies()) {
+      return std::nullopt;
+    }
+    if (instr->opcode() == HloOpcode::kBroadcast) {
+      if (!IsTritonSupportedInstructionForFusion(*instr, cc_)) {
+        return std::nullopt;
+      }
+      if (IsReductionBroadcast(instr)) {
+        return RegionRole::kReductionBroadcast;
+      }
+      if (HasDimensions(instr, row_dimensions_) ||
+          HasDimensions(instr, reduced_dimensions_)) {
+        return RegionRole::kOperandBroadcast;
+      }
+      return std::nullopt;
+    }
+    if (instr->opcode() == HloOpcode::kReduce) {
+      if (instr->operand_count() != 2 ||
+          !HasDimensions(instr, reduced_dimensions_) ||
+          !HasDimensions(instr->operand(0), row_dimensions_) ||
+          !ShouldFuseReduction(*instr, cc_) ||
+          instr->dimensions(0) != reduced_dimension_) {
+        return std::nullopt;
+      }
+      return RegionRole::kReduce;
+    }
+    if (!instr->IsElementwise() || instr->operand_count() == 0 ||
+        !IsTritonSupportedInstructionForFusion(*instr, cc_)) {
+      return std::nullopt;
+    }
+    if (HasDimensions(instr, row_dimensions_)) {
+      return RegionRole::kRow;
+    }
+    if (HasDimensions(instr, reduced_dimensions_)) {
+      return RegionRole::kReduced;
+    }
+    return std::nullopt;
+  }
+
+  // Collects the instructions that the root reaches through instructions of
+  // the region, without `excluded`. Returns false if the region is too large.
+  bool Collect(const absl::flat_hash_set<const HloInstruction*>& excluded,
+               Roles& roles) const {
+    roles.clear();
+    roles[root_] = RegionRole::kRow;
+    std::vector<const HloInstruction*> worklist = {root_};
+    auto add = [&](const HloInstruction* instr, RegionRole role) {
+      if (roles.emplace(instr, role).second) {
+        worklist.push_back(instr);
+      }
+    };
+    auto add_constant = [&](const HloInstruction* instr) {
+      if (excluded.contains(instr) ||
+          !IsTritonSupportedInstructionForFusion(*instr, cc_)) {
+        return;
+      }
+      if (IsScalarConstant(instr)) {
+        add(instr, RegionRole::kConstant);
+      } else if (instr->opcode() == HloOpcode::kConvert &&
+                 IsScalarConstant(instr->operand(0))) {
+        add(instr, RegionRole::kConstant);
+      }
+    };
+    while (!worklist.empty()) {
+      const HloInstruction* instr = worklist.back();
+      worklist.pop_back();
+      switch (roles.at(instr)) {
+        case RegionRole::kConstant:
+          if (instr->opcode() == HloOpcode::kConvert) {
+            add_constant(instr->operand(0));
+          }
+          break;
+        case RegionRole::kOperandBroadcast:
+          add_constant(instr->operand(0));
+          break;
+        case RegionRole::kReduce:
+          add_constant(instr->operand(1));
+          [[fallthrough]];
+        case RegionRole::kRow:
+        case RegionRole::kReduced:
+        case RegionRole::kReductionBroadcast:
+          for (int64_t i = 0; i < instr->operand_count(); ++i) {
+            const HloInstruction* operand = instr->operand(i);
+            if (roles.at(instr) == RegionRole::kReduce && i > 0) {
+              break;
+            }
+            if (excluded.contains(operand)) {
+              continue;
+            }
+            if (std::optional<RegionRole> role = Classify(operand)) {
+              add(operand, *role);
+            }
+          }
+          break;
+      }
+      if (roles.size() > kMaxRegionSize) {
+        return false;
+      }
+    }
+    // The identity of a reduction has to be part of the fusion.
+    for (const auto& [instr, role] : roles) {
+      if (role == RegionRole::kReduce && !roles.contains(instr->operand(1))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool IsUsedOutside(const HloInstruction* instr, const Roles& roles) {
+    return instr == instr->parent()->root_instruction() ||
+           absl::c_any_of(instr->users(), [&](const HloInstruction* user) {
+             return !roles.contains(user);
+           });
+  }
+
+  // The fusion has one result, so instructions on the rows that have another
+  // user become operands of the region. Returns whether there were any.
+  bool ExcludeEscapingRows(
+      const Roles& roles,
+      absl::flat_hash_set<const HloInstruction*>& excluded) const {
+    bool changed = false;
+    for (const auto& [instr, role] : roles) {
+      if (role == RegionRole::kRow && instr != root_ &&
+          IsUsedOutside(instr, roles)) {
+        changed |= excluded.insert(instr).second;
+      }
+    }
+    return changed;
+  }
+
+  // Returns the operands of the region that `from` reaches without going
+  // through `stops`.
+  absl::flat_hash_set<const HloInstruction*> Operands(
+      const HloInstruction* from, const Roles& roles,
+      const absl::flat_hash_set<const HloInstruction*>& stops) const {
+    absl::flat_hash_set<const HloInstruction*> operands;
+    absl::flat_hash_set<const HloInstruction*> visited = {from};
+    std::vector<const HloInstruction*> worklist = {from};
+    while (!worklist.empty()) {
+      const HloInstruction* instr = worklist.back();
+      worklist.pop_back();
+      for (const HloInstruction* operand : instr->operands()) {
+        if (!roles.contains(operand)) {
+          operands.insert(operand);
+        } else if (!stops.contains(operand) && visited.insert(operand).second) {
+          worklist.push_back(operand);
+        }
+      }
+    }
+    return operands;
+  }
+
+  // Returns the number of bytes that the native reduction kernels read which
+  // are not needed once the region is fused.
+  //
+  // Each reduction of the region is a kernel that reads the operands of the
+  // region it depends on. Reductions that do not depend on each other can
+  // share a kernel, so every operand counts once per level of dependent
+  // reductions. A reduction whose result is used outside of the region is
+  // still needed there.
+  int64_t BytesReadByReplacedReductions(const Roles& roles) const {
+    absl::flat_hash_map<const HloInstruction*, int64_t> levels;
+    std::function<int64_t(const HloInstruction*)> level_of =
+        [&](const HloInstruction* instr) -> int64_t {
+      if (auto it = levels.find(instr); it != levels.end()) {
+        return it->second;
+      }
+      int64_t level = 0;
+      for (const HloInstruction* operand : instr->operands()) {
+        if (roles.contains(operand)) {
+          level = std::max(level, level_of(operand));
+        }
+      }
+      if (roles.at(instr) == RegionRole::kReduce) {
+        ++level;
+      }
+      levels[instr] = level;
+      return level;
+    };
+    // The values on the way from a reduction to the rows.
+    auto is_reduced_value = [&](const HloInstruction* instr) {
+      auto it = roles.find(instr);
+      return it != roles.end() &&
+             (it->second == RegionRole::kReduce ||
+              it->second == RegionRole::kReduced ||
+              it->second == RegionRole::kReductionBroadcast);
+    };
+    auto is_needed_outside = [&](const HloInstruction* reduce) {
+      absl::flat_hash_set<const HloInstruction*> visited = {reduce};
+      std::vector<const HloInstruction*> worklist = {reduce};
+      while (!worklist.empty()) {
+        const HloInstruction* instr = worklist.back();
+        worklist.pop_back();
+        if (IsUsedOutside(instr, roles)) {
+          return true;
+        }
+        for (const HloInstruction* user : instr->users()) {
+          if (is_reduced_value(user) && visited.insert(user).second) {
+            worklist.push_back(user);
+          }
+        }
+      }
+      return false;
+    };
+    absl::flat_hash_map<int64_t, absl::flat_hash_set<const HloInstruction*>>
+        operands_per_level;
+    for (const auto& [instr, role] : roles) {
+      if (role == RegionRole::kReduce && !is_needed_outside(instr)) {
+        operands_per_level[level_of(instr)].merge(Operands(instr, roles, {}));
+      }
+    }
+    int64_t bytes = 0;
+    for (const auto& [level, operands] : operands_per_level) {
+      for (const HloInstruction* operand : operands) {
+        if (operand->shape().IsArray()) {
+          bytes += ShapeUtil::ByteSizeOfElements(operand->shape());
+        }
+      }
+    }
+    return bytes;
+  }
+
+  // Reduced values that have a user outside of the region stay outside as
+  // well, so the region computes them a second time. That is free if the
+  // region reads the rows they are computed from anyway. Otherwise it is
+  // cheaper to read the reduced value, which then becomes an operand of the
+  // region. Returns whether there was such a value.
+  bool ExcludeCostlyDuplicates(
+      const Roles& roles,
+      absl::flat_hash_set<const HloInstruction*>& excluded) const {
+    absl::flat_hash_set<const HloInstruction*> duplicates;
+    for (const auto& [instr, role] : roles) {
+      if ((role == RegionRole::kReduced || role == RegionRole::kReduce ||
+           role == RegionRole::kReductionBroadcast) &&
+          IsUsedOutside(instr, roles)) {
+        duplicates.insert(instr);
+      }
+    }
+    if (duplicates.empty()) {
+      return false;
+    }
+    const absl::flat_hash_set<const HloInstruction*> read_anyway =
+        Operands(root_, roles, duplicates);
+    const int64_t reduced_elements = Product(reduced_dimensions_);
+    bool changed = false;
+    for (const HloInstruction* duplicate : duplicates) {
+      for (const HloInstruction* operand : Operands(duplicate, roles, {})) {
+        const bool is_small =
+            operand->shape().IsArray() &&
+            !operand->shape().is_unbounded_dynamic() &&
+            ShapeUtil::ElementsIn(operand->shape()) <= reduced_elements;
+        if (!is_small && !read_anyway.contains(operand)) {
+          changed |= excluded.insert(duplicate).second;
+          break;
+        }
+      }
+    }
+    return changed;
+  }
+
+  HloInstruction* root_;
+  const se::GpuComputeCapability& cc_;
+  int64_t reduced_dimension_ = 0;
+  std::vector<int64_t> row_dimensions_;
+  std::vector<int64_t> reduced_dimensions_;
+};
+
+// Creates a fusion for the instructions of `region`. Every other instruction
+// that they use becomes an operand. As for diamonds, the fusion is added to
+// the computation but does not replace the root yet.
+absl::StatusOr<HloFusionInstruction*> MakeFusionForRegion(
+    const RowReductionRegion& region) {
+  HloInstruction* root = region.root;
+  HloComputation::Builder builder("triton_row_reduction_computation");
+  absl::flat_hash_map<const HloInstruction*, HloInstruction*> old_to_new;
+  std::vector<HloInstruction*> operands;
+
+  std::function<HloInstruction*(HloInstruction*)> clone =
+      [&](HloInstruction* instr) -> HloInstruction* {
+    if (auto it = old_to_new.find(instr); it != old_to_new.end()) {
+      return it->second;
+    }
+    HloInstruction* result;
+    if (!region.roles.contains(instr)) {
+      result = builder.AddInstruction(HloInstruction::CreateParameter(
+          operands.size(), instr->shape(),
+          absl::StrCat("parameter_", operands.size())));
+      operands.push_back(instr);
+    } else {
+      std::vector<HloInstruction*> new_operands;
+      new_operands.reserve(instr->operand_count());
+      for (HloInstruction* operand : instr->mutable_operands()) {
+        new_operands.push_back(clone(operand));
+      }
+      result = builder.AddInstruction(
+          instr->CloneWithNewOperands(instr->shape(), new_operands));
+    }
+    old_to_new[instr] = result;
+    return result;
+  };
+  clone(root);
+
+  HloComputation* computation =
+      root->GetModule()->AddComputationAndUnifyNamesAndIds(builder.Build(),
+                                                           /*is_entry=*/false);
+  HloInstruction* fusion =
+      root->parent()->AddInstruction(HloInstruction::CreateFusion(
+          root->shape(), HloInstruction::FusionKind::kCustom, operands,
+          computation));
+  fusion->GetModule()->SetAndUniquifyInstrName(fusion, "triton_row_reduction");
+  ABSL_ASSIGN_OR_RETURN(auto gpu_config,
+                        fusion->backend_config<GpuBackendConfig>());
+  gpu_config.mutable_fusion_backend_config()->set_kind(kTritonFusionKind);
+  ABSL_RETURN_IF_ERROR(fusion->set_backend_config(gpu_config));
+  return xla::Cast<HloFusionInstruction>(fusion);
+}
+
+// Finds the row reduction regions of `computation`. Regions are found from
+// the users towards the operands, so that each region is as large as possible.
+std::vector<RowReductionRegion> FindRowReductionRegions(
+    HloComputation* computation, const se::GpuComputeCapability& cc) {
+  std::vector<RowReductionRegion> regions;
+  std::vector<HloInstruction*> post_order =
+      computation->MakeInstructionPostOrder();
+  if (absl::c_none_of(post_order, HloPredicateIsOp<HloOpcode::kReduce>)) {
+    return regions;
+  }
+  // Instructions of a region must not become the root of another one: a root
+  // is replaced by its fusion.
+  absl::flat_hash_set<const HloInstruction*> in_region;
+  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    HloInstruction* instr = *it;
+    if (in_region.contains(instr)) {
+      continue;
+    }
+    std::optional<RowReductionRegion> region =
+        RowReductionRegionMatcher(instr, cc).Match();
+    if (!region.has_value()) {
+      continue;
+    }
+    for (const auto& [member, role] : region->roles) {
+      in_region.insert(member);
+    }
+    regions.push_back(std::move(*region));
+  }
+  return regions;
+}
+
+// The decision for a region only depends on what the region computes, so
+// repeated layers and unrolled steps share it.
+struct RegionDecisionCache {
+  // Holds the backend config of the fusion if the region should be fused.
+  absl::flat_hash_map<std::string, std::optional<GpuBackendConfig>> decisions;
+};
+
+absl::StatusOr<bool> MaybeFuseRegion(
+    const RowReductionRegion& region,
+    GpuPerformanceModelWithIndexingAnalysis& indexing_performance_model,
+    const se::DeviceDescription& device_info,
+    const HloCostAnalysis::ShapeSizeFunction& shape_size,
+    const GpuAliasInfo* alias_info, MLIRContext* mlir_context,
+    bool use_cost_model_to_evaluate_fusions,
+    tsl::thread::ThreadPool* thread_pool, RegionDecisionCache& cache) {
+  ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * fusion,
+                        MakeFusionForRegion(region));
+  HloInstruction* root = region.root;
+  HloComputation* fused_computation = fusion->called_computation();
+
+  std::string key = fused_computation->ToString(HloPrintOptions::Fingerprint());
+  auto it = cache.decisions.find(key);
+  if (it == cache.decisions.end()) {
+    ABSL_ASSIGN_OR_RETURN(FusionDecision decision,
+                          DecideIfShouldFuseAndMaybeSetBlockLevelParameters(
+                              fusion, indexing_performance_model, device_info,
+                              shape_size, alias_info, mlir_context,
+                              use_cost_model_to_evaluate_fusions, thread_pool));
+    std::optional<GpuBackendConfig> config;
+    if (decision.CanFuse()) {
+      ABSL_ASSIGN_OR_RETURN(config, fusion->backend_config<GpuBackendConfig>());
+    } else {
+      VLOG(2) << "Not fusing the row reduction region of " << root->name()
+              << ": " << decision.Explain();
+    }
+    it = cache.decisions.emplace(std::move(key), std::move(config)).first;
+  } else if (it->second.has_value()) {
+    ABSL_RETURN_IF_ERROR(fusion->set_backend_config(*it->second));
+  }
+
+  if (!it->second.has_value()) {
+    HloComputation* parent = fusion->parent();
+    fusion->DetachFromOperandsAndUsers();
+    ABSL_RETURN_IF_ERROR(parent->RemoveInstruction(fusion));
+    ABSL_RETURN_IF_ERROR(
+        root->GetModule()->RemoveEmbeddedComputation(fused_computation));
+    return false;
+  }
+
+  VLOG(2) << "Fusing the row reduction region of " << root->name() << " with "
+          << region.roles.size() << " instructions";
+  if (root->IsRoot()) {
+    root->parent()->set_root_instruction(fusion);
+    ABSL_RETURN_IF_ERROR(
+        root->parent()->RemoveInstructionAndUnusedOperands(root));
+  } else {
+    ABSL_RETURN_IF_ERROR(root->parent()->ReplaceInstruction(root, fusion));
+  }
+  return true;
+}
+
 }  // anonymous namespace
 
 DiamondMatchingDecision
@@ -754,10 +1394,6 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
 
-  if (diamonds.empty()) {
-    return false;
-  }
-
   HloFusionAnalysisCache fusion_analysis_cache(device_info_);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
       &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
@@ -782,6 +1418,29 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       return fused_statusor.status();
     }
     changed |= fused_statusor.value();
+  }
+
+  // The diamonds above are the subset of the row reduction regions that the
+  // rewriter has always fused. Fuse the remaining ones.
+  if (!fuse_row_reduction_regions_) {
+    return changed;
+  }
+  RegionDecisionCache decision_cache;
+  for (HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
+    if (!computation->caller_instructions(HloOpcode::kCustomCall).empty()) {
+      continue;
+    }
+    for (const RowReductionRegion& region : FindRowReductionRegions(
+             computation, device_info_.gpu_compute_capability())) {
+      ABSL_ASSIGN_OR_RETURN(
+          bool fused,
+          MaybeFuseRegion(region, indexing_performance_model, device_info_,
+                          shape_size_, alias_info_, mlir_context_,
+                          use_cost_model_to_evaluate_fusions_, thread_pool_,
+                          decision_cache));
+      changed |= fused;
+    }
   }
   return changed;
 }

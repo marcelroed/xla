@@ -1,0 +1,82 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton %s | FileCheck %s --check-prefix=IO
+
+// The backward pass of RMSNorm in the TTT inner loop of ttt-v0 d512, as
+// SoftmaxRewriterTriton fuses it: the norm of each row and the projection of
+// the cotangent on the row are two reductions of one row reduction region.
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT _ = f32[] add(x, y)
+}
+
+fusion {
+  x = f32[4,1024,512]{2,1,0} parameter(0)
+  dy = bf16[4,1024,512]{2,1,0} parameter(1)
+  weight = f32[512]{0} parameter(2)
+  cotangent = bf16[4,1024,512]{2,1,0} parameter(3)
+  zero = f32[] constant(0)
+  epsilon = f32[] constant(1e-05)
+  epsilon_b = f32[4,1024]{1,0} broadcast(epsilon), dimensions={}
+  square = f32[4,1024,512]{2,1,0} multiply(x, x)
+  sum = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add
+  inverse_size = f32[] constant(0.001953125)
+  inverse_size_b = f32[4,1024]{1,0} broadcast(inverse_size), dimensions={}
+  mean = f32[4,1024]{1,0} multiply(sum, inverse_size_b)
+  shifted = f32[4,1024]{1,0} add(mean, epsilon_b)
+  rstd = f32[4,1024]{1,0} rsqrt(shifted)
+  rstd_b = f32[4,1024,512]{2,1,0} broadcast(rstd), dimensions={0,1}
+  weight_b = f32[4,1024,512]{2,1,0} broadcast(weight), dimensions={2}
+  minus_one = f32[] constant(-1)
+  minus_half = f32[] constant(-0.5)
+  minus_half_b = f32[4,1024]{1,0} broadcast(minus_half), dimensions={}
+  minus_one_b = f32[4,1024,512]{2,1,0} broadcast(minus_one), dimensions={}
+  dy_f32 = f32[4,1024,512]{2,1,0} convert(dy)
+  dy_weighted = f32[4,1024,512]{2,1,0} multiply(dy_f32, weight_b)
+  dy_normed = f32[4,1024,512]{2,1,0} multiply(dy_weighted, rstd_b)
+  x_dy = f32[4,1024,512]{2,1,0} multiply(x, dy_weighted)
+  projection = f32[4,1024]{1,0} reduce(x_dy, zero), dimensions={2}, to_apply=add
+  rstd_scaled = f32[4,1024]{1,0} multiply(rstd, minus_half_b)
+  rstd_derivative = f32[4,1024]{1,0} divide(rstd_scaled, shifted)
+  projection_scaled = f32[4,1024]{1,0} multiply(projection, rstd_derivative)
+  projection_mean = f32[4,1024]{1,0} multiply(projection_scaled, inverse_size_b)
+  projection_b = f32[4,1024,512]{2,1,0} broadcast(projection_mean), dimensions={0,1}
+  x_scaled = f32[4,1024,512]{2,1,0} multiply(x, minus_one_b)
+  correction = f32[4,1024,512]{2,1,0} multiply(projection_b, x_scaled)
+  dx = f32[4,1024,512]{2,1,0} add(dy_normed, correction)
+  dx_bf16 = bf16[4,1024,512]{2,1,0} convert(dx)
+  ROOT accumulated = bf16[4,1024,512]{2,1,0} add(cotangent, dx_bf16)
+}
+
+// Every operand is read once, both reductions are computed on the row that is
+// in registers, and the cotangent is written once.
+// CHECK:       xtile.entry_func @triton_fn
+// CHECK:       "tt.reduce"({{.*}}) <{axis = 2 : i32}>
+// CHECK:       __nv_rsqrtf
+// CHECK:       tt.broadcast
+// CHECK:       "tt.reduce"({{.*}}) <{axis = 2 : i32}>
+// CHECK:       tt.broadcast
+// CHECK:       xtile.insert {{.*}} [4, 1, 512] [1, 1, 1]
+
+// IO-COUNT-4:  xtile.extract
+// IO-NOT:      xtile.extract
+// IO:          xtile.insert
+// IO-NOT:      xtile.insert
+
+ENTRY main {
+  x = f32[4,1024,512]{2,1,0} parameter(0)
+  dy = bf16[4,1024,512]{2,1,0} parameter(1)
+  weight = f32[512]{0} parameter(2)
+  cotangent = bf16[4,1024,512]{2,1,0} parameter(3)
+  ROOT _ = bf16[4,1024,512]{2,1,0} fusion(x, dy, weight, cotangent),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["4","1","512"]}],
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
