@@ -1,0 +1,118 @@
+// The attention of one block of 256 queries on 7424 cached keys in the backward
+// pass of the outer loop of ttt-v0 d512, batch size 4: the cone of four dots and
+// four reductions of region_234.737 of ttt_v0_d512_b4_chunk, as it reaches
+// SplitkRewriter and GemmChainFusion. Layouts are dropped; bitcasts between
+// layouts are the transposes and reshapes they stand for. Parameters are the
+// instructions that the cone uses and that are not part of it.
+
+HloModule gemm_chain_fusion_ttt_chunk_backward
+
+%region_40.82.clone.29 (reduce_max.226: f32[], reduce_max.227: f32[]) -> f32[] {
+  %reduce_max.226 = f32[] parameter(0)
+  %reduce_max.227 = f32[] parameter(1)
+  %reduce_max.231 = f32[] maximum(%reduce_max.226, %reduce_max.227)
+}
+
+%region_0.1.clone.508 (reduce_sum.3768: f32[], reduce_sum.3769: f32[]) -> f32[] {
+  %reduce_sum.3768 = f32[] parameter(0)
+  %reduce_sum.3769 = f32[] parameter(1)
+  %reduce_sum.3770 = f32[] add(%reduce_sum.3768, %reduce_sum.3769)
+}
+
+%region_0.1.clone.532 (reduce_sum.3939: f32[], reduce_sum.3940: f32[]) -> f32[] {
+  %reduce_sum.3939 = f32[] parameter(0)
+  %reduce_sum.3940 = f32[] parameter(1)
+  %reduce_sum.3944 = f32[] add(%reduce_sum.3939, %reduce_sum.3940)
+}
+
+%region_0.1.clone.533 (reduce_sum.3945: f32[], reduce_sum.3946: f32[]) -> f32[] {
+  %reduce_sum.3945 = f32[] parameter(0)
+  %reduce_sum.3946 = f32[] parameter(1)
+  %reduce_sum.3947 = f32[] add(%reduce_sum.3945, %reduce_sum.3946)
+}
+
+ENTRY %main {
+  %concatenate.8 = bf16[4,8192,1,128] parameter(0)
+  %add.470 = s32[256] parameter(1)
+  %concatenate.9 = s32[4,8192] parameter(2)
+  %multiply.333 = f32[4,4,1024,128] parameter(3)
+  %concatenate.12 = bf16[4,8192,1,128] parameter(4)
+  %select_n.1093 = f32[4,4,256] parameter(5)
+  %add.186 = f32[4,4,256] parameter(6)
+  %add.736 = f32[4,4,128,1024] parameter(7)
+  %negate.72 = f32[4,4,256] parameter(8)
+  %add.764 = f32[4,4,128,1024] parameter(9)
+  %optimization_barrier.1_e61 = s32[4,1024] parameter(10)
+  %constant.2159 = f32[] constant(0)
+  %bitcast.302 = bf16[4,8192,128] reshape(%concatenate.8)
+  %iota.185 = s32[256,7424] iota(), iota_dimension=1
+  %le.10 = s32[256,7424] broadcast(%add.470), dimensions={0}
+  %le.11 = pred[256,7424] compare(%iota.185, %le.10), direction=LE
+  %and.150 = pred[4,256,7424] broadcast(%le.11), dimensions={1,2}
+  %slice.51 = s32[4,256] slice(%optimization_barrier.1_e61), slice={[0:4], [0:256]}
+  %eq.88 = s32[4,256,7424] broadcast(%slice.51), dimensions={0,1}
+  %slice.52 = s32[4,7424] slice(%concatenate.9), slice={[0:4], [0:7424]}
+  %eq.89 = s32[4,256,7424] broadcast(%slice.52), dimensions={0,2}
+  %eq.90 = pred[4,256,7424] compare(%eq.88, %eq.89), direction=EQ
+  %and.151 = pred[4,256,7424] and(%and.150, %eq.90)
+  %broadcast_in_dim.1987 = pred[4,4,256,7424] broadcast(%and.151), dimensions={0,2,3}
+  %convert.315 = bf16[4,4,1024,128] convert(%multiply.333)
+  %slice.620 = bf16[4,4,256,128] slice(%convert.315), slice={[0:4], [0:4], [0:256], [0:128]}
+  %bitcast.309 = bf16[4,8192,128] reshape(%concatenate.12)
+  %slice.242 = bf16[4,7424,128] slice(%bitcast.309), slice={[0:4], [0:7424], [0:128]}
+  %broadcast.2181 = bf16[4,7424,4,128] broadcast(%slice.242), dimensions={0,1,3}
+  %dot_general.14 = f32[4,4,256,7424] dot(%slice.620, %broadcast.2181), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,2}, rhs_contracting_dims={3}
+  %constant.2193 = f32[] constant(0.0883883461)
+  %broadcast.520 = f32[4,4,256,7424] broadcast(%constant.2193), dimensions={}
+  %mul.443 = f32[4,4,256,7424] multiply(%dot_general.14, %broadcast.520)
+  %constant.2194 = f32[] constant(-1e+30)
+  %broadcast_in_dim.2003 = f32[4,4,256,7424] broadcast(%constant.2194), dimensions={}
+  %select_n.1092 = f32[4,4,256,7424] select(%broadcast_in_dim.1987, %mul.443, %broadcast_in_dim.2003)
+  %constant.2195 = f32[] constant(-inf)
+  %reduce_max.0 = f32[4,4,256] reduce(%select_n.1092, %constant.2195), dimensions={3}, to_apply=%region_40.82.clone.29
+  %sub.248 = f32[4,4,256,7424] broadcast(%select_n.1093), dimensions={0,1,2}
+  %sub.249 = f32[4,4,256,7424] subtract(%select_n.1092, %sub.248)
+  %exp.123 = f32[4,4,256,7424] exponential(%sub.249)
+  %reduce_sum.13 = f32[4,4,256] reduce(%exp.123, %constant.2159), dimensions={3}, to_apply=%region_0.1.clone.508
+  %sub.250 = f32[4,4,256,7424] broadcast(%add.186), dimensions={0,1,2}
+  %sub.251 = f32[4,4,256,7424] subtract(%select_n.1092, %sub.250)
+  %exp.124 = f32[4,4,256,7424] exponential(%sub.251)
+  %convert_element_type.298 = bf16[4,4,256,7424] convert(%exp.124)
+  %convert.319 = bf16[4,4,128,1024] convert(%add.736)
+  %convert.320 = f32[4,4,128,1024] convert(%convert.319)
+  %slice.627 = f32[4,4,128,256] slice(%convert.320), slice={[0:4], [0:4], [0:128], [0:256]}
+  %dot_general.67 = f32[4,4,256,7424] convert(%convert_element_type.298)
+  %dot_general.68 = f32[4,4,128,7424] dot(%slice.627, %dot_general.67), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+  %dot_general.597 = f32[4,8192,128] convert(%bitcast.302)
+  %convert.321 = f32[4,4,1024,128] convert(%convert.315)
+  %slice.421 = f32[4,7424,128] slice(%dot_general.597), slice={[0:4], [0:7424], [0:128]}
+  %broadcast.2221 = f32[4,7424,4,128] broadcast(%slice.421), dimensions={0,1,3}
+  %dot_general.82 = f32[4,4,256,7424] dot(%slice.627, %broadcast.2221), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,2}, rhs_contracting_dims={3}
+  %convert_element_type.435 = bf16[4,4,256,7424] convert(%dot_general.82)
+  %convert_element_type.436 = f32[4,4,256,7424] convert(%convert_element_type.435)
+  %mul.683 = f32[4,4,256,7424] multiply(%convert_element_type.436, %exp.124)
+  %sub.304 = f32[4,4,256,7424] broadcast(%reduce_max.0), dimensions={0,1,2}
+  %sub.305 = f32[4,4,256,7424] subtract(%select_n.1092, %sub.304)
+  %exp.159 = f32[4,4,256,7424] exponential(%sub.305)
+  %reduce_sum.90 = f32[4,4,256] reduce(%exp.159, %constant.2159), dimensions={3}, to_apply=%region_0.1.clone.532
+  %div.404 = f32[4,4,256,7424] broadcast(%reduce_sum.90), dimensions={0,1,2}
+  %div.405 = f32[4,4,256,7424] divide(%exp.159, %div.404)
+  %reduce_sum.91 = f32[4,4,256] reduce(%mul.683, %constant.2159), dimensions={3}, to_apply=%region_0.1.clone.533
+  %broadcast_in_dim.2204 = f32[4,4,256,7424] broadcast(%negate.72), dimensions={0,1,2}
+  %mul.684 = f32[4,4,256,7424] multiply(%div.405, %broadcast_in_dim.2204)
+  %add_any.196 = f32[4,4,256,7424] add(%mul.683, %mul.684)
+  %broadcast_in_dim.2205 = f32[4,4,256,7424] broadcast(%constant.2159), dimensions={}
+  %select_n.1139 = f32[4,4,256,7424] select(%broadcast_in_dim.1987, %add_any.196, %broadcast_in_dim.2205)
+  %mul.685 = f32[4,4,256,7424] multiply(%select_n.1139, %broadcast.520)
+  %slice.632 = f32[4,4,256,128] slice(%convert.321), slice={[0:4], [0:4], [0:256], [0:128]}
+  %dot_general.84 = f32[4,4,7424,128] dot(%mul.685, %slice.632), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+  %dot_general.598 = f32[4,8192,128] convert(%bitcast.309)
+  %slice.424 = f32[4,7424,128] slice(%dot_general.598), slice={[0:4], [0:7424], [0:128]}
+  %broadcast.2233 = f32[4,7424,4,128] broadcast(%slice.424), dimensions={0,1,3}
+  %dot_general.96 = f32[4,4,256,128] dot(%mul.685, %broadcast.2233), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,2}, rhs_contracting_dims={1}
+  %convert.336 = bf16[4,4,128,1024] convert(%add.764)
+  %convert.337 = f32[4,4,128,1024] convert(%convert.336)
+  %slice.641 = f32[4,4,128,256] slice(%convert.337), slice={[0:4], [0:4], [0:128], [0:256]}
+  %dot.493 = f32[4,4,7424,128] dot(%dot_general.67, %slice.641), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  ROOT %result = (f32[4,4,7424,128], f32[4,4,256,128], f32[4,4,128,7424], f32[4,4,7424,128], f32[4,4,256], f32[4,4,256], f32[4,4,256], f32[4,4,256]) tuple(%dot_general.84, %dot_general.96, %dot_general.68, %dot.493, %reduce_max.0, %reduce_sum.13, %reduce_sum.90, %reduce_sum.91)
+}

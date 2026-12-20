@@ -148,6 +148,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/gemm_fusion_swap_operands.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/horizontal_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_broadcast_folding_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/gemm_chain_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/gpu_copy_async_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/gpu_cost_model_stats_collection.h"
@@ -2694,6 +2695,13 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<DotDimensionNormalizer>(
           /*normalize_noncontracting_dimensions=*/false);
       pipeline.AddPass<SplitkRewriter>(gpu_target_config.device_description);
+      // Fuse the GEMMs that are connected through a large intermediate result,
+      // e.g. the scores of an attention layer, so that it is never written to
+      // memory. Runs on the dots that are left for the GEMM rewriters below.
+      if (!EnvVarIsOne("XLA_DISABLE_GPU_GEMM_CHAIN_FUSION")) {
+        pipeline.AddPass<GemmChainFusion>(gpu_target_config.device_description,
+                                          mlir_context);
+      }
       pipeline.AddPass<GemmFusion>(gpu_target_config.device_description);
       pipeline.AddPass<GemmFusionSwapOperands>();
     }

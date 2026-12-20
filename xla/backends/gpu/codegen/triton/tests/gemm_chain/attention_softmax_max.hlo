@@ -1,0 +1,60 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+
+// The maximum of the masked scores of an attention layer, as GemmChainFusion
+// fuses it: the reduction walks over the keys and computes a tile of the
+// scores from the queries and the keys in each step. The scores and the mask
+// are never written to memory.
+
+max {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT _ = f32[] maximum(x, y)
+}
+
+fusion {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,128,16]{2,1,0} parameter(1)
+  k_b = bf16[2,2,128,16]{3,2,1,0} broadcast(k), dimensions={0,2,3}
+  scores_bf16 = bf16[2,2,64,128]{3,2,1,0} dot(q, k_b), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  scores = f32[2,2,64,128]{3,2,1,0} convert(scores_bf16)
+  k_index = s32[64,128]{1,0} iota(), iota_dimension=1
+  q_index = s32[64,128]{1,0} iota(), iota_dimension=0
+  causal = pred[64,128]{1,0} compare(k_index, q_index), direction=LE
+  mask = pred[2,2,64,128]{3,2,1,0} broadcast(causal), dimensions={2,3}
+  masked = f32[] constant(-1e+30)
+  masked_b = f32[2,2,64,128]{3,2,1,0} broadcast(masked), dimensions={}
+  z = f32[2,2,64,128]{3,2,1,0} select(mask, scores, masked_b)
+  neg_inf = f32[] constant(-inf)
+  ROOT row_max = f32[2,2,64]{2,1,0} reduce(z, neg_inf), dimensions={3}, to_apply=max
+}
+
+// The kernel reads the queries and the keys, and nothing of the size of the
+// scores.
+// CHECK:       xtile.entry_func @triton_fn(%[[Q:.*]]: memref<2x2x64x16xbf16>, %[[K:.*]]: memref<2x128x16xbf16>, %[[OUT:.*]]: memref<2x2x64xf32>
+
+// One loop over the 128 keys in two steps of 64. Each step multiplies a tile
+// of 32 queries with a tile of 64 keys and masks the 32 x 64 scores.
+// CHECK:       scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args
+// CHECK-DAG:     xtile.extract %[[Q]]{{.*}} [1, 1, 32, 16]
+// CHECK-DAG:     xtile.extract %[[K]]{{.*}} [1, 64, 16]
+// CHECK:         tt.dot
+// CHECK:         arith.select
+// CHECK:         arith.maximumf
+// CHECK:       "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK:       xtile.insert {{.*}} into %[[OUT]]{{.*}} [1, 1, 32]
+
+ENTRY main {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,128,16]{2,1,0} parameter(1)
+  ROOT _ = f32[2,2,64]{2,1,0} fusion(q, k),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1","32"]}],
+        "sequential_tile_sizes":["64","16"],
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}

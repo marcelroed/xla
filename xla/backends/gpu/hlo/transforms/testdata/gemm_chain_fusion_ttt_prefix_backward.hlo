@@ -1,0 +1,138 @@
+// The backward pass of the causal attention of the prefix of ttt-v0 d512, batch
+// size 4, 8192 queries and keys: the cone of the dots for the output and for the
+// gradients of Q, K and V in main of ttt_v0_d512_b4_chunk, as it reaches
+// SplitkRewriter and GemmChainFusion. Layouts are dropped; bitcasts between
+// layouts are the transposes and reshapes they stand for. Parameters are the
+// instructions that the cone uses and that are not part of it.
+
+HloModule gemm_chain_fusion_ttt_prefix_backward
+
+%region_40.82.clone.42 (reduce_max.296: f32[], reduce_max.297: f32[]) -> f32[] {
+  %reduce_max.296 = f32[] parameter(0)
+  %reduce_max.297 = f32[] parameter(1)
+  %reduce_max.298 = f32[] maximum(%reduce_max.296, %reduce_max.297)
+}
+
+%region_0.1.clone.823 (reduce_sum.5468: f32[], reduce_sum.5469: f32[]) -> f32[] {
+  %reduce_sum.5468 = f32[] parameter(0)
+  %reduce_sum.5469 = f32[] parameter(1)
+  %reduce_sum.5470 = f32[] add(%reduce_sum.5468, %reduce_sum.5469)
+}
+
+%region_0.1.clone.831 (reduce_sum.5492: f32[], reduce_sum.5493: f32[]) -> f32[] {
+  %reduce_sum.5492 = f32[] parameter(0)
+  %reduce_sum.5493 = f32[] parameter(1)
+  %reduce_sum.5494 = f32[] add(%reduce_sum.5492, %reduce_sum.5493)
+}
+
+ENTRY %main {
+  %rsqrt.152 = f32[4,8192] parameter(0)
+  %dot.391 = bf16[32768,512] parameter(1)
+  %multiply.498 = f32[4,4,8192] parameter(2)
+  %concatenate.32 = s32[4,8192] parameter(3)
+  %concatenate.44 = bf16[512,768] parameter(4)
+  %reduce.22 = pred[4,8192] parameter(5)
+  %multiply.502 = bf16[4,4,8192,128] parameter(6)
+  %mul.2928 = f32[4,8192,128] parameter(7)
+  %dot.399 = bf16[32768,512] parameter(8)
+  %divide.29 = f32[4,4,8192] parameter(9)
+  %negate.153 = f32[4,4,8192] parameter(10)
+  %optimization_barrier.231_e19 = bf16[4,8192,512] parameter(11)
+  %optimization_barrier.231_e0 = f32[512] parameter(12)
+  %optimization_barrier.231_e20 = s32[4,8192] parameter(13)
+  %optimization_barrier.231_e22 = pred[4,8192] parameter(14)
+  %optimization_barrier.231_e21 = s32[4,8192] parameter(15)
+  %constant.1729 = f32[] constant(0)
+  %constant.1765 = s32[] constant(0)
+  %constant.1744 = f32[] constant(1)
+  %broadcast.695 = f32[4,8192,512] broadcast(%constant.1729), dimensions={}
+  %broadcast.696 = f32[4,8192,512] broadcast(%constant.1744), dimensions={}
+  %iota.257 = s32[8192] iota(), iota_dimension=0
+  %eq.1347 = s32[8192] broadcast(%constant.1765), dimensions={}
+  %eq.1546 = pred[8192] compare(%iota.257, %eq.1347), direction=EQ
+  %or.36 = pred[4,8192] broadcast(%eq.1546), dimensions={1}
+  %iota.203 = s32[4,8192,8192] iota(), iota_dimension=2
+  %iota.335 = s32[8192,8192] iota(), iota_dimension=1
+  %iota.336 = s32[8192,8192] iota(), iota_dimension=0
+  %le.85 = pred[8192,8192] compare(%iota.335, %iota.336), direction=LE
+  %and.934 = pred[4,8192,8192] broadcast(%le.85), dimensions={1,2}
+  %constant.1754 = f32[] constant(-1e+30)
+  %broadcast_in_dim.1430 = f32[4,4,8192,8192] broadcast(%constant.1754), dimensions={}
+  %constant.1753 = f32[] constant(-inf)
+  %broadcast_in_dim.1433 = f32[4,4,8192,8192] broadcast(%constant.1729), dimensions={}
+  %convert_element_type.1124 = f32[4,8192,512] convert(%optimization_barrier.231_e19)
+  %mul.2441 = f32[4,8192,512] broadcast(%rsqrt.152), dimensions={0,1}
+  %mul.2442 = f32[4,8192,512] multiply(%convert_element_type.1124, %mul.2441)
+  %mul.2445 = f32[4,8192,512] broadcast(%optimization_barrier.231_e0), dimensions={2}
+  %mul.2446 = f32[4,8192,512] multiply(%mul.2442, %mul.2445)
+  %convert_element_type.1125 = bf16[4,8192,512] convert(%mul.2446)
+  %convert_element_type.1126 = f32[4,8192,512] convert(%convert_element_type.1125)
+  %bitcast.1076 = bf16[4,8192,512] reshape(%dot.391)
+  %convert_element_type.1129 = f32[4,8192,512] convert(%bitcast.1076)
+  %ge.348 = pred[4,8192,512] compare(%convert_element_type.1129, %broadcast.695), direction=GE
+  %abs.190 = f32[4,8192,512] abs(%convert_element_type.1129)
+  %neg.298 = f32[4,8192,512] negate(%abs.190)
+  %exp.205 = f32[4,8192,512] exponential(%neg.298)
+  %select_n.1290 = f32[4,8192,512] select(%ge.348, %broadcast.696, %exp.205)
+  %broadcast_in_dim.3131 = f32[4,8192,512] add(%exp.205, %broadcast.696)
+  %div.740 = f32[4,8192,512] divide(%select_n.1290, %broadcast_in_dim.3131)
+  %mul.2448 = f32[4,8192,512] multiply(%convert_element_type.1126, %div.740)
+  %convert_element_type.1130 = bf16[4,8192,512] convert(%mul.2448)
+  %broadcast.2147 = f32[4,4,8192,128] broadcast(%multiply.498), dimensions={0,1,2}
+  %ne.528 = pred[4,8192] compare(%optimization_barrier.231_e20, %concatenate.32), direction=NE
+  %or.3 = pred[4,8192] or(%ne.528, %or.36)
+  %bitcast.1079 = bf16[32768,512] reshape(%convert_element_type.1130)
+  %dot.393 = bf16[32768,768] dot(%bitcast.1079, %concatenate.44), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  %bitcast.1080 = bf16[4,8192,768] reshape(%dot.393)
+  %slice.491 = bf16[4,8192,128] slice(%bitcast.1080), slice={[0:4], [0:8192], [512:640]}
+  %broadcast.2505 = bf16[4,8192,4,128] broadcast(%slice.491), dimensions={0,1,3}
+  %and.233 = pred[4,8192,8192] broadcast(%optimization_barrier.231_e22), dimensions={0,1}
+  %ge.352 = s32[4,8192,8192] broadcast(%optimization_barrier.231_e21), dimensions={0,1}
+  %ge.353 = pred[4,8192,8192] compare(%iota.203, %ge.352), direction=GE
+  %and.234 = pred[4,8192,8192] and(%and.233, %ge.353)
+  %and.241 = pred[4,8192,8192] and(%and.234, %and.934)
+  %broadcast_in_dim.3142 = pred[4,4,8192,8192] broadcast(%reduce.22), dimensions={0,2}
+  %broadcast_in_dim.3144 = pred[4,4,8192,8192] broadcast(%and.241), dimensions={0,2,3}
+  %convert_element_type.1291 = bf16[4,8192,128] convert(%mul.2928)
+  %broadcast.2516 = bf16[4,8192,4,128] broadcast(%convert_element_type.1291), dimensions={0,1,3}
+  %dot_general.525 = bf16[4,4,8192,8192] dot(%multiply.502, %broadcast.2516), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,2}, rhs_contracting_dims={3}
+  %convert_element_type.1142 = f32[4,4,8192,8192] convert(%dot_general.525)
+  %select_n.1295 = f32[4,4,8192,8192] select(%broadcast_in_dim.3144, %convert_element_type.1142, %broadcast_in_dim.1430)
+  %reduce_max.50 = f32[4,4,8192] reduce(%select_n.1295, %constant.1753), dimensions={3}, to_apply=%region_40.82.clone.42
+  %sub.451 = f32[4,4,8192,8192] broadcast(%reduce_max.50), dimensions={0,1,2}
+  %sub.452 = f32[4,4,8192,8192] subtract(%select_n.1295, %sub.451)
+  %exp.207 = f32[4,4,8192,8192] exponential(%sub.452)
+  %reduce_sum.567 = f32[4,4,8192] reduce(%exp.207, %constant.1729), dimensions={3}, to_apply=%region_0.1.clone.823
+  %div.748 = f32[4,4,8192,8192] broadcast(%reduce_sum.567), dimensions={0,1,2}
+  %div.749 = f32[4,4,8192,8192] divide(%exp.207, %div.748)
+  %select_n.1296 = f32[4,4,8192,8192] select(%broadcast_in_dim.3142, %div.749, %broadcast_in_dim.1433)
+  %convert_element_type.1143 = bf16[4,4,8192,8192] convert(%select_n.1296)
+  %dot_general.526 = bf16[4,4,128,8192] dot(%broadcast.2505, %convert_element_type.1143), lhs_batch_dims={0,2}, lhs_contracting_dims={1}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  %convert_element_type.1292 = f32[4,8192,128] convert(%slice.491)
+  %bitcast.1108 = bf16[4,8192,4,128] reshape(%dot.399)
+  %convert.314 = f32[4,8192,4,128] convert(%bitcast.1108)
+  %transpose.1221 = f32[4,4,8192,128] transpose(%convert.314), dimensions={0,2,1,3}
+  %broadcast.2522 = pred[4,4,8192,128] broadcast(%or.3), dimensions={0,2}
+  %broadcast.2524 = f32[4,4,8192,128] broadcast(%constant.1729), dimensions={}
+  %multiply.510 = f32[4,4,8192,128] multiply(%broadcast.2147, %transpose.1221)
+  %select.180 = f32[4,4,8192,128] select(%broadcast.2522, %broadcast.2524, %multiply.510)
+  %broadcast.2155 = f32[4,4,8192,128] broadcast(%divide.29), dimensions={0,1,2}
+  %broadcast.2530 = f32[4,4,8192,128] broadcast(%convert_element_type.1292), dimensions={0,2,3}
+  %multiply.515 = f32[4,4,8192,128] multiply(%broadcast.2155, %broadcast.2530)
+  %add.1217 = f32[4,4,8192,128] add(%select.180, %multiply.515)
+  %convert.392 = bf16[4,4,8192,128] convert(%add.1217)
+  %dot_general.538 = bf16[4,4,128,8192] dot(%convert.392, %convert_element_type.1143), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+  %dot_general.540 = bf16[4,4,8192,8192] dot(%convert.392, %broadcast.2505), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,2}, rhs_contracting_dims={3}
+  %convert_element_type.1198 = f32[4,4,8192,8192] convert(%dot_general.540)
+  %select_n.1314 = f32[4,4,8192,8192] select(%broadcast_in_dim.3142, %convert_element_type.1198, %broadcast_in_dim.1433)
+  %mul.2599 = f32[4,4,8192,8192] multiply(%div.749, %select_n.1314)
+  %reduce_sum.606 = f32[4,4,8192] reduce(%mul.2599, %constant.1729), dimensions={3}, to_apply=%region_0.1.clone.831
+  %broadcast_in_dim.3203 = f32[4,4,8192,8192] broadcast(%negate.153), dimensions={0,1,2}
+  %mul.2600 = f32[4,4,8192,8192] multiply(%div.749, %broadcast_in_dim.3203)
+  %add_any.1173 = f32[4,4,8192,8192] add(%mul.2599, %mul.2600)
+  %select_n.1315 = f32[4,4,8192,8192] select(%broadcast_in_dim.3144, %add_any.1173, %broadcast_in_dim.1433)
+  %convert_element_type.1199 = bf16[4,4,8192,8192] convert(%select_n.1315)
+  %dot_general.541 = bf16[4,4,8192,128] dot(%convert_element_type.1199, %multiply.502), lhs_batch_dims={0,1}, lhs_contracting_dims={2}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+  %dot_general.543 = bf16[4,4,8192,128] dot(%convert_element_type.1199, %broadcast.2516), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,2}, rhs_contracting_dims={1}
+  ROOT %result = (bf16[4,4,128,8192], bf16[4,4,128,8192], bf16[4,4,8192,128], bf16[4,4,8192,128], f32[4,4,8192], f32[4,4,8192], f32[4,4,8192]) tuple(%dot_general.526, %dot_general.538, %dot_general.541, %dot_general.543, %reduce_sum.606, %reduce_max.50, %reduce_sum.567)
+}

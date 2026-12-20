@@ -1,0 +1,50 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-2 --rel_error_bound=1e-2 %s
+
+// The output of an attention layer whose keys SplitkRewriter has split into
+// two parts, so that twice as many blocks compute it. A library GEMM needs the
+// weights transposed to have the parts as a batch dimension. The fusion
+// computes the weights of each part directly: the reshape only changes which
+// keys a block reads.
+
+fusion {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,2,128,16]{3,2,1,0} parameter(1)
+  v = bf16[2,2,128,16]{3,2,1,0} parameter(2)
+  row_max = f32[2,2,64]{2,1,0} parameter(3)
+  scores_bf16 = bf16[2,2,64,128]{3,2,1,0} dot(q, k), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  scores = f32[2,2,64,128]{3,2,1,0} convert(scores_bf16)
+  row_max_b = f32[2,2,64,128]{3,2,1,0} broadcast(row_max), dimensions={0,1,2}
+  shifted = f32[2,2,64,128]{3,2,1,0} subtract(scores, row_max_b)
+  e = f32[2,2,64,128]{3,2,1,0} exponential(shifted)
+  e_bf16 = bf16[2,2,64,128]{3,2,1,0} convert(e)
+  e_split = bf16[2,2,64,2,64]{4,3,2,1,0} reshape(e_bf16)
+  v_split = bf16[2,2,2,64,16]{4,3,2,1,0} reshape(v)
+  ROOT o_split = bf16[2,2,2,64,16]{4,3,2,1,0} dot(e_split, v_split), lhs_batch_dims={0,1,3}, lhs_contracting_dims={4}, rhs_batch_dims={0,1,2}, rhs_contracting_dims={3}
+}
+
+// CHECK:       xtile.entry_func @triton_fn(%[[Q:.*]]: memref<2x2x64x16xbf16>, %[[K:.*]]: memref<2x2x128x16xbf16>, %[[V:.*]]: memref<2x2x128x16xbf16>, %[[MAX:.*]]: memref<2x2x64xf32>, %[[OUT:.*]]: memref<2x2x2x64x16xbf16>
+// CHECK-DAG:   xtile.extract %[[Q]]{{.*}} [1, 1, 32, 16]
+// CHECK-DAG:   xtile.extract %[[K]]{{.*}} [1, 1, 64, 16]
+// CHECK:       tt.dot {{.*}} tensor<32x16xbf16> * tensor<16x64xbf16> -> tensor<32x64xf32>
+// CHECK:       xtile.extract %[[V]]{{.*}} [1, 1, 64, 16]
+// CHECK:       tt.dot {{.*}} tensor<32x64xbf16> * tensor<64x16xbf16> -> tensor<32x16xf32>
+// CHECK:       xtile.insert {{.*}} into %[[OUT]]{{.*}} [1, 1, 1, 32, 16]
+
+ENTRY main {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,2,128,16]{3,2,1,0} parameter(1)
+  v = bf16[2,2,128,16]{3,2,1,0} parameter(2)
+  row_max = f32[2,2,64]{2,1,0} parameter(3)
+  ROOT _ = bf16[2,2,2,64,16]{4,3,2,1,0} fusion(q, k, v, row_max),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1","1","32","16"]}],
+        "sequential_tile_sizes":["64","16"],
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
