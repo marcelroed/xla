@@ -270,8 +270,11 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/shuffle_expander.h"
 #include "xla/hlo/transforms/expanders/stable_sort_expander.h"
 #include "xla/hlo/transforms/expanders/stochastic_convert_decomposer.h"
+#include "xla/hlo/transforms/clone_broadcast_for_mutators.h"
 #include "xla/hlo/transforms/hlo_module_splitter.h"
-#include "xla/hlo/transforms/hlo_preprocess_passes.h"
+#include "xla/hlo/transforms/preopt_hlo_cleanup.h"
+#include "xla/hlo/transforms/scan_tape_remat.h"
+#include "xla/hlo/transforms/unrolled_subgraph_outliner.h"
 #include "xla/hlo/transforms/hlo_module_stitcher.h"
 #include "xla/hlo/transforms/host_offload_legalize.h"
 #include "xla/hlo/transforms/host_offloader.h"
@@ -3030,13 +3033,17 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
       !debug_opts.xla_disable_all_hlo_passes() &&
       !pp_env_is_one("XLA_DISABLE_PREPROCESS") &&
       !pp_env_is_one("XLA_DISABLE_FAST_AUTOTUNE")) {
+    if (!pp_env_is_one("XLA_DISABLE_PREOPT_CLEANUP")) {
+      PreoptHloCleanupPass preopt_cleanup;
+      ABSL_RETURN_IF_ERROR(preopt_cleanup.Run(module.get()).status());
+    }
     if (!pp_env_is_one("XLA_DISABLE_SCAN_TAPE_REMAT")) {
       ScanTapeRematPass scan_tape_remat;
       ABSL_RETURN_IF_ERROR(scan_tape_remat.Run(module.get()).status());
     }
     if (pp_env_is_one("XLA_ENABLE_OUTLINE_UNROLLED") &&
         GpuMultiModuleEnabled() && !HasSplittableLateCall(*module)) {
-      UnrolledSubgraphOutlinerPass outliner;
+      UnrolledSubgraphOutliner outliner;
       ABSL_RETURN_IF_ERROR(outliner.Run(module.get()).status());
     }
   }

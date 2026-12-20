@@ -804,31 +804,6 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "hlo_preprocess_passes",
-    srcs = ["hlo_preprocess_passes.cc"],
-    hdrs = ["hlo_preprocess_passes.h"],
-    deps = [
-        ":call_inliner",
-        "//xla:literal_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/pass:hlo_pass",
-        "//xla/tsl/platform:errors",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/hash",
-        "@com_google_absl//absl/log",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/strings:string_view",
-    ],
-)
-
-cc_library(
     name = "unrolled_subgraph_outliner",
     srcs = ["unrolled_subgraph_outliner.cc"],
     hdrs = ["unrolled_subgraph_outliner.h"],

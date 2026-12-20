@@ -2095,6 +2095,8 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
                 CleanupDeadInstructions(cloned_callee).status());
           }
           sub_module->ReplaceEntryComputation(cloned_callee);
+          cloned_callee->root_instruction()->add_frontend_attribute(
+              "xla_split_submodule", "true");
           if (pruned_outputs != nullptr) {
             ABSL_RETURN_IF_ERROR(sub_module->RemoveUnusedComputations());
           }

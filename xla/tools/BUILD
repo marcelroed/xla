@@ -92,8 +92,10 @@ xla_cc_binary(
     deps = [
         ":hlo_module_loader",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms:clone_broadcast_for_mutators",
         "//xla/hlo/transforms:hlo_graph_analyzer",
-        "//xla/hlo/transforms:hlo_preprocess_passes",
+        "//xla/hlo/transforms:preopt_hlo_cleanup",
+        "//xla/hlo/transforms:scan_tape_remat",
         "//xla/hlo/transforms:unrolled_subgraph_outliner",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:hlo_proto_cc",

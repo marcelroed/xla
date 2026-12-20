@@ -2271,11 +2271,17 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
           (std::getenv("XLA_DISABLE_PREPROCESS") != nullptr &&
            std::string_view(std::getenv("XLA_DISABLE_PREPROCESS")) == "1");
       const HloInstruction* cur = bias;
-      if (!disable_alias_fix) {
-        // Walk through view/tuple-extract ops (bitcast/reshape/copy/GTE) to
-        // check whether the underlying buffer is shared or is a read-only
-        // parameter; otherwise CopyInsertion will be forced to insert a full
-        // copy of `bias` when cuBLASLt could simply run out-of-place (C != D).
+      const bool is_split_submodule =
+          bias->parent()->root_instruction() != nullptr &&
+          bias->parent()->root_instruction()->has_frontend_attribute(
+              "xla_split_submodule");
+      if (!disable_alias_fix && bias->parent()->IsEntryComputation() &&
+          !is_split_submodule) {
+        // In entry computations, walk through view/tuple-extract ops
+        // (bitcast/reshape/copy/GTE) to check whether the underlying buffer is
+        // shared or is a read-only parameter; otherwise CopyInsertion will be
+        // forced to insert a full copy of `bias` when cuBLASLt could simply run
+        // out-of-place (C != D).
         while (true) {
           if (cur->user_count() > 1) {
             return false;
@@ -2303,7 +2309,11 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
               cur = tup->operand(idx);
               continue;
             }
-            if (tup->opcode() == HloOpcode::kParameter) {
+            // A single-use GTE of a while-body parameter tuple is typically an
+            // in-place loop accumulator (e.g. grad_acc += dW), so allow
+            // in-place aliasing unless it is a read-only entry tuple parameter.
+            if (tup->opcode() == HloOpcode::kParameter &&
+                tup->parent()->IsEntryComputation()) {
               return false;
             }
             return true;
@@ -2324,9 +2334,13 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
       // The bias is a parameter of the computation; check if it is aliased.
       if (!cur->parent()->IsEntryComputation()) {
-        // Only the HloModule has input/output aliasing, since this is not the
-        // entry computation, there are no guarantees about aliasing; do not
-        // overwrite.
+        // Only reject direct (non-unwrapped) non-entry parameters as before;
+        // inside MultiModule submodules or while bodies, a bitcast of a
+        // single-use parameter may alias an in-place accumulator after
+        // stitching/flattening.
+        if (!disable_alias_fix && cur != bias) {
+          return true;
+        }
         return false;
       }
       const auto& in_out_alias_config =

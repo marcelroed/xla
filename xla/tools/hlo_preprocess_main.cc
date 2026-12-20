@@ -24,8 +24,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/transforms/clone_broadcast_for_mutators.h"
 #include "xla/hlo/transforms/hlo_graph_analyzer.h"
-#include "xla/hlo/transforms/hlo_preprocess_passes.h"
+#include "xla/hlo/transforms/preopt_hlo_cleanup.h"
+#include "xla/hlo/transforms/scan_tape_remat.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/unrolled_subgraph_outliner.h"
 #include "xla/service/hlo.pb.h"
@@ -46,6 +48,7 @@ struct CliOptions {
   bool analyze = false;
   bool auto_preprocess = false;
   bool scan_tape_remat = false;
+  bool preopt_cleanup = false;
   bool clone_broadcast = false;
   bool outline_unrolled = false;
   bool all = false;
@@ -86,6 +89,7 @@ absl::Status RunMain(const CliOptions& opts) {
           : 0;
 
   bool run_scan_tape_remat = opts.scan_tape_remat || opts.all;
+  bool run_preopt_cleanup = opts.preopt_cleanup || opts.all;
   bool run_clone_broadcast = opts.clone_broadcast || opts.all;
   bool run_outline_unrolled = opts.outline_unrolled || opts.all;
 
@@ -118,16 +122,28 @@ absl::Status RunMain(const CliOptions& opts) {
         }
         if (rec.pass_name == "scan-tape-remat") {
           run_scan_tape_remat = true;
+        } else if (rec.pass_name == "preopt-hlo-cleanup") {
+          run_preopt_cleanup = true;
         } else if (rec.pass_name == "clone-broadcast-for-mutators") {
           run_clone_broadcast = true;
         } else if (rec.pass_name == "unrolled-subgraph-outliner") {
           run_outline_unrolled = true;
         }
       }
+      if (!rep.loop_invariant_while_findings.empty() ||
+          rep.lossless_chained_converts > 0) {
+        run_preopt_cleanup = true;
+      }
     }
   }
 
   bool changed = false;
+  if (run_preopt_cleanup) {
+    xla::PreoptHloCleanupPass pass;
+    ABSL_ASSIGN_OR_RETURN(bool c, pass.Run(module.get()));
+    changed |= c;
+    std::cerr << "[hlo-preprocess] preopt_cleanup changed=" << c << "\n";
+  }
   if (run_scan_tape_remat) {
     xla::ScanTapeRematPass pass;
     ABSL_ASSIGN_OR_RETURN(bool c, pass.Run(module.get()));
@@ -205,6 +221,8 @@ int main(int argc, char** argv) {
                 "passes discovered by HloGraphAnalyzer."),
       tsl::Flag("scan_tape_remat", &opts.scan_tape_remat,
                 "Run ScanTapeRematPass."),
+      tsl::Flag("preopt_cleanup", &opts.preopt_cleanup,
+                "Run PreoptHloCleanupPass."),
       tsl::Flag("clone_broadcast", &opts.clone_broadcast,
                 "Run CloneBroadcastForMutatorsPass."),
       tsl::Flag("outline_unrolled", &opts.outline_unrolled,
