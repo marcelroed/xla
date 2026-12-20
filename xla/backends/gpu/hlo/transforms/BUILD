@@ -1608,6 +1608,40 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "dot_output_transpose_folding",
+    srcs = ["dot_output_transpose_folding.cc"],
+    hdrs = ["dot_output_transpose_folding.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:matmul_indexing_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "dot_output_transpose_folding_test",
+    srcs = ["dot_output_transpose_folding_test.cc"],
+    deps = [
+        ":dot_output_transpose_folding",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "dot_bf16_demotion",
     srcs = ["dot_bf16_demotion.cc"],
     hdrs = ["dot_bf16_demotion.h"],
