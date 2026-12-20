@@ -1408,6 +1408,13 @@ absl::Status RunOptimizationPasses(
                                              gpu_version);
   }();
 
+  // ConvertMover pushes `convert<f32>(bf16)` past transposes/slices/reshapes,
+  // exposing free BF16 operands on F32 dots that were blocked earlier.
+  if (!disable_preprocess) {
+    pipeline.AddPass<DotBf16Demotion>(gpu_version);
+    pipeline.AddPass<HloDCE>();
+  }
+
   pipeline.AddPass<HloComputationDeduplicator>(
       /*mark_fusion_duplications=*/false,
       /*deduplicate_large_computations=*/ReadFastAutotuneEnabled());
@@ -2269,6 +2276,26 @@ absl::Status GpuCompiler::OptimizeHloModule(
     pipeline.AddPass<ReshapeDecomposer>();
     pipeline.AddPass<HloPassFix<MoveCopyToUsers>>();
     pipeline.AddPass<CopyToTransposeRewriter>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
+  }
+
+  // Collapse identical computations cloned by FlattenCallGraph in
+  // RunLayoutAssignmentPasses immediately after layout normalization so
+  // GemmFusion, GemmRewriter, SoftmaxRewriterTriton, and post-layout passes
+  // run once per unique while body instead of once per clone. Skip when host
+  // memory space ops are present because HostOffloader expects a flattened
+  // call graph.
+  if (ReadFastAutotuneEnabled() && !EnvVarIsOne("XLA_DISABLE_PREPROCESS") &&
+      !HasHostMemorySpaceOps(*hlo_module) &&
+      hlo_module->computation_count() > 2 &&
+      HasSameSizeNonFusionComputations(*hlo_module)) {
+    HloPassPipeline pipeline("post-layout-dedup", compilation_stats);
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/false,
+        /*deduplicate_large_computations=*/true);
+    pipeline.AddPass<HloDCE>();
     ABSL_RETURN_IF_ERROR(
         pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
             .status());

@@ -894,6 +894,46 @@ TEST_F(GemmRoutingTest, SmallBatchedLoopDotPreservesRounding) {
   EXPECT_EQ(expected, actual);
 }
 
+TEST_F(GemmRoutingTest, LargeWideningBf16ToF32OperandIsFused) {
+  // 4096 * 256 * 4 bytes = 4 MiB widening bf16->f32 operand convert.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p0 = f32[64,4096] parameter(0)
+      p1 = bf16[4096,256] parameter(1)
+      c1 = f32[4096,256] convert(p1)
+      ROOT d = f32[64,256] dot(p0, c1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(module->Verify());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kFusion);
+  MatchHloModule(*module, R"(
+    CHECK: bf16[4096,256]{{.*}} parameter(
+    CHECK: f32[4096,256]{{.*}} convert(
+    CHECK: f32[64,256]{{.*}} dot(
+    CHECK: kind=kCustom
+  )");
+}
+
+TEST_F(GemmRoutingTest, SmallWideningBf16ToF32OperandKeepsLibraryPreference) {
+  // 128 * 64 * 4 bytes = 32 KiB (< 4 MiB) widening convert keeps cuBLASLt
+  // preference under fast autotune.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p0 = f32[16,128] parameter(0)
+      p1 = bf16[128,64] parameter(1)
+      c1 = f32[128,64] convert(p1)
+      ROOT d = f32[16,64] dot(p0, c1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()),
+              IsOkAndHolds(!FastAutotuneEnabled()));
+  ASSERT_OK(module->Verify());
+}
+
 TEST_F(GemmFusionTest, ConvertOfLoopCarriedDynamicSliceIsFused) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"(
