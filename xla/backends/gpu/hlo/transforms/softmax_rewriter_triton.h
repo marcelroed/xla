@@ -25,6 +25,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -69,6 +70,15 @@ class SoftmaxRewriterTriton : public HloModulePass {
         mlir_context_(mlir_context),
         thread_pool_(thread_pool),
         mlir_context_pool_(mlir_context_pool) {}
+
+  // Besides normalization diamonds, the rewriter fuses row reduction regions:
+  // any number of reductions of the rows of a tensor together with the
+  // elementwise instructions around them, e.g. the passes of RMSNorm or a
+  // masked log-softmax. Setting the environment variable
+  // XLA_DISABLE_GPU_ROW_REDUCTION_REGIONS=1 restricts the rewriter to diamonds.
+  void set_fuse_row_reduction_regions(bool value) {
+    fuse_row_reduction_regions_ = value;
+  }
 
   absl::string_view name() const override { return "triton-softmax-rewriter"; }
 
@@ -122,6 +132,8 @@ class SoftmaxRewriterTriton : public HloModulePass {
   mlir::MLIRContext* mlir_context_;
   tsl::thread::ThreadPool* thread_pool_ = nullptr;
   MlirContextPool* mlir_context_pool_ = nullptr;
+  bool fuse_row_reduction_regions_ =
+      !EnvVarIsOne("XLA_DISABLE_GPU_ROW_REDUCTION_REGIONS");
 };
 
 }  // namespace gpu

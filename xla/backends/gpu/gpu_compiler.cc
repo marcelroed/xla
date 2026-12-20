@@ -129,6 +129,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_output_transpose_folding.h"
 #include "xla/backends/gpu/hlo/transforms/dot_strength_reduction.h"
 #include "xla/backends/gpu/hlo/transforms/double_buffer_loop_unrolling.h"
 #include "xla/backends/gpu/hlo/transforms/dus_accumulator_zero_init_elimination.h"
@@ -2648,6 +2649,12 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     // assigned at this point, so do not fold into convolutions.
     pipeline.AddPass<GpuTransposeFolding>(gpu_version,
                                           /*fold_into_convolutions=*/false);
+
+    // Fold transposes of dot results that are still separated from their dot
+    // by an elementwise instruction (e.g. the convert of a mixed precision
+    // matmul) into the dot, so that no consumer has to read a GEMM result
+    // against its layout.
+    pipeline.AddPass<DotOutputTransposeFolding>();
 
     pipeline.AddPass<ReshapeDecomposer>();
     pipeline.AddPass<ReduceDecomposer>([&](const HloInstruction* r) {

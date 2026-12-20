@@ -414,6 +414,83 @@ TEST_F(PriorityFusionTest, DoNotChangeReductionFusionToLoopFusion) {
               absl_testing::IsOkAndHolds(false));
 }
 
+// The causal short convolution of ttt-v0 d512 with the residual and the
+// reduction of the next RMSNorm: `out[t] = sum_lag w[lag] * x[t - lag]`, where
+// the three rows before the chunk come from the previous chunk.
+TEST_F(PriorityFusionTest, FusesHaloOfCausalStencilIntoStencil) {
+  absl::string_view kHlo = R"(
+    HloModule test_module
+
+    add {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT sum = f32[] add(x, y)
+    }
+
+    ENTRY main {
+      history = bf16[4,3,512]{2,1,0} parameter(0)
+      chunk = bf16[4,1024,512]{2,1,0} parameter(1)
+      residual = bf16[4,1024,512]{2,1,0} parameter(2)
+      w0 = f32[512]{0} parameter(3)
+      w1 = f32[512]{0} parameter(4)
+      w2 = f32[512]{0} parameter(5)
+      w3 = f32[512]{0} parameter(6)
+      zero = f32[] constant(0)
+      padded = bf16[4,1027,512]{2,1,0} concatenate(history, chunk), dimensions={1}
+      padded_f32 = f32[4,1027,512]{2,1,0} convert(padded)
+      w0_b = f32[4,1027,512]{2,1,0} broadcast(w0), dimensions={2}
+      lag0 = f32[4,1027,512]{2,1,0} multiply(padded_f32, w0_b)
+      pad1 = f32[4,1028,512]{2,1,0} pad(padded_f32, zero), padding=0_0x1_0x0_0
+      shift1 = f32[4,1027,512]{2,1,0} slice(pad1), slice={[0:4], [0:1027], [0:512]}
+      w1_b = f32[4,1027,512]{2,1,0} broadcast(w1), dimensions={2}
+      lag1 = f32[4,1027,512]{2,1,0} multiply(shift1, w1_b)
+      pad2 = f32[4,1029,512]{2,1,0} pad(padded_f32, zero), padding=0_0x2_0x0_0
+      shift2 = f32[4,1027,512]{2,1,0} slice(pad2), slice={[0:4], [0:1027], [0:512]}
+      w2_b = f32[4,1027,512]{2,1,0} broadcast(w2), dimensions={2}
+      lag2 = f32[4,1027,512]{2,1,0} multiply(shift2, w2_b)
+      pad3 = f32[4,1030,512]{2,1,0} pad(padded_f32, zero), padding=0_0x3_0x0_0
+      shift3 = f32[4,1027,512]{2,1,0} slice(pad3), slice={[0:4], [0:1027], [0:512]}
+      w3_b = f32[4,1027,512]{2,1,0} broadcast(w3), dimensions={2}
+      lag3 = f32[4,1027,512]{2,1,0} multiply(shift3, w3_b)
+      sum01 = f32[4,1027,512]{2,1,0} add(lag0, lag1)
+      sum012 = f32[4,1027,512]{2,1,0} add(sum01, lag2)
+      conv_padded = f32[4,1027,512]{2,1,0} add(sum012, lag3)
+      conv = f32[4,1024,512]{2,1,0} slice(conv_padded), slice={[0:4], [3:1027], [0:512]}
+      residual_f32 = f32[4,1024,512]{2,1,0} convert(residual)
+      x_new = f32[4,1024,512]{2,1,0} add(residual_f32, conv)
+      square = f32[4,1024,512]{2,1,0} multiply(x_new, x_new)
+      sum_of_squares = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add
+      ROOT tuple = (f32[4,1024]{1,0}, f32[4,1024,512]{2,1,0}) tuple(sum_of_squares, x_new)
+    })";
+  auto module = ParseAndReturnVerifiedModule(kHlo).value();
+  EXPECT_THAT(priority_fusion_.Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->RemoveUnusedComputations(), absl_testing::IsOk());
+
+  // No kernel writes the padded copy of the chunk to memory: the stencil reads
+  // the history and the chunk themselves.
+  const HloComputation* entry = module->entry_computation();
+  for (const HloInstruction* instr : entry->instructions()) {
+    if (instr->shape().IsArray()) {
+      EXPECT_NE(instr->shape().dimensions(1), 1027) << instr->ToString();
+    }
+  }
+  const HloInstruction* history = entry->parameter_instruction(0);
+  const HloInstruction* chunk = entry->parameter_instruction(1);
+  ASSERT_EQ(history->user_count(), chunk->user_count());
+  for (const HloInstruction* user : history->users()) {
+    EXPECT_TRUE(chunk->IsUserOf(user) || user->IsUserOf(chunk));
+    ASSERT_EQ(user->opcode(), HloOpcode::kFusion);
+    const HloComputation* fused = user->fused_instructions_computation();
+    EXPECT_EQ(absl::c_count_if(fused->instructions(),
+                               HloPredicateIsOp<HloOpcode::kConcatenate>),
+              1);
+    EXPECT_GE(absl::c_count_if(fused->instructions(),
+                               HloPredicateIsOp<HloOpcode::kPad>),
+              1);
+  }
+}
+
 TEST_F(PriorityFusionTest, DoNotFuseTransposeIntoReduce) {
   absl::string_view kHlo = R"(
     HloModule test_module

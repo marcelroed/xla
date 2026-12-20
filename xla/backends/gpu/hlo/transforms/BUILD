@@ -1608,6 +1608,40 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "dot_output_transpose_folding",
+    srcs = ["dot_output_transpose_folding.cc"],
+    hdrs = ["dot_output_transpose_folding.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/backends/gpu/libraries/cublas:gemm_config",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:matmul_indexing_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "dot_output_transpose_folding_test",
+    srcs = ["dot_output_transpose_folding_test.cc"],
+    deps = [
+        ":dot_output_transpose_folding",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:filecheck",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "dot_bf16_demotion",
     srcs = ["dot_bf16_demotion.cc"],
     hdrs = ["dot_bf16_demotion.h"],
@@ -3359,12 +3393,14 @@ cc_library(
         ":reduction_dimension_grouper",
         ":reduction_splitter",
         ":tree_reduction_rewriter",
+        "//xla:fast_autotune",
         "//xla:shape_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/codegen/triton:support",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/backends/gpu/hlo/analysis:gpu_fusible",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/analysis/cost_model:fusion_analysis_cache",
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
@@ -3395,6 +3431,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
     ],
 )
@@ -3422,6 +3459,7 @@ xla_cc_test(
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
+        "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status:status_matchers",
