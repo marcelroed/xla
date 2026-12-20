@@ -796,12 +796,19 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       se::SemanticVersion toolkit_version, const GemmRewriterOptions options,
       se::dnn::VersionInfo cudnn_version,
       const std::function<Decision(const HloInstruction*)>&
-          is_supported_by_cudnn_fusion)
+          is_supported_by_cudnn_fusion,
+      bool has_fp8 = true, bool has_cublas_lt_matmul = true,
+      bool has_f8_matmul = true)
       : gpu_version_(gpu_version),
         toolkit_version_(toolkit_version),
         options_(options),
         cudnn_version_(cudnn_version),
-        is_supported_by_cudnn_fusion_(is_supported_by_cudnn_fusion) {}
+        is_supported_by_cudnn_fusion_(is_supported_by_cudnn_fusion),
+        has_fp8_(has_fp8),
+        has_cublas_lt_matmul_(has_cublas_lt_matmul),
+        has_f8_matmul_(has_f8_matmul) {}
+
+  bool has_cublas_lt_matmul() const { return has_cublas_lt_matmul_; }
 
   absl::Status HandleDot(HloInstruction* instr) override {
     ABSL_ASSIGN_OR_RETURN(
@@ -821,6 +828,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
       instr = normalized_instr->mutable_operand(0);
     }
 
+    // In kFp8Only mode, if no FP8 instruction exists anywhere in the
+    // computation, neither MatchFp8Param nor IsF8Type(operand(0)) can succeed.
+    if (options_.dtype == GemmRewriterOptions::DType::kFp8Only && !has_fp8_) {
+      return absl::OkStatus();
+    }
+
     int64_t gemm_rewrite_size_threshold =
         instr->GetModule()
             ->config()
@@ -834,8 +847,11 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     }
 
     // Create a GemmBackendConfig based on the instruction.
-    ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
-                          instr->backend_config<GpuBackendConfig>());
+    GpuBackendConfig gpu_backend_config;
+    if (instr->has_backend_config()) {
+      ABSL_ASSIGN_OR_RETURN(gpu_backend_config,
+                            instr->backend_config<GpuBackendConfig>());
+    }
     GemmBackendConfig& gemm_backend_config =
         *gpu_backend_config.mutable_gemm_backend_config();
     gemm_backend_config.set_alpha_real(1.0);
@@ -886,6 +902,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                                 CreateF8CustomCall(instr, gpu_backend_config,
                                                    a.value(), b.value()));
           if (created_call) {
+            has_cublas_lt_matmul_ = true;
+            has_f8_matmul_ = true;
             return absl::OkStatus();
           }
         }
@@ -917,6 +935,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
                 gemm_custom_call_target));
         ABSL_RETURN_IF_ERROR(gemm_call->set_backend_config(gpu_backend_config));
         ABSL_RETURN_IF_ERROR(ReplaceInstruction(instr, gemm_call));
+        has_cublas_lt_matmul_ = true;
       } break;
     };
     return absl::OkStatus();
@@ -998,6 +1017,7 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
     ABSL_RETURN_IF_ERROR(
         grouped_gemm_call->set_backend_config(gpu_backend_config));
+    has_cublas_lt_matmul_ = true;
     return ReplaceInstruction(ragged_dot, grouped_gemm_call);
   }
 
@@ -1064,6 +1084,17 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleMultiply(HloInstruction* instr) override {
+    if (!has_cublas_lt_matmul_) {
+      return absl::OkStatus();
+    }
+    auto is_gemm_candidate_op = [](HloOpcode op) {
+      return op == HloOpcode::kCustomCall || op == HloOpcode::kBitcast ||
+             op == HloOpcode::kSlice;
+    };
+    if (!is_gemm_candidate_op(instr->operand(0)->opcode()) &&
+        !is_gemm_candidate_op(instr->operand(1)->opcode())) {
+      return absl::OkStatus();
+    }
     HloInstruction *alpha, *existing_gemm;
     if (Match(instr,
               m::MultiplyAnyOrder(
@@ -1092,7 +1123,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     }
 
     HloInstruction* d_scale;
-    if (Match(instr, m::MultiplyAnyOrder(
+    if (has_f8_matmul_ &&
+        Match(instr, m::MultiplyAnyOrder(
                          CublasLtMatmulF8(&existing_gemm).WithOneUser(),
                          m::Broadcast(m::Op(&d_scale)).WithOneUser()))) {
       return F8ScaleD(instr, existing_gemm, d_scale);
@@ -1186,6 +1218,10 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
   // Fuse the scaling of an FP8 GEMM into the Custom Call.
   absl::Status HandleDivide(HloInstruction* instr) override {
+    if (!has_f8_matmul_ ||
+        instr->operand(0)->opcode() != HloOpcode::kCustomCall) {
+      return absl::OkStatus();
+    }
     HloInstruction *existing_gemm, *d_scale;
     if (Match(instr, m::Divide(CublasLtMatmulF8(&existing_gemm).WithOneUser(),
                                m::Broadcast(m::Op(&d_scale)).WithOneUser()))) {
@@ -1195,8 +1231,18 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleAdd(HloInstruction* instr) override {
-    if (options_.bias_mode == GemmRewriterOptions::BiasMode::kNoBias) {
+    if (options_.bias_mode == GemmRewriterOptions::BiasMode::kNoBias ||
+        !has_cublas_lt_matmul_) {
       // See comments for `GemmRewriterOptions::BiasMode` for details.
+      return absl::OkStatus();
+    }
+    const HloOpcode op0 = instr->operand(0)->opcode();
+    const HloOpcode op1 = instr->operand(1)->opcode();
+    auto is_add_gemm_candidate = [](HloOpcode op) {
+      return op == HloOpcode::kCustomCall || op == HloOpcode::kBitcast ||
+             op == HloOpcode::kSlice || op == HloOpcode::kConvert;
+    };
+    if (!is_add_gemm_candidate(op0) && !is_add_gemm_candidate(op1)) {
       return absl::OkStatus();
     }
 
@@ -1207,7 +1253,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // Attempt to elide broadcast and fuse addition of a vector bias into
     // GEMM (including grouped matmul), including when slicing is applied to the
     // result.
-    if (Match(instr,
+    if ((op0 == HloOpcode::kBroadcast || op1 == HloOpcode::kBroadcast) &&
+        Match(instr,
               m::AddAnyOrder(
                   OptionalBitcast(&optional_bitcast,
                                   OptionalSlice(&optional_slice,
@@ -1250,7 +1297,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     //   bitcast(add(gemm(a, b), bitcast(broadcast(bias)))) ->
     //   bitcast(gemm(a, b, bitcast(broadcast(bias)))) (FuseMatrixBiasAdd)
     //
-    if (Match(instr,
+    if ((op0 == HloOpcode::kBitcast || op1 == HloOpcode::kBitcast) &&
+        (op0 == HloOpcode::kBroadcast || op1 == HloOpcode::kBroadcast) &&
+        Match(instr,
               m::AddAnyOrder(
                   m::Bitcast(CublasLtMatmulMaybeF8OrGrouped(&existing_gemm)
                                  .WithOneUser()
@@ -1283,7 +1332,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // The last stage of the transform may fail (because of any of the checks in
     // FuseMatrixBiasAdd), but if so that's okay -- we'll have done a useless
     // transformation, but it doesn't hurt anything.
-    if (Match(instr, m::AddAnyOrder(
+    if ((instr->operand(0)->opcode() == HloOpcode::kBitcast ||
+         instr->operand(1)->opcode() == HloOpcode::kBitcast) &&
+        Match(instr, m::AddAnyOrder(
                          m::Bitcast(CublasLtMatmulMaybeF8(&existing_gemm)
                                         .WithOneUser()
                                         .WithPredicate(can_fuse_matrix_bias))
@@ -1365,6 +1416,19 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleMaximum(HloInstruction* instr) override {
+    if (!has_cublas_lt_matmul_) {
+      return absl::OkStatus();
+    }
+    const HloOpcode op0 = instr->operand(0)->opcode();
+    const HloOpcode op1 = instr->operand(1)->opcode();
+    auto is_gemm_op = [](HloOpcode op) {
+      return op == HloOpcode::kCustomCall || op == HloOpcode::kBitcast ||
+             op == HloOpcode::kSlice;
+    };
+    if (!((op0 == HloOpcode::kBroadcast && is_gemm_op(op1)) ||
+          (op1 == HloOpcode::kBroadcast && is_gemm_op(op0)))) {
+      return absl::OkStatus();
+    }
     HloInstruction *existing_gemm, *zeros;
     HloInstruction* optional_slice_or_bitcast = nullptr;
     // Attempt to elide maximum and fuse ReLU activation into GEMM (including
@@ -1389,6 +1453,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   }
 
   absl::Status HandleConvert(HloInstruction* instr) override {
+    if (!has_f8_matmul_ || instr->operand(0)->opcode() != HloOpcode::kClamp) {
+      return absl::OkStatus();
+    }
     HloInstruction *clamp_lower, *clamp_upper, *existing_gemm,
         *d_scale = nullptr, *binary = nullptr;
     // Attempt to elide the scaling and conversion of the result of an FP8
@@ -2198,30 +2265,77 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // Cublas gemm overwrites the bias matrix, so fusion is only possible if the
     // gemm is the only user. CublasLt gemm can operate out-of-place.
     bool can_overwrite_bias = [bias]() {
-      if (bias->user_count() > 1) {
-        // There is another user of the data, do not overwrite it.
-        return false;
+      static const bool disable_alias_fix =
+          (std::getenv("XLA_DISABLE_GEMM_ALIAS_FIX") != nullptr &&
+           std::string_view(std::getenv("XLA_DISABLE_GEMM_ALIAS_FIX")) == "1") ||
+          (std::getenv("XLA_DISABLE_PREPROCESS") != nullptr &&
+           std::string_view(std::getenv("XLA_DISABLE_PREPROCESS")) == "1");
+      const HloInstruction* cur = bias;
+      if (!disable_alias_fix) {
+        // Walk through view/tuple-extract ops (bitcast/reshape/copy/GTE) to
+        // check whether the underlying buffer is shared or is a read-only
+        // parameter; otherwise CopyInsertion will be forced to insert a full
+        // copy of `bias` when cuBLASLt could simply run out-of-place (C != D).
+        while (true) {
+          if (cur->user_count() > 1) {
+            return false;
+          }
+          if (cur->opcode() == HloOpcode::kBitcast ||
+              cur->opcode() == HloOpcode::kReshape ||
+              cur->opcode() == HloOpcode::kCopy) {
+            cur = cur->operand(0);
+            continue;
+          }
+          if (cur->opcode() == HloOpcode::kGetTupleElement) {
+            const HloInstruction* tup = cur->operand(0);
+            int64_t idx = cur->tuple_index();
+            int same_idx_gtes = 0;
+            for (const HloInstruction* u : tup->users()) {
+              if (u->opcode() == HloOpcode::kGetTupleElement &&
+                  u->tuple_index() == idx) {
+                same_idx_gtes++;
+              }
+            }
+            if (same_idx_gtes > 1) {
+              return false;
+            }
+            if (tup->opcode() == HloOpcode::kTuple) {
+              cur = tup->operand(idx);
+              continue;
+            }
+            if (tup->opcode() == HloOpcode::kParameter) {
+              return false;
+            }
+            return true;
+          }
+          break;
+        }
+      } else {
+        if (cur->user_count() > 1) {
+          // There is another user of the data, do not overwrite it.
+          return false;
+        }
       }
 
-      if (HloPredicateIsNotOp<HloOpcode::kParameter>(bias)) {
+      if (HloPredicateIsNotOp<HloOpcode::kParameter>(cur)) {
         // Not a parameter; can overwrite.
         return true;
       }
 
       // The bias is a parameter of the computation; check if it is aliased.
-      if (!bias->parent()->IsEntryComputation()) {
+      if (!cur->parent()->IsEntryComputation()) {
         // Only the HloModule has input/output aliasing, since this is not the
         // entry computation, there are no guarantees about aliasing; do not
         // overwrite.
         return false;
       }
       const auto& in_out_alias_config =
-          bias->GetModule()->input_output_alias_config();
+          cur->GetModule()->input_output_alias_config();
       // If the parameter is aliased, we can overwrite it.
       // TODO(victorstone): The assumption when calling ParameterHasAlias is
       // that bias is not a tuple. This is why we pass {} as the argument for
       // param_index.
-      return in_out_alias_config.ParameterHasAlias(bias->parameter_number(),
+      return in_out_alias_config.ParameterHasAlias(cur->parameter_number(),
                                                    /*param_index=*/{});
     }();
     bool want_to_fuse_bias =
@@ -2686,6 +2800,9 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   se::dnn::VersionInfo cudnn_version_;
   const std::function<Decision(const HloInstruction*)>&
       is_supported_by_cudnn_fusion_;
+  bool has_fp8_ = true;
+  bool has_cublas_lt_matmul_ = true;
+  bool has_f8_matmul_ = true;
 
   // Choose cublas or cublasLt for the target of the custom call that instr will
   // be rewritten into.
@@ -2852,6 +2969,30 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
     using se::blas::ComputationType;
     using se::blas::DataType;
+    // Fast path for the common core type combinations supported on all
+    // platforms before constructing and scanning platform-specific FP8 tables.
+    if (a_dtype == b_dtype) {
+      if (compute_type == ComputationType::kF32 &&
+          scale_type == DataType::kFloat &&
+          ((a_dtype == PrimitiveType::BF16 && output_dtype == DataType::kBF16) ||
+           (a_dtype == PrimitiveType::F16 && output_dtype == DataType::kHalf) ||
+           (a_dtype == PrimitiveType::F32 && output_dtype == DataType::kFloat))) {
+        return true;
+      }
+      if (compute_type == ComputationType::kF16 &&
+          scale_type == DataType::kHalf && a_dtype == PrimitiveType::F16 &&
+          output_dtype == DataType::kHalf) {
+        return true;
+      }
+      if (compute_type == ComputationType::kI32 &&
+          a_dtype == PrimitiveType::S8 &&
+          ((scale_type == DataType::kInt32 &&
+            output_dtype == DataType::kInt32) ||
+           (scale_type == DataType::kFloat &&
+            output_dtype == DataType::kInt8))) {
+        return true;
+      }
+    }
     using TypeCombinations = std::initializer_list<std::tuple<
         ComputationType, DataType /*scale_type*/, PrimitiveType /*a_dtype*/,
         PrimitiveType /*b_dtype*/, DataType /*output_dtype*/>>;
@@ -3171,129 +3312,113 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   }
 };
 
-// Rewriter that adds a workspace to legacy cuBLAS custom calls. We run it
-// separately after gemm rewriter, so that we can do pattern matching without
-// having to match output tuples.
-class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
- public:
-  explicit GemmWorkspaceRewriteVisitor(
-      const se::GpuComputeCapability& gpu_version)
-      : gpu_version_(gpu_version) {}
+bool IsCublasCustomCallTarget(absl::string_view target) {
+  return target == kCublasLtMatmulCallTarget ||
+         target == kCublasLtMatmulF8CallTarget ||
+         target == kCublasLtGroupedMatmulCallTarget ||
+         target == kGemmCallTarget;
+}
 
-  absl::Status HandleCustomCall(HloInstruction* instr) override {
-    bool has_aux_output = false;
-    if (instr->custom_call_target() == kCublasLtMatmulCallTarget ||
-        instr->custom_call_target() == kCublasLtMatmulF8CallTarget) {
+absl::StatusOr<bool> RewriteGemmWorkspaceForCustomCall(
+    HloComputation* computation, HloInstruction* instr,
+    const se::GpuComputeCapability& gpu_version) {
+  const absl::string_view target = instr->custom_call_target();
+  if (target == kCublasLtMatmulCallTarget ||
+      target == kCublasLtMatmulF8CallTarget) {
+    if (instr->shape().IsTuple()) {
       ABSL_ASSIGN_OR_RETURN(
           const auto gpu_config,
           instr->backend_config<xla::gpu::GpuBackendConfig>());
       const xla::gpu::GemmBackendConfig& config =
           gpu_config.gemm_backend_config();
-      xla::gpu::GemmBackendConfig_Epilogue epilogue = config.epilogue();
       ABSL_ASSIGN_OR_RETURN(
-          has_aux_output,
-          xla::gpu::gpublas_lt::EpilogueHasAuxiliaryOutput(epilogue));
-
-      if (!((instr->shape().IsTuple() &&
-             instr->shape().tuple_shapes().size() ==
-                 has_aux_output + config.damax_output() + 1) ||
-            instr->shape().IsArray())) {
-        return absl::OkStatus();
+          bool has_aux_output,
+          xla::gpu::gpublas_lt::EpilogueHasAuxiliaryOutput(config.epilogue()));
+      if (instr->shape().tuple_shapes().size() !=
+          has_aux_output + config.damax_output() + 1) {
+        return false;
       }
-    } else if (instr->custom_call_target() ==
-               kCublasLtGroupedMatmulCallTarget) {
-      if (!instr->shape().IsArray()) {
-        return absl::OkStatus();
-      }
-    } else if (instr->custom_call_target() != kGemmCallTarget ||
-               !instr->shape().IsArray()) {
-      return absl::OkStatus();
+    } else if (!instr->shape().IsArray()) {
+      return false;
     }
-
-    // Pass a user-managed workspace to legacy cuBLAS operations, as
-    // otherwise cuBLAS will use its own internal pool which will be competing
-    // with XLA allocator for device memory.
-    int64_t workspace = GemmConfig::kDefaultWorkspace;
-    auto* cuda_cc = gpu_version_.cuda_compute_capability();
-    if (cuda_cc != nullptr && cuda_cc->IsAtLeastHopper()) {
-      workspace = GemmConfig::kHopperWorkspace;
+  } else if (target == kCublasLtGroupedMatmulCallTarget) {
+    if (!instr->shape().IsArray()) {
+      return false;
     }
-    auto* rocm_cc = gpu_version_.rocm_compute_capability();
-    if (rocm_cc != nullptr) {
-      if (rocm_cc->gfx_version() == "gfx942") {
-        workspace = GemmConfig::kGFX942Workspace;
-      } else if (rocm_cc->gfx_version() == "gfx950") {
-        workspace = GemmConfig::kGFX950Workspace;
-      }
-    }
-
-    // We do not know the workspace size required by cuBLAS, but we can guess
-    // that in a worst case cuBLAS will transpose all operands into tiled
-    // layout optimal for the tensor cores. It doesn't make sense to allocate a
-    // larger workspace.
-    //
-    // TODO(ezhulenev): This is not based on any measurement, just a common
-    // sense, we should tweak it to find the minimal workspace size.
-    if (instr->custom_call_target() == kGemmCallTarget) {
-      int64_t operands_byte_size = 0;
-      for (auto& operand : instr->operands()) {
-        operands_byte_size += ShapeUtil::ByteSizeOf(operand->shape());
-      }
-      workspace = std::min(workspace, operands_byte_size);
-    }
-
-    // For grouped matmul, add workspace for user args updates
-    if (instr->custom_call_target() == kCublasLtGroupedMatmulCallTarget) {
-      size_t num_groups = instr->operand(2)->shape().dimensions().back();
-      workspace = GroupedGemmConfig::kUserArgsSizeBytes * num_groups;
-    }
-
-    // Append workspace buffer to instruction outputs.
-    std::vector<Shape> output_shapes = instr->shape().IsArray()
-                                           ? std::vector<Shape>{instr->shape()}
-                                           : instr->shape().tuple_shapes();
-    output_shapes.emplace_back(ShapeUtil::MakeShape(S8, {workspace}));
-    Shape output_shape = ShapeUtil::MakeTupleShape(output_shapes);
-
-    // Clone custom call with a new shape.
-    HloInstruction* new_call = instr->AddInstruction(
-        instr->CloneWithNewOperands(output_shape, instr->operands()));
-
-    // Update operand aliasing if it was a fused gemm with aliased output.
-    auto* custom_call = xla::Cast<HloCustomCallInstruction>(new_call);
-    if (!custom_call->output_operand_aliasing().empty()) {
-      // Get the original aliasing and update the tuple index to 0
-      // (since we're wrapping in a tuple with workspace)
-      auto original_aliasing = instr->output_operand_aliasing();
-      std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
-          new_aliasing;
-      new_aliasing.reserve(original_aliasing.size());
-      for (const auto& alias : original_aliasing) {
-        new_aliasing.push_back({ShapeIndex{0}, alias.second});
-      }
-      custom_call->set_output_to_operand_aliasing(new_aliasing);
-    }
-
-    if (instr->shape().IsTuple()) {
-      for (auto user : instr->users()) {
-        HloGetTupleElementInstruction* user_get_tuple =
-            DynCast<HloGetTupleElementInstruction>(user);
-        TF_RET_CHECK(user_get_tuple);
-        HloInstruction* get_output =
-            instr->AddInstruction(HloInstruction::CreateGetTupleElement(
-                new_call, user_get_tuple->tuple_index()));
-        ABSL_RETURN_IF_ERROR(ReplaceInstruction(user_get_tuple, get_output));
-      }
-      return absl::OkStatus();
-    }
-    HloInstruction* get_output = instr->AddInstruction(
-        HloInstruction::CreateGetTupleElement(new_call, 0));
-    return ReplaceInstruction(instr, get_output);
+  } else if (target != kGemmCallTarget || !instr->shape().IsArray()) {
+    return false;
   }
 
- private:
-  se::GpuComputeCapability gpu_version_;
-};
+  int64_t workspace = GemmConfig::kDefaultWorkspace;
+  auto* cuda_cc = gpu_version.cuda_compute_capability();
+  if (cuda_cc != nullptr && cuda_cc->IsAtLeastHopper()) {
+    workspace = GemmConfig::kHopperWorkspace;
+  }
+  auto* rocm_cc = gpu_version.rocm_compute_capability();
+  if (rocm_cc != nullptr) {
+    if (rocm_cc->gfx_version() == "gfx942") {
+      workspace = GemmConfig::kGFX942Workspace;
+    } else if (rocm_cc->gfx_version() == "gfx950") {
+      workspace = GemmConfig::kGFX950Workspace;
+    }
+  }
+
+  if (target == kGemmCallTarget) {
+    int64_t operands_byte_size = 0;
+    for (auto& operand : instr->operands()) {
+      operands_byte_size += ShapeUtil::ByteSizeOf(operand->shape());
+    }
+    workspace = std::min(workspace, operands_byte_size);
+  }
+
+  if (target == kCublasLtGroupedMatmulCallTarget) {
+    size_t num_groups = instr->operand(2)->shape().dimensions().back();
+    workspace = GroupedGemmConfig::kUserArgsSizeBytes * num_groups;
+  }
+
+  std::vector<Shape> output_shapes = instr->shape().IsArray()
+                                         ? std::vector<Shape>{instr->shape()}
+                                         : instr->shape().tuple_shapes();
+  output_shapes.emplace_back(ShapeUtil::MakeShape(S8, {workspace}));
+  Shape output_shape = ShapeUtil::MakeTupleShape(output_shapes);
+
+  HloInstruction* new_call = instr->AddInstruction(
+      instr->CloneWithNewOperands(output_shape, instr->operands()));
+
+  auto* custom_call = xla::Cast<HloCustomCallInstruction>(new_call);
+  if (!custom_call->output_operand_aliasing().empty()) {
+    auto original_aliasing = instr->output_operand_aliasing();
+    std::vector<std::pair<ShapeIndex, std::pair<int64_t, ShapeIndex>>>
+        new_aliasing;
+    new_aliasing.reserve(original_aliasing.size());
+    for (const auto& alias : original_aliasing) {
+      new_aliasing.push_back({ShapeIndex{0}, alias.second});
+    }
+    custom_call->set_output_to_operand_aliasing(new_aliasing);
+  }
+
+  if (instr->shape().IsTuple()) {
+    std::vector<HloInstruction*> users(instr->users().begin(),
+                                       instr->users().end());
+    bool replaced_any = false;
+    for (HloInstruction* user : users) {
+      HloGetTupleElementInstruction* user_get_tuple =
+          DynCast<HloGetTupleElementInstruction>(user);
+      TF_RET_CHECK(user_get_tuple);
+      HloInstruction* get_output =
+          instr->AddInstruction(HloInstruction::CreateGetTupleElement(
+              new_call, user_get_tuple->tuple_index()));
+      ABSL_RETURN_IF_ERROR(
+          computation->ReplaceInstruction(user_get_tuple, get_output));
+      replaced_any = true;
+    }
+    return replaced_any;
+  }
+  HloInstruction* get_output = instr->AddInstruction(
+      HloInstruction::CreateGetTupleElement(new_call, 0));
+  ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(instr, get_output));
+  return true;
+}
 
 absl::StatusOr<bool> RunOnComputation(
     HloComputation* computation, se::GpuComputeCapability gpu_version,
@@ -3301,12 +3426,94 @@ absl::StatusOr<bool> RunOnComputation(
     se::dnn::VersionInfo cudnn_version,
     const std::function<Decision(const HloInstruction*)>&
         is_supported_by_cudnn_fusion) {
+  bool has_dot = false;
+  bool has_ragged_dot = false;
+  bool has_fp8 = false;
+  bool has_cublas_custom_call = false;
+  bool has_f8_matmul = false;
+  bool has_multi_batch_dot = false;
+  for (const HloInstruction* instr : computation->instructions()) {
+    if (!has_fp8 && IsF8Type(instr)) {
+      has_fp8 = true;
+    }
+    const HloOpcode op = instr->opcode();
+    if (op == HloOpcode::kDot) {
+      has_dot = true;
+      if (instr->dot_dimension_numbers().lhs_batch_dimensions_size() >= 2) {
+        has_multi_batch_dot = true;
+      }
+    } else if (op == HloOpcode::kRaggedDot) {
+      has_ragged_dot = true;
+    } else if (op == HloOpcode::kCustomCall) {
+      const absl::string_view target = instr->custom_call_target();
+      if (IsCublasCustomCallTarget(target)) {
+        has_cublas_custom_call = true;
+        if (target == kCublasLtMatmulF8CallTarget) {
+          has_f8_matmul = true;
+        }
+      }
+    }
+  }
+
+  if (!has_dot && !has_ragged_dot && !has_cublas_custom_call) {
+    return false;
+  }
+
+  // In kFp8Only mode without any FP8 instructions, ragged dots, or existing
+  // cuBLAS custom calls, the only possible rewrite is NormalizeBatchDimensions
+  // on a multi-batch kDot whose layouts are unsupported by cuBLAS. Check only
+  // those dots and skip both full-computation DFS walks when none need it.
+  if (options.dtype == GemmRewriterOptions::DType::kFp8Only && !has_fp8 &&
+      !has_ragged_dot && !has_cublas_custom_call) {
+    if (!has_multi_batch_dot) {
+      return false;
+    }
+    bool needs_batch_normalization = false;
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() != HloOpcode::kDot ||
+          instr->dot_dimension_numbers().lhs_batch_dimensions_size() < 2) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          bool is_supported_matmul,
+          IsCublasSupportedMatMul(*instr,
+                                  /*allow_matrix_vector_multiplication=*/true));
+      if (!is_supported_matmul) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(auto dims, DotOperandDims::FromDot(instr));
+      if (!CublasSupportsLayouts(*instr, dims)) {
+        needs_batch_normalization = true;
+        break;
+      }
+    }
+    if (!needs_batch_normalization) {
+      return false;
+    }
+  }
+
   GemmRewriterVisitor visitor(gpu_version, toolkit_version, options,
-                              cudnn_version, is_supported_by_cudnn_fusion);
+                              cudnn_version, is_supported_by_cudnn_fusion,
+                              has_fp8, has_cublas_custom_call, has_f8_matmul);
   ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
-  GemmWorkspaceRewriteVisitor workspace_visitor(gpu_version);
-  ABSL_RETURN_IF_ERROR(computation->Accept(&workspace_visitor));
-  return visitor.changed() || workspace_visitor.changed();
+
+  bool workspace_changed = false;
+  if (has_cublas_custom_call || visitor.has_cublas_lt_matmul()) {
+    std::vector<HloInstruction*> cublas_calls;
+    for (HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() == HloOpcode::kCustomCall && !instr->IsDead() &&
+          IsCublasCustomCallTarget(instr->custom_call_target())) {
+        cublas_calls.push_back(instr);
+      }
+    }
+    for (HloInstruction* call : cublas_calls) {
+      ABSL_ASSIGN_OR_RETURN(
+          bool call_changed,
+          RewriteGemmWorkspaceForCustomCall(computation, call, gpu_version));
+      workspace_changed |= call_changed;
+    }
+  }
+  return visitor.changed() || workspace_changed;
 }
 
 }  // anonymous namespace

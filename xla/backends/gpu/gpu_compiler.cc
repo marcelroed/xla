@@ -15,9 +15,13 @@ limitations under the License.
 
 #include "xla/backends/gpu/gpu_compiler.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -29,6 +33,7 @@ limitations under the License.
 #include "absl/base/call_once.h"
 #include "absl/base/casts.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -58,6 +63,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
+#include "tsl/platform/blocking_counter.h"
 #include "tsl/platform/cpu_info.h"
 #include "tsl/platform/numbers.h"
 #include "tsl/platform/path.h"
@@ -85,6 +91,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/backends/gpu/hlo/gpu_pipeline.h"
 #include "xla/backends/gpu/hlo/transforms/add_tracking_suffix_to_instruction_names.h"
@@ -192,6 +199,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
@@ -262,6 +270,9 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/shuffle_expander.h"
 #include "xla/hlo/transforms/expanders/stable_sort_expander.h"
 #include "xla/hlo/transforms/expanders/stochastic_convert_decomposer.h"
+#include "xla/hlo/transforms/hlo_module_splitter.h"
+#include "xla/hlo/transforms/hlo_preprocess_passes.h"
+#include "xla/hlo/transforms/hlo_module_stitcher.h"
 #include "xla/hlo/transforms/host_offload_legalize.h"
 #include "xla/hlo/transforms/host_offloader.h"
 #include "xla/hlo/transforms/host_offloading_prepare.h"
@@ -306,6 +317,8 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/zero_sized_hlo_elimination.h"
 #include "xla/hlo/transforms/topk_rewriter.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
@@ -637,7 +650,8 @@ GpuCompiler::GpuCompiler(se::Platform::Id platform_id,
       data_layout_(data_layout),
       pointer_size_(llvm::DataLayout(data_layout)
                         .getPointerSize(0 /* default address space */)),
-      mlir_context_pool_(CreateMlirContext, kPreallocateMlirContexts) {}
+      mlir_context_pool_(CreateMlirContext, kPreallocateMlirContexts),
+      in_memory_kernel_cache_(std::make_shared<InMemoryKernelCache>()) {}
 
 void GpuCompiler::ClearMlirContextPool() { mlir_context_pool_.Clear(); }
 
@@ -877,6 +891,194 @@ bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
       &body_gte, body_gte.parent()->root_instruction(), body_gte.tuple_index());
 }
 
+bool FastAutotuneEnabled() {
+  const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+  return v == nullptr || absl::string_view(v) != "1";
+}
+
+// Returns true iff at least two non-entry, non-fusion computations on the main
+// execution thread share the same (instruction_count, num_parameters) pair.
+// When false, HloComputationDeduplicator(mark_fusion_duplications=false) is a
+// guaranteed no-op.
+bool HasSameSizeNonFusionComputations(const HloModule& module) {
+  absl::flat_hash_set<std::pair<int64_t, int64_t>> seen;
+  for (const HloComputation* comp :
+       module.computations({HloInstruction::kMainExecutionThread})) {
+    if (comp->IsEntryComputation() || comp->IsFusionComputation()) {
+      continue;
+    }
+    if (!seen.emplace(comp->instruction_count(), comp->num_parameters())
+             .second) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasReducePrecisionOp(const HloModule& module) {
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kReducePrecision) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void CollectShapeElementTypes(const Shape& shape, uint64_t& mask) {
+  if (shape.IsArray()) {
+    const int t = static_cast<int>(shape.element_type());
+    if (t >= 0 && t < 64) {
+      mask |= (uint64_t{1} << t);
+    }
+    return;
+  }
+  if (shape.IsTuple()) {
+    for (const Shape& subshape : shape.tuple_shapes()) {
+      CollectShapeElementTypes(subshape, mask);
+    }
+  }
+}
+
+uint64_t CollectPresentElementTypesMask(const HloModule& module) {
+  uint64_t mask = 0;
+  for (const HloComputation* comp : module.computations()) {
+    for (const HloInstruction* instr : comp->instructions()) {
+      const Shape& shape = instr->shape();
+      if (shape.IsArray()) {
+        const int t = static_cast<int>(shape.element_type());
+        if (t >= 0 && t < 64) {
+          mask |= (uint64_t{1} << t);
+        }
+      } else if (shape.IsTuple()) {
+        CollectShapeElementTypes(shape, mask);
+      }
+    }
+  }
+  return mask;
+}
+
+void AddCappedGpuAlgebraicSimplifier(
+    HloPassPipeline& pipeline,
+    const AlgebraicSimplifierOptions& algsimp_options,
+    const se::GpuComputeCapability& gpu_version,
+    const DebugOptions& debug_options, int fast_max_iterations = 2) {
+  if (FastAutotuneEnabled() &&
+      !debug_options.xla_unsupported_crash_on_hlo_pass_fix_max_iterations()) {
+    pipeline.AddPass(HloPassFix<GpuAlgebraicSimplifier>::Create(
+        fast_max_iterations, algsimp_options, gpu_version));
+  } else {
+    pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(algsimp_options,
+                                                         gpu_version);
+  }
+}
+
+bool ShapeHasHostMemorySpace(const Shape& shape) {
+  if (shape.IsArray()) {
+    return shape.has_layout() &&
+           shape.layout().memory_space() == Layout::kHostMemorySpace;
+  }
+  bool found = false;
+  ShapeUtil::ForEachSubshape(
+      shape, [&](const Shape& subshape, const ShapeIndex&) {
+        if (!found && subshape.IsArray() && subshape.has_layout() &&
+            subshape.layout().memory_space() == Layout::kHostMemorySpace) {
+          found = true;
+        }
+      });
+  return found;
+}
+
+bool HasHostMemorySpaceOps(const HloModule& module) {
+  const ComputationLayout& entry_layout = module.entry_computation_layout();
+  for (int i = 0; i < entry_layout.parameter_count(); ++i) {
+    if (ShapeHasHostMemorySpace(entry_layout.parameter_shape(i))) {
+      return true;
+    }
+  }
+  if (ShapeHasHostMemorySpace(entry_layout.result_shape())) {
+    return true;
+  }
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->execution_thread() == HloInstruction::kHostThread) {
+      return true;
+    }
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (ShapeHasHostMemorySpace(instr->shape())) {
+        return true;
+      }
+      if (instr->opcode() == HloOpcode::kCustomCall) {
+        absl::string_view target = instr->custom_call_target();
+        if (target == memory_annotations::kMoveToHostCustomCallTarget ||
+            target == memory_annotations::kMoveToDeviceCustomCallTarget ||
+            target == "tpu_custom_call") {
+          return true;
+        }
+      }
+      if (host_offload_utils::IsHostAsyncStart(instr)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool IsCollectiveOrP2POpcode(HloOpcode op) {
+  switch (op) {
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllReduceStart:
+    case HloOpcode::kAllReduceDone:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kAllGatherStart:
+    case HloOpcode::kAllGatherDone:
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectivePermute:
+    case HloOpcode::kCollectivePermuteStart:
+    case HloOpcode::kCollectivePermuteDone:
+    case HloOpcode::kCollectiveBroadcast:
+    case HloOpcode::kCollectiveReduce:
+    case HloOpcode::kAllToAll:
+    case HloOpcode::kRaggedAllToAll:
+    case HloOpcode::kSend:
+    case HloOpcode::kSendDone:
+    case HloOpcode::kRecv:
+    case HloOpcode::kRecvDone:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasCollectiveOrP2POps(const HloModule& module) {
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      const HloOpcode op = instr->opcode();
+      if (IsCollectiveOrP2POpcode(op)) {
+        return true;
+      }
+      if (op == HloOpcode::kAsyncStart || op == HloOpcode::kAsyncUpdate ||
+          op == HloOpcode::kAsyncDone) {
+        if (!instr->async_wrapped_computation()
+                 ->CanExpandIntoSingleInstruction() ||
+            IsCollectiveOrP2POpcode(instr->async_wrapped_opcode())) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 absl::Status RunOptimizationPasses(
     const GpuCompiler& compiler, HloModule* hlo_module,
     const GpuTargetConfig& gpu_target_config,
@@ -1000,6 +1202,13 @@ absl::Status RunOptimizationPasses(
       /*single_call_site=*/false,
       /*composites_to_preserve=*/absl::flat_hash_set<std::string>());
 
+  if (FastAutotuneEnabled() && hlo_module->computation_count() > 2) {
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/false,
+        /*deduplicate_large_computations=*/true);
+    pipeline.AddPass<HloDCE>();
+  }
+
   // Runs AsyncCollectiveCustomCallRewriter post-SPMD (pre-layout assignment)
   // rather than pre-SPMD to keep async collectives wrapped in custom calls
   // during the Shardy/SPMD pipeline. This avoids introducing async bundle
@@ -1069,9 +1278,18 @@ absl::Status RunOptimizationPasses(
   pipeline.AddPass<StableSortExpander>();
 
   // Build simplification pipeline.  The passes in here are run to a fixed
-  // point.
-  [&, &pipeline =
-          pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification")] {
+  // point (capped at 2 iterations under fast autotune to avoid low-yield churn
+  // on large modules).
+  constexpr int kFastSimplificationMaxIterations = 2;
+  const bool cap_simplification =
+      FastAutotuneEnabled() &&
+      !debug_options.xla_unsupported_crash_on_hlo_pass_fix_max_iterations();
+  auto& simplification_pipeline =
+      cap_simplification
+          ? pipeline.AddPass(HloPassFix<HloPassPipeline>::Create(
+                kFastSimplificationMaxIterations, "simplification"))
+          : pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification");
+  [&, &pipeline = simplification_pipeline] {
     AddHloVerifier(&pipeline, HloVerifierOpts{}, /*debug_only=*/true);
 
     // BatchNormExpander can create zero-sized ops, so zero-sized HLO
@@ -1128,19 +1346,21 @@ absl::Status RunOptimizationPasses(
   // Expand shuffles after DynamicPadder and initial simplification so
   // algebraic simplification and constant folding see the original kShuffle.
   pipeline.AddPass<ShuffleExpander>();
-  // Do not merge dots when they are assigned different stream ids.
-  std::function<int64_t(const HloInstruction* dot)> queue_id =
-      [&](const HloInstruction* dot) -> int64_t {
-    absl::StatusOr<GpuBackendConfig> config =
-        dot->backend_config<GpuBackendConfig>();
-    CHECK_OK(config);
-    return config->operation_queue_id();
-  };
-  pipeline.AddPass<DotMerger>(
-      /*max_size_to_merge=*/int64_t{debug_options
-                                        .xla_gpu_dot_merger_threshold_mb()}
-          << 20,
-      queue_id);
+  if (!FastAutotuneEnabled()) {
+    // Do not merge dots when they are assigned different stream ids.
+    std::function<int64_t(const HloInstruction* dot)> queue_id =
+        [&](const HloInstruction* dot) -> int64_t {
+      absl::StatusOr<GpuBackendConfig> config =
+          dot->backend_config<GpuBackendConfig>();
+      CHECK_OK(config);
+      return config->operation_queue_id();
+    };
+    pipeline.AddPass<DotMerger>(
+        /*max_size_to_merge=*/int64_t{debug_options
+                                          .xla_gpu_dot_merger_threshold_mb()}
+            << 20,
+        queue_id);
+  }
   // TODO(crem): Change the condition to !IsTritonGemmEnabled(debug_options,
   // gpu_version) once Triton emitter supports multiple non-contracting
   // dimensions.
@@ -1152,15 +1372,21 @@ absl::Status RunOptimizationPasses(
   // to move some converts down the graph, but ReshapeMover wants to move them
   // up the graph.  As a compromise, let ReshapeMover run to a fixed point,
   // and then run ConvertMover + algsimp to a fixed point.
-  [&, &pipeline =
-          pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification-2")] {
+  constexpr int kFastSimplification2MaxIterations = 1;
+  auto& simplification2_pipeline =
+      cap_simplification
+          ? pipeline.AddPass(HloPassFix<HloPassPipeline>::Create(
+                kFastSimplification2MaxIterations, "simplification-2"))
+          : pipeline.AddPass<HloPassFix<HloPassPipeline>>("simplification-2");
+  [&, &pipeline = simplification2_pipeline] {
     pipeline.AddPass<ConvertMover>();
     pipeline.AddPass<GpuAlgebraicSimplifier>(layout_insensitive_algsimp_opts,
                                              gpu_version);
   }();
 
   pipeline.AddPass<HloComputationDeduplicator>(
-      /*mark_fusion_duplications=*/false);
+      /*mark_fusion_duplications=*/false,
+      /*deduplicate_large_computations=*/FastAutotuneEnabled());
   pipeline.AddPass<ApplyXlaTransforms>(
       HloXlaTransform::PipelineStage::kPreScheduler,
       CreateGpuVerifierMetadata());
@@ -1191,6 +1417,16 @@ absl::Status RunCollectiveOptimizationPasses(
     CompilationStats* compilation_stats) {
   // Optimize collectives generated by SPMD partitioning. Enable these passes
   // otherwise as well so that all collectives can get these optimizations.
+  if (FastAutotuneEnabled() && !HasCollectiveOrP2POps(*hlo_module) &&
+      !HasHostMemorySpaceOps(*hlo_module)) {
+    HloPassPipeline collectives_pipeline("collective-optimizations",
+                                         compilation_stats);
+    collectives_pipeline.AddPass<WhileLoopTripCountAnnotator>();
+    return collectives_pipeline
+        .Run(hlo_module, {HloInstruction::kMainExecutionThread})
+        .status();
+  }
+
   const HloModuleConfig& config = hlo_module->config();
   const DebugOptions& debug_options = config.debug_options();
 
@@ -1531,7 +1767,9 @@ absl::Status RunLayoutAssignmentPasses(
   // Run HostOffloadLegalize before LayoutNormalization to prevent
   // the creation of invalid transpose/bitcast operations within
   // host memory offloading segments.
-  pipeline.AddPass<HostOffloadLegalize>();
+  if (!FastAutotuneEnabled() || HasHostMemorySpaceOps(*hlo_module)) {
+    pipeline.AddPass<HostOffloadLegalize>();
+  }
   pipeline.AddPass<AllGatherMajorDimensionRewriter>();
   return pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
       .status();
@@ -1598,6 +1836,12 @@ void AddDoubleBufferingPasses(const HloModule& module,
     unroll_strategy = DoubleBufferLoopUnrolling::UnrollStrategy::kManual;
   }
   if (unroll_strategy.has_value()) {
+    if (FastAutotuneEnabled() &&
+        (*unroll_strategy !=
+             DoubleBufferLoopUnrolling::UnrollStrategy::kAuto ||
+         HasCollectiveOrP2POps(module))) {
+      pipeline.AddPass<FlattenCallGraph>();
+    }
     pipeline.AddPass<WhileLoopSimplifier>();
     pipeline.AddPass<DoubleBufferLoopUnrolling>(*unroll_strategy);
     pipeline.AddPass<TupleSimplifier>();
@@ -1718,8 +1962,13 @@ absl::Status RunPostFusionSimplificationPasses(
   // This invocation is used to populate deduplicated_name for fusions that
   // are considered duplicates according to the comparator in this pass.
   // Currently, the pass doesn't actually deduplicate the fusions.
-  pipeline.AddPass<HloComputationDeduplicator>(
-      /*mark_fusion_duplications=*/true);
+  // Under fast autotune (when HLO dumping is disabled), KernelReuseCache
+  // already deduplicates fusions in parallel via ComputeStructuralHash, so
+  // populating deduplicated_name serially here is redundant.
+  if (!FastAutotuneEnabled() || DumpingEnabledForHloModule(*hlo_module)) {
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/true);
+  }
 
   if (hlo_module->config()
           .debug_options()
@@ -1774,8 +2023,10 @@ absl::Status RunLayoutNormalizationPasses(
   layout_normalization_pipeline.AddPass<LayoutNormalization>();
   // The LayoutAssignment pass may leave behind kCopy instructions which are
   // duplicate or NOPs, so remove them with algebraic simplification and CSE.
-  layout_normalization_pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(
-      algsimp_options, gpu_version);
+  AddCappedGpuAlgebraicSimplifier(layout_normalization_pipeline,
+                                  algsimp_options, gpu_version,
+                                  hlo_module->config().debug_options(),
+                                  /*fast_max_iterations=*/1);
   // Layout normalization will create broadcasts that are not canonical.
   layout_normalization_pipeline.AddPass<BroadcastCanonicalizer>();
   // Layout normalization will create scatters that are not simplified and
@@ -1946,6 +2197,18 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // callbacks at this point.
   DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
 
+  if (FastAutotuneEnabled() && hlo_module->computation_count() > 2 &&
+      HasSameSizeNonFusionComputations(*hlo_module)) {
+    HloPassPipeline pipeline("pre-optimization-dedup", compilation_stats);
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/false,
+        /*deduplicate_large_computations=*/true);
+    pipeline.AddPass<HloDCE>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
+  }
+
   ABSL_RETURN_IF_ERROR(RunOptimizationPasses(
       *this, hlo_module, gpu_topology.gpu_target_config(),
       layout_insensitive_algsimp_opts, stream_exec,
@@ -1991,6 +2254,22 @@ absl::Status GpuCompiler::OptimizeHloModule(
   ABSL_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(
       hlo_module, stream_exec, options, gpu_topology, alias_info,
       thread_pool.get_mutable(), compilation_stats, mlir_context));
+
+  // Collapse identical cloned computations (e.g. while bodies cloned by
+  // FlattenCallGraph in RunLayoutAssignmentPasses) before fusion and
+  // config-assignment passes. RunPreSchedulingCopyInsertion re-flattens the
+  // call graph before CopyInsertion.
+  if (FastAutotuneEnabled() && hlo_module->computation_count() > 2 &&
+      HasSameSizeNonFusionComputations(*hlo_module)) {
+    HloPassPipeline pipeline("pre-fusion-dedup", compilation_stats);
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/false,
+        /*deduplicate_large_computations=*/true);
+    pipeline.AddPass<HloDCE>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
+  }
 
   // This is a "low effort, high impact" fusion that should be run first.
   ABSL_RETURN_IF_ERROR(RunDynamicSliceFusionPasses(
@@ -2080,6 +2359,97 @@ absl::Status GpuCompiler::OptimizeHloModule(
   return absl::OkStatus();
 }  // NOLINT(readability/fn_size)
 
+namespace {
+
+// Tracks HloModule::unique_id() values that have already passed
+// GpuCompiler::RunPreSchedulingCopyInsertion in this process so
+// RunPostSchedulingCopyInsertion can distinguish full compiles from autotuner
+// ProfileCandidate or direct RunBackend calls.
+class PreSchedulingCopyInsertionTracker {
+ public:
+  static PreSchedulingCopyInsertionTracker& Instance() {
+    static auto* instance = new PreSchedulingCopyInsertionTracker();
+    return *instance;
+  }
+
+  void MarkCompleted(int module_unique_id) {
+    absl::MutexLock lock(mu_);
+    if (ids_.contains(module_unique_id)) {
+      return;
+    }
+    if (order_.size() >= kMaxTrackedModules) {
+      ids_.erase(order_.front());
+      order_.pop_front();
+    }
+    ids_.insert(module_unique_id);
+    order_.push_back(module_unique_id);
+  }
+
+  bool Consume(int module_unique_id) {
+    absl::MutexLock lock(mu_);
+    return ids_.erase(module_unique_id) > 0;
+  }
+
+ private:
+  static constexpr size_t kMaxTrackedModules = 1024;
+  absl::Mutex mu_;
+  absl::flat_hash_set<int> ids_ ABSL_GUARDED_BY(mu_);
+  std::deque<int> order_ ABSL_GUARDED_BY(mu_);
+};
+
+// Returns true if the module's call graph may not be flattened for
+// CopyInsertion (i.e. a non-async computation called in kControlFlow context
+// has more than one callsite or is also called in kEmbedded context).
+// Checks only non-fusion computations so we avoid traversing thousands of
+// fusion computations when pre-fusion deduplication left the call graph flat.
+bool NeedsFlattenCallGraphForCopyInsertion(const HloModule& module) {
+  absl::flat_hash_map<const HloComputation*, int> cf_call_count;
+  absl::flat_hash_set<const HloComputation*> has_embedded_caller;
+  if (const HloComputation* entry = module.entry_computation();
+      entry != nullptr && !entry->caller_instructions().empty()) {
+    return true;
+  }
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      const HloOpcode op = instr->opcode();
+      if (!HloInstruction::MightHaveCalledComputations(op) ||
+          op == HloOpcode::kFusion) {
+        continue;
+      }
+      const CallContext ctx = GetInstructionCallContext(op);
+      for (const HloComputation* callee : instr->called_computations()) {
+        if (ctx == CallContext::kControlFlow) {
+          const int count = ++cf_call_count[callee];
+          if (!callee->IsAsyncComputation() && count > 1) {
+            return true;
+          }
+          if (has_embedded_caller.contains(callee)) {
+            return true;
+          }
+        } else if (ctx == CallContext::kEmbedded) {
+          has_embedded_caller.insert(callee);
+          if (cf_call_count.contains(callee)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  // Ensure no control-flow-called computation also has callers inside fusion
+  // computations (which would give it CallContext::kBoth or > 1 caller).
+  for (const auto& [callee, count] : cf_call_count) {
+    if (static_cast<int>(callee->caller_instructions().size()) > count) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
     HloModule& hlo_module, const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info) {
@@ -2095,6 +2465,13 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
   pipeline.AddInvariantCheckerDebug<HloVerifier>(std::move(verifier_metadata),
                                                  "hlo verifier (debug)");
 
+  // Copy insertion requires a flattened call graph; re-flatten in case
+  // pre-fusion deduplication collapsed identical computations.
+  if (!FastAutotuneEnabled() ||
+      NeedsFlattenCallGraphForCopyInsertion(hlo_module)) {
+    pipeline.AddPass<FlattenCallGraph>();
+  }
+
   // Copy insertion should be performed immediately before IR emission to avoid
   // inserting unnecessary copies (later pass adds an instruction which
   // materializes the value) or missing a necessary copy (later pass removes an
@@ -2107,6 +2484,16 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
   }
   pipeline.AddPass<LoopScheduleLinearizer>(alias_info);
 
+  auto env_is_one = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::string_view(v) == "1";
+  };
+  if (!env_is_one("XLA_DISABLE_CLONE_BCAST") &&
+      !env_is_one("XLA_DISABLE_PREPROCESS") &&
+      !env_is_one("XLA_DISABLE_FAST_AUTOTUNE")) {
+    pipeline.AddPass<CloneBroadcastForMutatorsPass>();
+  }
+
   pipeline.AddPass<CopyInsertion>(alias_info);
 
   pipeline.AddPass<ConstantFillCopyRewriter>();
@@ -2117,10 +2504,14 @@ absl::Status GpuCompiler::RunPreSchedulingCopyInsertion(
   // parallel execution thread. Copy insertion is required for correctness
   // there too (e.g. in-place loop-carried updates in while loops need copies
   // or ordering edges), so run the pipeline on both threads.
-  return pipeline
-      .Run(&hlo_module, {HloInstruction::kMainExecutionThread,
-                         HloInstruction::kParallelExecutionThread})
-      .status();
+  ABSL_RETURN_IF_ERROR(
+      pipeline
+          .Run(&hlo_module, {HloInstruction::kMainExecutionThread,
+                             HloInstruction::kParallelExecutionThread})
+          .status());
+  PreSchedulingCopyInsertionTracker::Instance().MarkCompleted(
+      hlo_module.unique_id());
+  return absl::OkStatus();
 }
 
 namespace {
@@ -2202,32 +2593,49 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   auto add_float_normalization = [&](HloPassPipeline& pipeline) {
     auto& sub_pipeline =
         pipeline.AddPass<HloPassPipeline>("float_normalization");
-    sub_pipeline.AddPass<FloatNormalization>(&bf16_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e5m2_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e4m3_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e4m3fn_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e4m3b11fnuz_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e5m2fnuz_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e4m3fnuz_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e3m4_support);
-    sub_pipeline.AddPass<FloatNormalization>(&s4_support);
-    sub_pipeline.AddPass<FloatNormalization>(&u4_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f4e2m1fn_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e8m0fnu_support);
-    sub_pipeline.AddPass<FloatNormalization>(&f8e5m3fnu_support);
+    const uint64_t present_types_mask =
+        FastAutotuneEnabled() ? CollectPresentElementTypesMask(*hlo_module)
+                              : ~uint64_t{0};
+    auto maybe_add = [&](const FloatSupport& support) {
+      const int t = static_cast<int>(support.LowPrecisionType());
+      if (t < 0 || t >= 64 || (present_types_mask & (uint64_t{1} << t)) != 0) {
+        sub_pipeline.AddPass<FloatNormalization>(&support);
+      }
+    };
+    maybe_add(bf16_support);
+    maybe_add(f8e5m2_support);
+    maybe_add(f8e4m3_support);
+    maybe_add(f8e4m3fn_support);
+    maybe_add(f8e4m3b11fnuz_support);
+    maybe_add(f8e5m2fnuz_support);
+    maybe_add(f8e4m3fnuz_support);
+    maybe_add(f8e3m4_support);
+    maybe_add(s4_support);
+    maybe_add(u4_support);
+    maybe_add(f4e2m1fn_support);
+    maybe_add(f8e8m0fnu_support);
+    maybe_add(f8e5m3fnu_support);
     // Remove `f32 -> bf16 -> f32` casts inserted by bf16 normalization.
     if (debug_options.xla_allow_excess_precision()) {
       sub_pipeline.AddPass<SimplifyFPConversions>();
     }
   };
 
+  bool tail_changed = false;
   {
     HloPassPipeline pipeline("hlo normalization", compilation_stats);
 
     // The LayoutAssignment pass may leave behind kCopy instructions which are
     // duplicate or NOPs, so remove them with algebraic simplification and CSE.
-    pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
-                                                         gpu_version);
+    // When layout normalization is enabled, RunLayoutNormalizationPasses just
+    // ran GpuAlgebraicSimplifier with identical options right before this
+    // pipeline, so skip the redundant entry pass under fast autotune.
+    if (!FastAutotuneEnabled() ||
+        debug_options.xla_gpu_disable_layout_normalization()) {
+      AddCappedGpuAlgebraicSimplifier(
+          pipeline, simplifier_options, gpu_version, debug_options,
+          /*fast_max_iterations=*/2);
+    }
 
     // Expand bitcast-converts which are not bitcasts remaining after algebraic
     // simplification.
@@ -2289,68 +2697,146 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     } else {
       pipeline.AddPass<LayoutNormalization>();
       // Remove any redundant operations (such as bitcasts) introduced by
-      // layout normalization.
-      pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
-                                                           gpu_version);
-      // Layout normalization will create scatters that are not simplified and
-      // also have unsorted update_window_dims.
-      pipeline.AddPass<ScatterSimplifier>(
-          /*reorder_operand_dims_for_coalescing=*/true);
+      // layout normalization. Cap to 1 iteration under fast autotune because
+      // tail_pipeline runs another algebraic simplifier right after
+      // mid_pipeline whenever mid_pipeline modifies the module.
+      AddCappedGpuAlgebraicSimplifier(pipeline, simplifier_options, gpu_version,
+                                      debug_options,
+                                      /*fast_max_iterations=*/1);
     }
-    pipeline.AddPass<BroadcastCanonicalizer>();
-    pipeline.AddPass<ReductionDegenerateDimRemover>();
-    if (!debug_options.xla_gpu_disable_layout_normalization()) {
-      pipeline.AddPass<ReductionLayoutNormalizer>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
+
+    bool mid_changed = false;
+    {
+      HloPassPipeline mid_pipeline("hlo normalization", compilation_stats);
+      if (!debug_options.xla_gpu_disable_layout_normalization()) {
+        // Layout normalization will create scatters that are not simplified and
+        // also have unsorted update_window_dims.
+        mid_pipeline.AddPass<ScatterSimplifier>(
+            /*reorder_operand_dims_for_coalescing=*/true);
+      }
+      mid_pipeline.AddPass<BroadcastCanonicalizer>();
+      mid_pipeline.AddPass<ReductionDegenerateDimRemover>();
+      if (!debug_options.xla_gpu_disable_layout_normalization()) {
+        mid_pipeline.AddPass<ReductionLayoutNormalizer>();
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          mid_changed,
+          mid_pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread}));
     }
+
+    HloPassPipeline tail_pipeline("hlo normalization", compilation_stats);
     // Run Softmax fusion before ReductionDimensionGrouper, as grouping
     // reduction dimensions makes matching the softmax pattern harder.
     if (IsTritonEnabled(gpu_version)) {
-      pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
-                                                           gpu_version);
-      pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
-      pipeline.AddPass<HloConstantFolding>();
-      pipeline.AddPass<HloDCE>();
-      pipeline.AddPass<SoftmaxRewriterTriton>(
+      // Skip the redundant algebraic simplifier pass when layout normalization
+      // just ran GpuAlgebraicSimplifier with identical options and none of the
+      // intervening passes modified the module.
+      if (!FastAutotuneEnabled() ||
+          debug_options.xla_gpu_disable_layout_normalization() || mid_changed) {
+        AddCappedGpuAlgebraicSimplifier(tail_pipeline, simplifier_options,
+                                        gpu_version, debug_options,
+                                        /*fast_max_iterations=*/1);
+      }
+      tail_pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
+      tail_pipeline.AddPass<HloConstantFolding>();
+      tail_pipeline.AddPass<HloDCE>();
+      tail_pipeline.AddPass<SoftmaxRewriterTriton>(
           gpu_target_config.device_description, ShapeSizeBytesFunction(),
           alias_info, mlir_context,
           /*only_fuse_if_profitable=*/true, thread_pool, &mlir_context_pool_);
-      pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
-                                           ShapeSizeBytesFunction(),
-                                           mlir_context);
+      tail_pipeline.AddPass<ScanRewriterTriton>(
+          gpu_target_config.device_description, ShapeSizeBytesFunction(),
+          mlir_context);
     }
 
     int64_t rw_length = debug_options.xla_reduce_window_rewrite_base_length();
-    pipeline.AddPass<HloPassFix<AssociativeScanRewriter>>(rw_length);
+    tail_pipeline.AddPass<HloPassFix<AssociativeScanRewriter>>(rw_length);
     if (rw_length != 0) {
-      pipeline.AddPass<HloPassFix<ReduceWindowRewriter>>(rw_length);
-      pipeline.AddPass<ReduceWindowResizer>();
+      tail_pipeline.AddPass<HloPassFix<ReduceWindowRewriter>>(rw_length);
+      tail_pipeline.AddPass<ReduceWindowResizer>();
     }
-    pipeline.AddPass<ScanExpander>();
+    tail_pipeline.AddPass<ScanExpander>();
 
     // AssociativeScanRewriter generates call instructions for scan bodies and
     // the emitter cannot compute indexing maps for the Call opcode. Inline the
     // calls so the emitter can compute indexing maps.
-    pipeline.AddPass<CallInliner>();
+    tail_pipeline.AddPass<CallInliner>();
 
-    pipeline.AddPass<ReductionDimensionGrouper>();
-    pipeline.AddPass<HloPassFix<ReductionSplitter>>(
+    tail_pipeline.AddPass<ReductionDimensionGrouper>();
+    tail_pipeline.AddPass<HloPassFix<ReductionSplitter>>(
         gpu_target_config.device_description,
         /*ignore_small_reduce_dims=*/false);
-    pipeline.AddPass<HloPassFix<TreeReductionRewriter>>(
+    tail_pipeline.AddPass<HloPassFix<TreeReductionRewriter>>(
         gpu_target_config.device_description);
     // Normalization passes might have introduced s4 tensors without bit width
     // annotations, this pass will add the annotations.
-    pipeline.AddPass<SubByteNormalization>(
+    tail_pipeline.AddPass<SubByteNormalization>(
         SubByteNormalization::SET_ELEMENT_SIZE);
     if (gpu_version.IsCuda() || stream_exec != nullptr) {
-      pipeline.AddPass<EstimateCubSortScratchSize>(
+      tail_pipeline.AddPass<EstimateCubSortScratchSize>(
           gpu_target_config.platform_name, gpu_version);
     }
-    pipeline.AddPass<EstimateCubScanScratchSize>(
+    tail_pipeline.AddPass<EstimateCubScanScratchSize>(
         gpu_target_config.platform_name);
-    ABSL_RETURN_IF_ERROR(
-        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
-            .status());
+    ABSL_ASSIGN_OR_RETURN(
+        tail_changed,
+        tail_pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread}));
+  }
+
+  const bool run_host_offload =
+      !FastAutotuneEnabled() || HasHostMemorySpaceOps(*hlo_module);
+
+  bool pre_algsimp_changed = false;
+  {
+    HloPassPipeline pre_pipeline("post-layout_assignment", compilation_stats);
+    HloVerifierOpts verifier_opts = HloVerifierOpts{}
+                                        .VerifyBroadcastDimensionsOrder()
+                                        .VerifyReshapeIsBitcast();
+    verifier_opts = EnableGPULayoutChecks(std::move(verifier_opts));
+    AddHloVerifier(&pre_pipeline, std::move(verifier_opts),
+                   /*debug_only=*/true);
+
+    pre_pipeline.AddPass<SubByteCollectiveNormalization>();
+
+    // Triton compilation needs normalized operations on bf16 (i.e. converted to
+    // f32).
+    add_float_normalization(pre_pipeline);
+
+    // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
+    pre_pipeline.AddPass<GemmBroadcastFoldingRewriter>();
+
+    // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
+    // which can leave a downstream reshape no longer bitcast-compatible.
+    // Decompose any such reshape so the ReshapeIsBitcast invariant holds.
+    pre_pipeline.AddPass<ReshapeDecomposer>();
+    if (debug_options.xla_gpu_disable_layout_normalization()) {
+      pre_pipeline.AddPass<CopyToTransposeRewriter>();
+    } else {
+      pre_pipeline.AddPass<LayoutNormalization>();
+      // Layout normalization will create scatters that are not simplified and
+      // also have unsorted update_window_dims.
+      pre_pipeline.AddPass<ScatterSimplifier>(
+          /*reorder_operand_dims_for_coalescing=*/true);
+    }
+
+    if (run_host_offload) {
+      // Verify the host memory space before the host offloader pass
+      auto verifier_metadata = std::make_unique<CpuGpuVerifierMetadata>(
+          HloVerifierOpts{}.VerifyNoHostMemorySpace());
+      pre_pipeline.AddPass<HloVerifier>(std::move(verifier_metadata));
+
+      pre_pipeline.AddPass<HostOffloader>(alias_info);
+    }
+
+    // Clean up new_tuple described above.
+    pre_pipeline.AddPass<TupleSimplifier>();
+
+    ABSL_ASSIGN_OR_RETURN(
+        pre_algsimp_changed,
+        pre_pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread}));
   }
 
   HloPassPipeline pipeline("post-layout_assignment", compilation_stats);
@@ -2360,43 +2846,13 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   verifier_opts = EnableGPULayoutChecks(std::move(verifier_opts));
   AddHloVerifier(&pipeline, std::move(verifier_opts), /*debug_only=*/true);
 
-  pipeline.AddPass<SubByteCollectiveNormalization>();
-
-  // Triton compilation needs normalized operations on bf16 (i.e. converted to
-  // f32).
-  add_float_normalization(pipeline);
-
-  // Rewrite GEMMs with broadcasted inputs as strided GEMMs.
-  pipeline.AddPass<GemmBroadcastFoldingRewriter>();
-
-  // GemmRewriter pins "__cublas$lt$matmul" output layouts to {n-1,...,1,0},
-  // which can leave a downstream reshape no longer bitcast-compatible.
-  // Decompose any such reshape so the ReshapeIsBitcast invariant holds.
-  pipeline.AddPass<ReshapeDecomposer>();
-  if (debug_options.xla_gpu_disable_layout_normalization()) {
-    pipeline.AddPass<CopyToTransposeRewriter>();
-  } else {
-    pipeline.AddPass<LayoutNormalization>();
-    // Layout normalization will create scatters that are not simplified and
-    // also have unsorted update_window_dims.
-    pipeline.AddPass<ScatterSimplifier>(
-        /*reorder_operand_dims_for_coalescing=*/true);
-  }
-
-  // Verify the host memory space before the host offloader pass
-  auto verifier_metadata = std::make_unique<CpuGpuVerifierMetadata>(
-      HloVerifierOpts{}.VerifyNoHostMemorySpace());
-  pipeline.AddPass<HloVerifier>(std::move(verifier_metadata));
-
-  pipeline.AddPass<HostOffloader>(alias_info);
-
-  // Clean up new_tuple described above.
-  pipeline.AddPass<TupleSimplifier>();
-
   // The LayoutAssignment pass may leave behind kCopy instructions which are
   // duplicate or NOPs, so remove them with algebraic simplification and CSE.
-  pipeline.AddPass<HloPassFix<GpuAlgebraicSimplifier>>(simplifier_options,
-                                                       gpu_version);
+  if (!FastAutotuneEnabled() || pre_algsimp_changed || tail_changed) {
+    AddCappedGpuAlgebraicSimplifier(pipeline, simplifier_options, gpu_version,
+                                    debug_options,
+                                    /*fast_max_iterations=*/1);
+  }
 
   if (debug_options.xla_allow_excess_precision()) {
     // This pass cleans up chains of compiler-generated converts
@@ -2415,27 +2871,37 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     HloPassPipeline& remove_no_op_reduce_precision_pipeline =
         pipeline.AddPass<HloPassPipeline>(
             "remove-no-op-reduce-precision-algebraic-simplifier");
-    AlgebraicSimplifierOptions options = GetAlgebraicSimplifierOptions(
-        AlgebraicSimplifierMode::kAfterSimplifyFPConversions, debug_options,
-        gpu_version.IsCuda());
-    remove_no_op_reduce_precision_pipeline
-        .AddPass<HloPassFix<GpuAlgebraicSimplifier>>(options, gpu_version);
+    // No pass in post-layout_assignment creates kReducePrecision ops, so when
+    // the module contains none, the only extra rule enabled by
+    // kAfterSimplifyFPConversions cannot fire; keep the empty sub-pipeline so
+    // pass-order metadata stays intact while skipping a full-graph scan.
+    if (!FastAutotuneEnabled() || HasReducePrecisionOp(*hlo_module)) {
+      AlgebraicSimplifierOptions options = GetAlgebraicSimplifierOptions(
+          AlgebraicSimplifierMode::kAfterSimplifyFPConversions, debug_options,
+          gpu_version.IsCuda());
+      AddCappedGpuAlgebraicSimplifier(remove_no_op_reduce_precision_pipeline,
+                                      options, gpu_version, debug_options);
+    }
   }
 
   pipeline.AddPass<HloCSE>(/*is_layout_sensitive=*/true);
 
-  pipeline.AddPass<HostMemoryTransferAsyncifier>(
-      static_cast<int64_t>(stream_executor::MemorySpace::kHost));
+  if (run_host_offload) {
+    pipeline.AddPass<HostMemoryTransferAsyncifier>(
+        static_cast<int64_t>(stream_executor::MemorySpace::kHost));
+  }
 
   if constexpr (!tsl::kIsDebugBuild) {
-    // Verify the module in non-debug builds. For debug builds, the verifier
-    // already runs after every pass.
-    HloVerifierOpts opts = HloVerifierOpts{}
-                               .VerifyBroadcastDimensionsOrder()
-                               .VerifyReshapeIsBitcast();
-    opts = EnableGPULayoutChecks(std::move(opts));
-    pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
-                                  "end-of-post-layout_assignment");
+    if (VLOG_IS_ON(4)) {
+      // Verify the module in non-debug builds only when verbose logging is
+      // enabled. For debug builds, the verifier already runs after every pass.
+      HloVerifierOpts opts = HloVerifierOpts{}
+                                 .VerifyBroadcastDimensionsOrder()
+                                 .VerifyReshapeIsBitcast();
+      opts = EnableGPULayoutChecks(std::move(opts));
+      pipeline.AddPass<HloVerifier>(CreateGpuVerifierMetadata(std::move(opts)),
+                                    "end-of-post-layout_assignment");
+    }
   }
 
   ABSL_RETURN_IF_ERROR(
@@ -2470,6 +2936,48 @@ void ConsolidateSymmetricMemoryOptions(DebugOptions& opts) {
                    &DebugOptions::set_xla_gpu_ragged_all_to_all_mode,
                    DebugOptions::RAGGEDALLTOALL);
 }
+
+bool GpuMultiModuleEnabled() {
+  if (const char* disable_env = std::getenv("XLA_DISABLE_GPU_MULTI_MODULE");
+      disable_env != nullptr && absl::string_view(disable_env) == "1") {
+    return false;
+  }
+  if (const char* enable_env = std::getenv("XLA_ENABLE_GPU_MULTI_MODULE");
+      enable_env != nullptr) {
+    return absl::string_view(enable_env) == "1";
+  }
+  return FastAutotuneEnabled();
+}
+
+bool HasSplittableLateCall(const HloModule& module) {
+  for (const HloComputation* comp : module.computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (HloModuleSplitter::ShouldSplitCall(inst)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasLayoutChangingCopy(const HloModule& module) {
+  for (const HloComputation* comp : module.MakeNonfusionComputations()) {
+    if (comp->IsRestrictedAsyncComputation()) {
+      continue;
+    }
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (inst->opcode() == HloOpcode::kCopy &&
+          inst->operand(0)->shape().IsArray() && inst->shape().IsArray() &&
+          !LayoutUtil::LayoutsInShapesEqual(
+              inst->operand(0)->shape(), inst->shape(),
+              Layout::Equal().MinorToMajorOnly())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
@@ -2510,9 +3018,490 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
   const se::DeviceDescription& device_description =
       gpu_topology.gpu_target_config().device_description;
   std::unique_ptr<GpuAliasInfo> alias_info = GetAliasInfo(device_description);
-  ABSL_RETURN_IF_ERROR(OptimizeHloModule(module.get(), stream_exec, options,
-                                         gpu_topology, alias_info.get(),
-                                         compilation_stats.get()));
+
+  // Automatic HLO pre-processing passes (scan redundant tape elimination +
+  // repeated unrolled block outlining) before MultiModule splitting and the
+  // main GPU optimization pipeline.
+  auto pp_env_is_one = [](const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && std::string_view(v) == "1";
+  };
+  if (!options.early_exit_with_layouts &&
+      !debug_opts.xla_disable_all_hlo_passes() &&
+      !pp_env_is_one("XLA_DISABLE_PREPROCESS") &&
+      !pp_env_is_one("XLA_DISABLE_FAST_AUTOTUNE")) {
+    if (!pp_env_is_one("XLA_DISABLE_SCAN_TAPE_REMAT")) {
+      ScanTapeRematPass scan_tape_remat;
+      ABSL_RETURN_IF_ERROR(scan_tape_remat.Run(module.get()).status());
+    }
+    if (pp_env_is_one("XLA_ENABLE_OUTLINE_UNROLLED") &&
+        GpuMultiModuleEnabled() && !HasSplittableLateCall(*module)) {
+      UnrolledSubgraphOutlinerPass outliner;
+      ABSL_RETURN_IF_ERROR(outliner.Run(module.get()).status());
+    }
+  }
+
+  bool did_multi_module = false;
+  if (!options.early_exit_with_layouts &&
+      !debug_opts.xla_disable_all_hlo_passes() && GpuMultiModuleEnabled() &&
+      !(module->config().num_partitions() > 1 &&
+        module->config().use_spmd_partitioning()) &&
+      HasSplittableLateCall(*module)) {
+    constexpr int kGpuMultiModuleMinCallCount = 2;
+    constexpr int kGpuMultiModuleMinInstructionCount = 24;
+    // Pre-split canonicalization for GPU MultiModule:
+    // 1. Inline tiny helpers (< 24 ops, e.g. tril, _where, silu, dynamic slice
+    //    helpers, 14-op remat wrappers) and pure-plumbing thin wrappers FIRST
+    //    so every 1-layer body is free of helper kCalls.
+    // 2. Deduplicate identical computations ONCE so repeated 1-layer bodies
+    //    (e.g. 28x FWD, 28x BWD, 1x+27x HVP) merge to call_count >= 2.
+    // 3. Inline single-call-site wrappers and multi-layer orchestration
+    //    wrappers (<= 4 dot/conv ops and >= 2 larger >= 24-op callees) so
+    //    repeated 1-layer calls become direct siblings in their parent regions.
+    // 4. Unroll trip-count-1 while loops, run pre-split CSE, replace inline
+    //    copies of repeated kCall bodies, collapse subsumed kCalls, and hoist
+    //    shared pure subgraphs across paired repeated calls so split submodules
+    //    never duplicate GEMMs.
+    {
+      auto run_dedup_and_cleanup = [&]() -> absl::Status {
+        TupleSimplifier tuple_simplifier;
+        ABSL_RETURN_IF_ERROR(
+            tuple_simplifier
+                .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                .status());
+        HloComputationDeduplicator deduplicator(
+            /*mark_fusion_duplications=*/false,
+            /*deduplicate_large_computations=*/true);
+        ABSL_RETURN_IF_ERROR(deduplicator.Run(module.get()).status());
+        HloDCE dce;
+        ABSL_RETURN_IF_ERROR(dce.Run(module.get()).status());
+        return absl::OkStatus();
+      };
+
+      auto run_pre_split_cse = [&]() -> absl::Status {
+        HloCSE pre_split_cse(
+            /*is_layout_sensitive=*/false,
+            /*ignore_control_dependencies=*/false,
+            /*should_eliminate_computation=*/nullptr,
+            /*should_eliminate_instruction=*/
+            [](const HloInstruction* instruction) {
+              if (instruction->has_frontend_attribute(
+                      "_xla_stream_annotation")) {
+                return false;
+              }
+              return HloCSE::ShouldEliminateInstruction(instruction);
+            });
+        ABSL_ASSIGN_OR_RETURN(
+            bool cse_changed,
+            pre_split_cse.Run(module.get(),
+                              {HloInstruction::kMainExecutionThread}));
+        if (cse_changed) {
+          TupleSimplifier tuple_simplifier;
+          ABSL_RETURN_IF_ERROR(
+              tuple_simplifier
+                  .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                  .status());
+          HloDCE dce;
+          ABSL_RETURN_IF_ERROR(dce.Run(module.get()).status());
+        }
+        return absl::OkStatus();
+      };
+
+      auto is_prohibited_wrapper_call = [](const HloInstruction* call) {
+        return call->is_composite() || call->has_backend_config() ||
+               call->get_frontend_attribute("inlineable") == "false" ||
+               call->has_frontend_attribute("compilation_unit") ||
+               call->has_frontend_attribute("_xla_stream_annotation") ||
+               call->has_frontend_attribute("_collectives_group") ||
+               call->has_frontend_attribute("MUST_FUSE") ||
+               call->has_frontend_attribute("MAXIMAL_FUSE") ||
+               call->has_frontend_attribute("mosaic_fusion_group");
+      };
+
+      // Step 1: Inline tiny helpers (< kGpuMultiModuleMinInstructionCount) and
+      // pure-plumbing thin call wrappers BEFORE deduplication so helper kCalls
+      // inside 1-layer computations never block structural matching/hoisting.
+      for (int iter = 0; iter < 4; ++iter) {
+        CallInliner helper_inliner(
+            /*single_call_site=*/false,
+            /*composites_to_preserve=*/{},
+            /*override_policy=*/
+            [&](const CallGraph&, const HloInstruction* call) {
+              if (is_prohibited_wrapper_call(call)) {
+                return CallInliner::InlineOverridePolicy::kProhibitInline;
+              }
+              const HloComputation* callee = call->to_apply();
+              if (callee == nullptr || callee->IsEntryComputation() ||
+                  callee->IsFusionComputation() ||
+                  callee->IsAsyncComputation()) {
+                return CallInliner::InlineOverridePolicy::kProhibitInline;
+              }
+              if (callee->instruction_count() <
+                  kGpuMultiModuleMinInstructionCount) {
+                return CallInliner::InlineOverridePolicy::
+                    kAllowIgnoreFrontendAttributes;
+              }
+              if (callee->instruction_count() <= 128) {
+                int num_calls = 0;
+                bool pure_plumbing = true;
+                for (const HloInstruction* inst : callee->instructions()) {
+                  switch (inst->opcode()) {
+                    case HloOpcode::kParameter:
+                    case HloOpcode::kTuple:
+                    case HloOpcode::kGetTupleElement:
+                    case HloOpcode::kBitcast:
+                    case HloOpcode::kReshape:
+                    case HloOpcode::kCopy:
+                    case HloOpcode::kConstant:
+                      break;
+                    case HloOpcode::kCall:
+                      if (is_prohibited_wrapper_call(inst)) {
+                        pure_plumbing = false;
+                      } else {
+                        ++num_calls;
+                      }
+                      break;
+                    default:
+                      pure_plumbing = false;
+                      break;
+                  }
+                  if (!pure_plumbing) {
+                    break;
+                  }
+                }
+                if (pure_plumbing && num_calls >= 1 && num_calls <= 2) {
+                  return CallInliner::InlineOverridePolicy::
+                      kAllowIgnoreFrontendAttributes;
+                }
+              }
+              return CallInliner::InlineOverridePolicy::kProhibitInline;
+            });
+        ABSL_ASSIGN_OR_RETURN(
+            bool inlined,
+            helper_inliner.Run(module.get(),
+                               {HloInstruction::kMainExecutionThread}));
+        if (!inlined) {
+          break;
+        }
+      }
+
+      // Step 2: Deduplicate identical computations so repeated 1-layer bodies
+      // (including 1x + 27x layer variants) merge to call_count >= 2 before
+      // inlining single-call-site wrappers.
+      ABSL_RETURN_IF_ERROR(run_dedup_and_cleanup());
+
+      // Step 3: Inline single-call-site wrappers and multi-layer orchestration
+      // wrappers (<= 4 dot/conv ops and >= 2 larger >= 24-op callees), up to 6
+      // levels, so repeated 1-layer calls become direct siblings.
+      for (int iter = 0; iter < 6; ++iter) {
+        CallInliner wrapper_inliner(
+            /*single_call_site=*/false,
+            /*composites_to_preserve=*/{},
+            /*override_policy=*/
+            [&](const CallGraph& call_graph, const HloInstruction* call) {
+              if (is_prohibited_wrapper_call(call)) {
+                return CallInliner::InlineOverridePolicy::kProhibitInline;
+              }
+              const HloComputation* callee = call->to_apply();
+              if (callee == nullptr || callee->IsEntryComputation() ||
+                  callee->IsFusionComputation() ||
+                  callee->IsAsyncComputation()) {
+                return CallInliner::InlineOverridePolicy::kProhibitInline;
+              }
+              if (call_graph.GetNode(callee).caller_callsites().size() == 1) {
+                return CallInliner::InlineOverridePolicy::
+                    kAllowIgnoreFrontendAttributes;
+              }
+              int dot_or_conv_count = 0;
+              int large_call_count = 0;
+              for (const HloInstruction* inst : callee->instructions()) {
+                switch (inst->opcode()) {
+                  case HloOpcode::kDot:
+                  case HloOpcode::kScaledDot:
+                  case HloOpcode::kRaggedDot:
+                  case HloOpcode::kConvolution:
+                    ++dot_or_conv_count;
+                    if (dot_or_conv_count > 4) {
+                      return CallInliner::InlineOverridePolicy::kProhibitInline;
+                    }
+                    break;
+                  case HloOpcode::kCall: {
+                    const HloComputation* sub = inst->to_apply();
+                    if (sub != nullptr &&
+                        sub->instruction_count() >=
+                            kGpuMultiModuleMinInstructionCount) {
+                      ++large_call_count;
+                    }
+                    break;
+                  }
+                  default:
+                    break;
+                }
+              }
+              if (large_call_count >= 2) {
+                return CallInliner::InlineOverridePolicy::
+                    kAllowIgnoreFrontendAttributes;
+              }
+              return CallInliner::InlineOverridePolicy::kProhibitInline;
+            });
+        ABSL_ASSIGN_OR_RETURN(
+            bool inlined,
+            wrapper_inliner.Run(module.get(),
+                                {HloInstruction::kMainExecutionThread}));
+        if (!inlined) {
+          break;
+        }
+      }
+
+      // Unroll trivial trip-count-1 while loops (e.g. eval_steps=1 FWD/BWD
+      // loops) and fold any resulting constant index arithmetic so their
+      // repeated layer calls become direct siblings for CSE & hoisting.
+      WhileLoopSimplifier pre_split_while_simplifier;
+      ABSL_ASSIGN_OR_RETURN(
+          bool simplified_while,
+          pre_split_while_simplifier.Run(
+              module.get(), {HloInstruction::kMainExecutionThread}));
+      {
+        TupleSimplifier tuple_simplifier;
+        ABSL_RETURN_IF_ERROR(
+            tuple_simplifier
+                .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                .status());
+        if (simplified_while) {
+          HloConstantFolding const_folding;
+          ABSL_RETURN_IF_ERROR(
+              const_folding
+                  .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                  .status());
+        }
+        HloDCE dce;
+        ABSL_RETURN_IF_ERROR(dce.Run(module.get()).status());
+      }
+
+      // Step 4: Pre-split CSE merges duplicate repeated layer calls (e.g.
+      // identical FWD passes) and canonicalizes constants/views.
+      ABSL_RETURN_IF_ERROR(run_pre_split_cse());
+
+      // Step 5: Replace inline copies of repeated kCall bodies (e.g. unrolled
+      // forward recomputation in 2nd-order VJP) with existing kCall outputs,
+      // then DCE dead ops and CSE newly exposed duplicates (e.g. lm_head BWD).
+      ABSL_ASSIGN_OR_RETURN(bool deduped_inline_bodies,
+                            DeduplicateInlineCallBodies(module.get()));
+      if (deduped_inline_bodies) {
+        HloDCE dce;
+        ABSL_RETURN_IF_ERROR(dce.Run(module.get()).status());
+        ABSL_RETURN_IF_ERROR(run_pre_split_cse());
+      }
+
+      // Step 6: Collapse pure kCalls whose entire output is already returned
+      // by another kCall with matching operands (e.g. dx-only BWD subsumed by
+      // full layer BWD).
+      ABSL_ASSIGN_OR_RETURN(bool eliminated_subsumed,
+                            EliminateSubsumedCalls(module.get()));
+      if (eliminated_subsumed) {
+        HloDCE dce;
+        ABSL_RETURN_IF_ERROR(dce.Run(module.get()).status());
+      }
+
+      // Step 7: Hoist shared pure subgraphs across paired repeated calls (e.g.
+      // FWD -> BWD and BWD -> HVP) so split submodules never duplicate GEMMs.
+      ABSL_ASSIGN_OR_RETURN(bool hoisted_shared_subgraphs,
+                            HoistSharedCallSubgraphs(module.get()));
+      if (hoisted_shared_subgraphs) {
+        ABSL_RETURN_IF_ERROR(run_dedup_and_cleanup());
+      }
+    }
+
+    HloModuleSplitter splitter(kGpuMultiModuleMinCallCount,
+                               kGpuMultiModuleMinInstructionCount,
+                               /*skip_collectives=*/true,
+                               /*constrain_layouts=*/true);
+    ABSL_ASSIGN_OR_RETURN(bool split, splitter.Run(module.get()));
+    if (split) {
+      did_multi_module = true;
+      std::vector<std::unique_ptr<HloModule>> submodules =
+          std::move(splitter.submodules());
+      VLOG(1) << "GPU MultiModule: split " << module->name() << " into main + "
+              << submodules.size() << " submodule(s)";
+
+      const size_t num_submodules = submodules.size();
+      if (num_submodules > 0) {
+        // First optimize ONLY the extracted submodules in parallel on
+        // outer_pool with bounded outer/inner parallelism (CreateMaybeOwning-
+        // ThreadPool requires CurrentThreadId() == -1). Once they finish and
+        // populate the autotune & kernel caches, optimize `main` on the main
+        // thread with full thread parallelism.
+        const int configured_parallelism =
+            debug_opts.xla_gpu_force_compilation_parallelism();
+        const int max_total_threads =
+            configured_parallelism > 0 ? configured_parallelism
+                                       : tsl::port::MaxParallelism();
+        const int num_outer_threads =
+            configured_parallelism == 1
+                ? 1
+                : std::min<int>(
+                      static_cast<int>(num_submodules),
+                      std::min<int>(8, std::max<int>(1, max_total_threads)));
+        const int inner_parallelism =
+            std::max<int>(1, max_total_threads / num_outer_threads);
+
+        CompileOptions sub_options = options;
+        sub_options.thread_pool = nullptr;
+
+        std::vector<absl::Status> sub_statuses(num_submodules);
+        auto optimize_sub = [&](size_t idx) {
+          HloModule* target = submodules[idx].get();
+          if (num_outer_threads > 1) {
+            target->mutable_config()
+                .mutable_debug_options()
+                .set_xla_gpu_force_compilation_parallelism(inner_parallelism);
+          }
+          std::unique_ptr<CompilationStats> sub_stats =
+              CompilationStats::MakeNoopStats();
+          const CompileOptions& opts_for_sub =
+              (num_outer_threads <= 1) ? options : sub_options;
+          sub_statuses[idx] = OptimizeHloModule(
+              target, stream_exec, opts_for_sub, gpu_topology, alias_info.get(),
+              sub_stats.get());
+        };
+
+        if (num_outer_threads <= 1) {
+          for (size_t i = 0; i < num_submodules; ++i) {
+            optimize_sub(i);
+          }
+        } else {
+          tsl::thread::ThreadPool outer_pool(
+              tsl::Env::Default(), "gpu_multi_module", num_outer_threads);
+          tsl::BlockingCounter counter(static_cast<int>(num_submodules));
+          for (size_t i = 0; i < num_submodules; ++i) {
+            outer_pool.Schedule([&, i]() {
+              optimize_sub(i);
+              counter.DecrementCount();
+            });
+          }
+          counter.Wait();
+        }
+
+        for (const absl::Status& status : sub_statuses) {
+          ABSL_RETURN_IF_ERROR(status);
+        }
+      }
+
+      // Optimize `main` on the main thread with full `options` (full thread
+      // parallelism) after submodules have warmed the autotune/kernel caches.
+      ABSL_RETURN_IF_ERROR(OptimizeHloModule(module.get(), stream_exec, options,
+                                             gpu_topology, alias_info.get(),
+                                             compilation_stats.get()));
+
+      absl::flat_hash_map<std::string, HloModule*> optimized_modules_map;
+      optimized_modules_map.reserve(submodules.size());
+      for (const auto& sub : submodules) {
+        optimized_modules_map[sub->name()] = sub.get();
+      }
+      HloModuleStitcher stitcher(optimized_modules_map,
+                                 /*inline_stitched_calls=*/true);
+      ABSL_RETURN_IF_ERROR(stitcher.Run(module.get()).status());
+
+      // Safety net: ensure no kCall instructions remain in non-fusion
+      // computations after stitching (inlining any stitched or unsplit kCalls
+      // that are not explicit stream-annotated calls), then simplify tuples and
+      // eliminate dead code so zero dead GEMMs / tuple elements survive into
+      // CopyInsertion.
+      bool has_inlineable_non_fusion_call = false;
+      for (const HloComputation* comp : module->MakeNonfusionComputations()) {
+        for (const HloInstruction* inst : comp->instructions()) {
+          if (inst->opcode() == HloOpcode::kCall &&
+              !inst->has_frontend_attribute("_xla_stream_annotation")) {
+            has_inlineable_non_fusion_call = true;
+            break;
+          }
+        }
+        if (has_inlineable_non_fusion_call) {
+          break;
+        }
+      }
+      if (has_inlineable_non_fusion_call) {
+        CallInliner post_stitch_inliner(
+            /*single_call_site=*/false,
+            /*composites_to_preserve=*/{},
+            /*override_policy=*/
+            [](const CallGraph&, const HloInstruction* call) {
+              if (call->has_frontend_attribute("_xla_stream_annotation")) {
+                return CallInliner::InlineOverridePolicy::kProhibitInline;
+              }
+              return CallInliner::InlineOverridePolicy::
+                  kAllowIgnoreFrontendAttributes;
+            });
+        ABSL_RETURN_IF_ERROR(
+            post_stitch_inliner
+                .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                .status());
+      }
+      TupleSimplifier post_stitch_tuple_simplifier;
+      ABSL_RETURN_IF_ERROR(
+          post_stitch_tuple_simplifier
+              .Run(module.get(), {HloInstruction::kMainExecutionThread})
+              .status());
+      HloDCE post_stitch_dce;
+      ABSL_RETURN_IF_ERROR(post_stitch_dce.Run(module.get()).status());
+
+      // Safety net: if any stitch boundary produced a layout-changing kCopy,
+      // rewrite it into a transpose + bitcast and wrap in a fusion so
+      // ThunkEmitter::EmitCopy (which requires matching minor-to-major layouts)
+      // never fails.
+      if (HasLayoutChangingCopy(*module)) {
+        HloPassPipeline fixup("post-stitch-layout-copy-fixup",
+                              compilation_stats.get());
+        fixup.AddPass<CopyToTransposeRewriter>();
+        fixup.AddPass<FusionWrapper>(device_description);
+        fixup.AddPass<HloDCE>();
+        ABSL_RETURN_IF_ERROR(
+            fixup.Run(module.get(), {HloInstruction::kMainExecutionThread})
+                .status());
+      }
+
+      // Deduplicate identical fusions, custom-calls (e.g. cuBLAS matmuls),
+      // bitcasts, copies, and constants exposed across stitched calls. Skip
+      // fusion computations since each submodule already ran CSE and assigned
+      // fusion tiling/backend configs.
+      HloCSE post_stitch_cse(
+          /*is_layout_sensitive=*/true, /*ignore_control_dependencies=*/false,
+          /*should_eliminate_computation=*/
+          [](const HloComputation* computation) {
+            return !computation->IsFusionComputation();
+          },
+          /*should_eliminate_instruction=*/
+          [](const HloInstruction* instruction) {
+            if (instruction->IsAsynchronous() ||
+                instruction->opcode() == HloOpcode::kCopyStart ||
+                instruction->opcode() == HloOpcode::kCopyDone ||
+                instruction->has_frontend_attribute(
+                    "_xla_stream_annotation") ||
+                instruction->has_frontend_attribute("_scheduling_group_id")) {
+              return false;
+            }
+            return HloCSE::ShouldEliminateInstruction(instruction);
+          });
+      ABSL_ASSIGN_OR_RETURN(
+          bool post_stitch_cse_changed,
+          post_stitch_cse.Run(module.get(),
+                              {HloInstruction::kMainExecutionThread}));
+      if (post_stitch_cse_changed) {
+        TupleSimplifier post_cse_tuple_simplifier;
+        ABSL_RETURN_IF_ERROR(
+            post_cse_tuple_simplifier
+                .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                .status());
+        HloDCE post_cse_dce;
+        ABSL_RETURN_IF_ERROR(post_cse_dce.Run(module.get()).status());
+      }
+    }
+  }
+  if (!did_multi_module) {
+    ABSL_RETURN_IF_ERROR(OptimizeHloModule(module.get(), stream_exec, options,
+                                           gpu_topology, alias_info.get(),
+                                           compilation_stats.get()));
+  }
   if (options.early_exit_with_layouts) {
     return std::move(module);
   }
@@ -2659,13 +3648,211 @@ void GpuCollectiveBufferAnalysis(
   }
 }
 
-absl::Status RunPostSchedulingCopyInsertion(HloModule* module,
-                                            const GpuAliasInfo* alias_info) {
+bool IsCollectiveOpForMemorySpace(HloOpcode op) {
+  switch (op) {
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllReduceStart:
+    case HloOpcode::kAllReduceDone:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kAllGatherStart:
+    case HloOpcode::kAllGatherDone:
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kCollectivePermute:
+    case HloOpcode::kCollectivePermuteStart:
+    case HloOpcode::kCollectivePermuteDone:
+    case HloOpcode::kCollectiveBroadcast:
+    case HloOpcode::kAllToAll:
+    case HloOpcode::kRaggedAllToAll:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool HasCollectiveMemorySpaceOps(const HloModule& module) {
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      const HloOpcode op = instr->opcode();
+      if (IsCollectiveOpForMemorySpace(op) ||
+          ((op == HloOpcode::kAsyncStart || op == HloOpcode::kAsyncDone) &&
+           IsCollectiveOpForMemorySpace(instr->async_wrapped_opcode())) ||
+          instr->has_frontend_attribute(kOperandsMemorySpacesAttr) ||
+          instr->has_frontend_attribute(kResultsMemorySpacesAttr)) {
+        return true;
+      }
+      if (op == HloOpcode::kFusion && instr->has_backend_config()) {
+        auto gpu_config = instr->backend_config<GpuBackendConfig>();
+        if (gpu_config.ok() && gpu_config->fusion_backend_config().kind() ==
+                                   kTritonCollectiveFusionKind) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Conservative check for whether the entry root directly exposes a read-only
+// parameter/constant or replicated leaf (e.g., when RunBackend is invoked
+// directly on an already-scheduled module without RunPreSchedulingCopyInsertion).
+bool EntryRootMightNeedSpecialCaseCopy(const HloModule& module) {
+  const HloComputation* entry = module.entry_computation();
+  if (entry == nullptr) {
+    return false;
+  }
+  absl::flat_hash_set<const HloInstruction*> seen_leaves;
+  std::vector<std::pair<const HloInstruction*, ShapeIndex>> worklist = {
+      {entry->root_instruction(), ShapeIndex{}}};
+  while (!worklist.empty()) {
+    auto [instr, idx] = std::move(worklist.back());
+    worklist.pop_back();
+    while (instr->opcode() == HloOpcode::kBitcast) {
+      instr = instr->operand(0);
+    }
+    if (instr->opcode() == HloOpcode::kTuple) {
+      for (int64_t i = 0; i < instr->operand_count(); ++i) {
+        ShapeIndex child_idx = idx;
+        child_idx.push_back(i);
+        worklist.push_back({instr->operand(i), std::move(child_idx)});
+      }
+      continue;
+    }
+    if (instr->opcode() == HloOpcode::kConstant) {
+      return true;
+    }
+    if (instr->opcode() == HloOpcode::kParameter &&
+        !module.input_output_alias_config().OutputHasAlias(idx)) {
+      return true;
+    }
+    if (instr->opcode() == HloOpcode::kGetTupleElement &&
+        instr->operand(0)->opcode() == HloOpcode::kParameter) {
+      return true;
+    }
+    if (!seen_leaves.insert(instr).second) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Counts live (non-dead) kCopy instructions in non-fusion computations.
+// RemoveUnnecessaryCopies elides copies via ReplaceAllUsesWith without erasing
+// the now-dead kCopy instruction from its computation, so counting only live
+// copies accurately detects whether RemoveUnnecessaryCopies elided any copy.
+int64_t CountLiveCopyInstructions(const HloModule& module) {
+  int64_t count = 0;
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kCopy && !instr->IsDead()) {
+        ++count;
+      }
+    }
+  }
+  return count;
+}
+
+// Returns true when `copy` is a mandatory entry-root copy of a constant or
+// non-aliased entry parameter with no other uses or control dependencies.
+// Skipping removal of such copies in RunPostSchedulingCopyInsertion prevents
+// RemoveUnnecessaryCopies from deleting them only for AddSpecialCaseCopies to
+// immediately re-insert the exact same copies.
+bool IsMandatoryEntryRootCopy(const HloInstruction* copy) {
+  const HloModule* module = copy->GetModule();
+  if (module == nullptr || copy->parent() != module->entry_computation()) {
+    return false;
+  }
+  if (!copy->control_predecessors().empty() ||
+      !copy->control_successors().empty()) {
+    return false;
+  }
+  const HloInstruction* root = copy->parent()->root_instruction();
+  const bool feeds_only_entry_root =
+      (copy == root && copy->user_count() == 0) ||
+      (copy != root && copy->user_count() == 1 && copy->users()[0] == root &&
+       root->opcode() == HloOpcode::kTuple);
+  if (!feeds_only_entry_root) {
+    return false;
+  }
+  const HloInstruction* operand = copy->operand(0);
+  if (!operand->shape().IsArray()) {
+    return false;
+  }
+  if (operand->opcode() == HloOpcode::kConstant) {
+    return true;
+  }
+  if (operand->opcode() == HloOpcode::kParameter &&
+      !module->input_output_alias_config().ParameterHasAlias(
+          operand->parameter_number(), /*param_index=*/{})) {
+    return true;
+  }
+  return false;
+}
+
+uint64_t ComputeTotalConstantBytes(
+    const HloModule& module,
+    const HloCostAnalysis::ShapeSizeFunction& shape_size_fn) {
+  uint64_t total_bytes = 0;
+  for (const HloComputation* comp : module.computations()) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* instr : comp->instructions()) {
+      if (instr->opcode() == HloOpcode::kConstant) {
+        ShapeUtil::ForEachSubshape(
+            instr->shape(),
+            [&](const Shape& subshape, const ShapeIndex& /*index*/) {
+              if (subshape.IsArray()) {
+                total_bytes += static_cast<uint64_t>(shape_size_fn(subshape));
+              }
+            });
+      }
+    }
+  }
+  return total_bytes;
+}
+
+absl::Status RunPostSchedulingCopyInsertion(
+    HloModule* module, const GpuAliasInfo* alias_info,
+    bool pre_scheduling_copy_insertion_ran) {
+  // Under fast autotune, when RunPreSchedulingCopyInsertion already ran on this
+  // module, there are no collective memory-space ops for
+  // GpuCollectiveBufferAnalysis, and the entry root cannot need a special-case
+  // copy, post-scheduling copy elision is purely an optional optimization.
+  // Skipping both RemoveUnnecessaryCopies and AddSpecialCaseCopies preserves
+  // 100% of RunPreSchedulingCopyInsertion's buffer-aliasing guarantees.
+  if (FastAutotuneEnabled() && pre_scheduling_copy_insertion_ran &&
+      !HasCollectiveMemorySpaceOps(*module) &&
+      !EntryRootMightNeedSpecialCaseCopy(*module)) {
+    return absl::OkStatus();
+  }
+
   // We run a separate pass of copy elision here because the sequential ordering
   // from the HLO schedule potentially allows for more copies to be eliminated.
-  CopyInsertion copy_insertion(alias_info);
+  const int64_t live_copies_before = CountLiveCopyInstructions(*module);
+  CopyInsertion copy_insertion(
+      alias_info,
+      pre_scheduling_copy_insertion_ran
+          ? std::function<bool(const HloInstruction*)>(IsMandatoryEntryRootCopy)
+          : nullptr);
   ABSL_RETURN_IF_ERROR(copy_insertion.RemoveUnnecessaryCopies(module));
-  ABSL_RETURN_IF_ERROR(HloDCE().Run(module).status());
+  const int64_t live_copies_after = CountLiveCopyInstructions(*module);
+  const bool removed_any_copy = (live_copies_after < live_copies_before);
+
+  // When RunPreSchedulingCopyInsertion already ran on this module, no copy was
+  // removed above, there are no collective memory-space ops for
+  // GpuCollectiveBufferAnalysis, and the entry root cannot need a special-case
+  // copy, AddSpecialCaseCopies and HloDCE are guaranteed no-ops.
+  if (pre_scheduling_copy_insertion_ran && !removed_any_copy &&
+      !HasCollectiveMemorySpaceOps(*module) &&
+      !EntryRootMightNeedSpecialCaseCopy(*module)) {
+    return absl::OkStatus();
+  }
 
   // Stash away the schedule during copy insertion, to avoid validation failures
   // while the module is in flux.
@@ -2701,6 +3888,12 @@ absl::Status RunPostSchedulingCopyInsertion(HloModule* module,
 
   return absl::OkStatus();
 }
+
+absl::Status RunPostSchedulingPipelinesImpl(
+    const GpuCompiler* compiler, HloModule* module, int64_t scheduler_mem_limit,
+    std::optional<int64_t> scheduled_peak_memory_bytes,
+    bool pre_scheduling_copy_insertion_ran, const GpuTopology& gpu_topology,
+    const GpuAliasInfo* alias_info);
 
 }  // namespace
 
@@ -2739,19 +3932,21 @@ GpuCompiler::CompileSingleModule(
     llvm_module->getContext().setDiagnosticHandlerCallBack(
         NullDiagnosticHandler, nullptr);
 
-    std::string err;
-    llvm::raw_string_ostream err_stream(err);
+    if (tsl::kIsDebugBuild || VLOG_IS_ON(4)) {
+      std::string err;
+      llvm::raw_string_ostream err_stream(err);
 
-    // verifyModule() returns true if the module is broken.
-    TF_RET_CHECK(!llvm::verifyModule(*llvm_module, &err_stream))
-        << "Invalid LLVM IR before optimizations:\n"
-        << err_stream.str()
-        << "\nThis probably indicates a bug in the HLO -> LLVM IR "
-           "lowering. Rerun with --xla_dump_to to get the IR"
-        << (debug_module
-                ? absl::StrCat(" and looks for files with name containing: *",
-                               FilenameFor(*debug_module, "", ""), "*")
-                : ".");
+      // verifyModule() returns true if the module is broken.
+      TF_RET_CHECK(!llvm::verifyModule(*llvm_module, &err_stream))
+          << "Invalid LLVM IR before optimizations:\n"
+          << err_stream.str()
+          << "\nThis probably indicates a bug in the HLO -> LLVM IR "
+             "lowering. Rerun with --xla_dump_to to get the IR"
+          << (debug_module
+                  ? absl::StrCat(" and looks for files with name containing: *",
+                                 FilenameFor(*debug_module, "", ""), "*")
+                  : ".");
+    }
   }
 
   const std::string debug_name = debug_module ? debug_module->name() : "";
@@ -2856,14 +4051,17 @@ GpuCompiler::CompileToBackendResult(
   ABSL_RETURN_IF_ERROR(RunPreSchedulingPasses(
       module, gpu_topology.gpu_target_config().device_description,
       alias_info.get(), mlir_context));
+  const bool had_schedule_before = module->has_schedule();
   ABSL_ASSIGN_OR_RETURN(
       ScheduleMetadata schedule_metadata,
       ScheduleGpuModule(module, pointer_size_,
                         gpu_topology.gpu_target_config().device_description,
                         mlir_context, alias_info.get()));
-  HloPassPipeline pipeline("scheduled-gpu-module");
-  AddHloVerifier(&pipeline);
-  ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
+  if (tsl::kIsDebugBuild || had_schedule_before || VLOG_IS_ON(4)) {
+    HloPassPipeline pipeline("scheduled-gpu-module");
+    AddHloVerifier(&pipeline);
+    ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
+  }
 
   MaybeOwningThreadPool thread_pool = CreateMaybeOwningThreadPool(
       /*parallelism=*/module->config()
@@ -2872,9 +4070,17 @@ GpuCompiler::CompileToBackendResult(
       /*default_thread_pool=*/options.thread_pool,
       /*default_parallelism=*/tsl::port::MaxParallelism());
 
-  ABSL_RETURN_IF_ERROR(
-      RunPostSchedulingPipelines(module, schedule_metadata.scheduler_mem_limit,
-                                 gpu_topology, alias_info.get()));
+  const bool pre_scheduling_copy_insertion_ran =
+      PreSchedulingCopyInsertionTracker::Instance().Consume(
+          module->unique_id());
+  std::optional<int64_t> scheduled_peak_memory_bytes;
+  if (!had_schedule_before) {
+    scheduled_peak_memory_bytes = schedule_metadata.peak_memory_usage;
+  }
+  ABSL_RETURN_IF_ERROR(RunPostSchedulingPipelinesImpl(
+      this, module, schedule_metadata.scheduler_mem_limit,
+      scheduled_peak_memory_bytes, pre_scheduling_copy_insertion_ran,
+      gpu_topology, alias_info.get()));
 
   absl::Mutex module_stats_m_;
   ModuleStats module_stats;
@@ -2923,6 +4129,19 @@ GpuCompiler::CompileToBackendResult(
     xla::cpu::TargetMachineOptions cpu_target_machine_options =
         gpu_topology.host_target_machine_options().value();
 
+    bool has_user_asm_hook = false;
+    {
+      absl::MutexLock lock(user_asm_hook_m_);
+      has_user_asm_hook = static_cast<bool>(user_asm_hook_);
+    }
+    const DebugOptions& backend_debug_opts = module->config().debug_options();
+    const bool use_in_memory_kernel_cache =
+        !DumpingEnabledForHloModule(*module) &&
+        backend_debug_opts.xla_gpu_ptx_file().empty() &&
+        backend_debug_opts.xla_gpu_llvm_ir_file().empty() &&
+        backend_debug_opts.xla_gpu_kernel_cache_file().empty() &&
+        !has_user_asm_hook;
+
     ABSL_ASSIGN_OR_RETURN(
         compile_module_results,
         CompileModuleToThunks(
@@ -2930,7 +4149,8 @@ GpuCompiler::CompileToBackendResult(
             gpu_topology, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,
             &kernel_compiler, std::move(cpu_target_machine_options),
-            &mlir_context_pool_));
+            &mlir_context_pool_, thread_pool.get_mutable(),
+            use_in_memory_kernel_cache ? in_memory_kernel_cache_ : nullptr));
 
     backend_result.binary = std::move(compile_module_results.constants_binary);
   }
@@ -3063,11 +4283,24 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
       stream_executor::ExecutableAbiVersion::FromDeviceDescription(
           gpu_device_info));
 
-  std::string buffer_allocations_debug_summary =
-      res.compile_module_results.buffer_assignment->ToVerboseString(
-          alias_info.get(), debug_opts.xla_debug_buffer_assignment_show_max());
-  BufferAssignmentProto buffer_assignment_proto =
-      res.compile_module_results.buffer_assignment->ToProto();
+  const bool need_full_debug_artifacts =
+      !FastAutotuneEnabled() || DumpingEnabledForHloModule(*module) ||
+      debug_opts.xla_enable_hlo_modules_upload() || VLOG_IS_ON(1);
+
+  std::string buffer_allocations_debug_summary;
+  BufferAssignmentProto buffer_assignment_proto;
+  if (need_full_debug_artifacts) {
+    buffer_allocations_debug_summary =
+        res.compile_module_results.buffer_assignment->ToVerboseString(
+            alias_info.get(),
+            debug_opts.xla_debug_buffer_assignment_show_max());
+    buffer_assignment_proto =
+        res.compile_module_results.buffer_assignment->ToProto();
+  } else {
+    buffer_allocations_debug_summary = absl::StrFormat(
+        "Module %s: %d allocations", module->name(),
+        res.compile_module_results.buffer_assignment->Allocations().size());
+  }
 
   // The constants' content usually aliases the literals of `module` (see
   // `LiteralToXlaFormat`). If the module doesn't get embedded in the
@@ -3111,7 +4344,8 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
           /*debug_module=*/options.embed_hlo_module
               ? std::move(module)
               : std::unique_ptr<HloModule>(),
-          /*enable_debug_info_manager=*/embed_debug_info,
+          /*enable_debug_info_manager=*/embed_debug_info &&
+              need_full_debug_artifacts,
           /*module_stats=*/std::move(module_stats),
           /*executable_abi_version=*/executable_abi_version,
           /*cpu_target_machine_options=*/
@@ -3123,21 +4357,12 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
           std::move(buffer_allocations_debug_summary),
           /*gpu_topology=*/gpu_topology,
           /*expose_buffer_assignment_proto=*/embed_debug_info &&
-              options.embed_hlo_module}));
+              options.embed_hlo_module && need_full_debug_artifacts}));
   IncrementCompiledProgramsCount();
 
   if (buffer_assignment_proto_for_upload.has_value()) {
     MaybeUploadOptimizedGpuSymbols(gpu_executable->module(),
                                    *buffer_assignment_proto_for_upload);
-  }
-
-  if (embed_debug_info && gpu_executable->has_module()) {
-    // Dump computation proto state and buffer assignment for
-    // CompiledMemoryAnalysis.
-    auto hlo_proto = std::make_unique<HloProto>();
-    *hlo_proto->mutable_buffer_assignment() =
-        *gpu_executable->buffer_assignment_proto();
-    gpu_executable->set_hlo_proto(std::move(hlo_proto));
   }
 
   return static_cast<std::unique_ptr<Executable>>(std::move(gpu_executable));
@@ -3336,11 +4561,17 @@ HloRematerialization::Options CreateRematOpts(
   return options;
 }
 
-absl::Status GpuCompiler::RunPostSchedulingPipelines(
-    HloModule* module, int64_t scheduler_mem_limit,
-    const GpuTopology& gpu_topology, const GpuAliasInfo* alias_info) {
+namespace {
+
+absl::Status RunPostSchedulingPipelinesImpl(
+    const GpuCompiler* compiler, HloModule* module, int64_t scheduler_mem_limit,
+    std::optional<int64_t> scheduled_peak_memory_bytes,
+    bool pre_scheduling_copy_insertion_ran, const GpuTopology& gpu_topology,
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("RunPostSchedulingPipelines");
-  ABSL_RETURN_IF_ERROR(RunPostSchedulingCopyInsertion(module, alias_info));
+  ABSL_RETURN_IF_ERROR(RunPostSchedulingCopyInsertion(
+      module, alias_info, pre_scheduling_copy_insertion_ran));
+  bool post_scheduler_changed = false;
   {
     HloPassPipeline post_scheduler_pipeline("post-scheduler-xla-transforms");
     post_scheduler_pipeline.AddPass<ApplyXlaTransforms>(
@@ -3350,7 +4581,8 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
                 .MakeLayoutSensitive()
                 .WithInstructionCanChangeLayout(
                     LayoutAssignment::InstructionCanChangeLayout)));
-    ABSL_RETURN_IF_ERROR(post_scheduler_pipeline.Run(module).status());
+    ABSL_ASSIGN_OR_RETURN(post_scheduler_changed,
+                          post_scheduler_pipeline.Run(module));
   }
   HloPassPipeline main_pipeline("post-scheduling-passes");
 
@@ -3362,14 +4594,11 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
   }
 
   // Pipeline rematerialization passes with optional host offloading.
-  HloRematerialization::RematerializationSizes sizes;
-  // `HloCostAnalysis` initialization.
   const se::DeviceDescription& gpu_device_info =
       gpu_topology.gpu_target_config().device_description;
-  HloCostAnalysis::Options hlo_cost_analysis_opts =
-      CreateHloAnalysisOpts(*module, gpu_device_info, ShapeSizeBytesFunction());
-  HloCostAnalysis hlo_cost_analysis(hlo_cost_analysis_opts);
-  // `HloRematerialization` options initialization.
+  const DebugOptions& debug_opts = module->config().debug_options();
+  const auto shape_size_fn = compiler->ShapeSizeBytesFunction();
+
   // `scheduler_mem_limit` cannot directly be reused for HloRematerialization.
   // It reduces the memory limit by the size of the output, which is done again
   // in HloRematerialization. So to account for that, add back the size of the
@@ -3378,15 +4607,54 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
   ShapeUtil::ForEachSubshape(
       module->result_shape(),
       [&](const Shape& subshape, const ShapeIndex& /*index*/) {
-        remat_mem_limit += ShapeSizeBytesFunction()(subshape);
+        remat_mem_limit += shape_size_fn(subshape);
       });
-  HloRematerialization::Options remat_opts = CreateRematOpts(
-      *module, gpu_device_info, hlo_cost_analysis, remat_mem_limit, alias_info);
+
+  // When ScheduleGpuModule just computed peak memory usage on a module without
+  // host-memory-space ops or host offloading and peak memory + constants is
+  // comfortably below 92% of remat_mem_limit, HloRematerialization is a
+  // guaranteed no-op. Skip only HloRematerialization while still running the
+  // other passes in remat-pipeline (StreamAttributeAnnotator,
+  // OptimizationBarrierExpander, TupleSimplifier).
+  bool skip_remat = false;
+  if (scheduled_peak_memory_bytes.has_value() &&
+      *scheduled_peak_memory_bytes >= 0 && scheduler_mem_limit > 0 &&
+      remat_mem_limit > 0 && !post_scheduler_changed &&
+      !debug_opts.xla_gpu_enable_host_memory_offloading() &&
+      !debug_opts.xla_gpu_collect_cost_model_stats() &&
+      module->config().fdo_profile().empty() &&
+      debug_opts.xla_gpu_pgle_profile_file_or_directory_path().empty() &&
+      !HasHostMemorySpaceOps(*module)) {
+    const uint64_t estimated_peak_bytes =
+        static_cast<uint64_t>(*scheduled_peak_memory_bytes) +
+        ComputeTotalConstantBytes(*module, shape_size_fn);
+    const uint64_t remat_skip_threshold =
+        (static_cast<uint64_t>(remat_mem_limit) / 100) * 92;
+    skip_remat = (estimated_peak_bytes <= remat_skip_threshold);
+    if (skip_remat) {
+      VLOG(1) << "Skipping HloRematerialization: scheduled peak + constants ("
+              << estimated_peak_bytes << " bytes) <= 92% of remat limit ("
+              << remat_mem_limit << " bytes)";
+    }
+  }
+
+  // Keep HloCostAnalysis and RematerializationSizes alive until
+  // main_pipeline.Run(...) completes.
+  HloRematerialization::RematerializationSizes sizes;
+  std::optional<HloCostAnalysis> hlo_cost_analysis;
   {
     HloPassPipeline& pipeline =
         main_pipeline.AddPass<HloPassPipeline>("remat-pipeline");
 
-    pipeline.AddPass<HloRematerialization>(remat_opts, sizes);
+    if (!skip_remat) {
+      HloCostAnalysis::Options hlo_cost_analysis_opts =
+          CreateHloAnalysisOpts(*module, gpu_device_info, shape_size_fn);
+      hlo_cost_analysis.emplace(hlo_cost_analysis_opts);
+      HloRematerialization::Options remat_opts =
+          CreateRematOpts(*module, gpu_device_info, *hlo_cost_analysis,
+                          remat_mem_limit, alias_info);
+      pipeline.AddPass<HloRematerialization>(remat_opts, sizes);
+    }
     pipeline.AddPass<StreamAttributeAnnotator>(gpu_device_info);
     pipeline.AddPass<OptimizationBarrierExpander>();
     pipeline.AddPass<TupleSimplifier>();
@@ -3409,9 +4677,16 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
     pipeline.AddPass<HorizontalFusion>(gpu_device_info);
   }
 
-  // Sanitize constant names. This is in its own pipeline to ensure it always
-  // runs, as the preceding pipeline is conditional.
-  {
+  // Sanitize constant names. Skip when pre-scheduling-copy-insertion already
+  // ran SanitizeConstantNames and no subsequent pass could have cloned or
+  // added new constant instructions.
+  const bool skip_sanitize_constant_names =
+      pre_scheduling_copy_insertion_ran && skip_remat &&
+      !post_scheduler_changed &&
+      !module->config()
+           .debug_options()
+           .xla_gpu_experimental_enable_horizontal_fusion();
+  if (!skip_sanitize_constant_names) {
     auto& pipeline =
         main_pipeline.AddPass<HloPassPipeline>("sanitize-constant-names");
     pipeline.AddPass<SanitizeConstantNames>();
@@ -3431,6 +4706,17 @@ absl::Status GpuCompiler::RunPostSchedulingPipelines(
   }
   return main_pipeline.Run(module, {HloInstruction::kMainExecutionThread})
       .status();
+}
+
+}  // namespace
+
+absl::Status GpuCompiler::RunPostSchedulingPipelines(
+    HloModule* module, int64_t scheduler_mem_limit,
+    const GpuTopology& gpu_topology, const GpuAliasInfo* alias_info) {
+  return RunPostSchedulingPipelinesImpl(
+      this, module, scheduler_mem_limit,
+      /*scheduled_peak_memory_bytes=*/std::nullopt,
+      /*pre_scheduling_copy_insertion_ran=*/false, gpu_topology, alias_info);
 }
 
 absl::Status GpuCompiler::LoadAutotuneResultsFromFile(

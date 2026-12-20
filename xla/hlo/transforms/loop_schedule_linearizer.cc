@@ -15,8 +15,12 @@ limitations under the License.
 
 #include "xla/hlo/transforms/loop_schedule_linearizer.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
@@ -26,7 +30,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -48,30 +51,107 @@ namespace {
 // additional dependencies would create cycles.
 class ComputationInstructionOrdering {
  public:
-  explicit ComputationInstructionOrdering(const HloComputation& computation) {
-    for (const HloInstruction* instr : computation.instructions()) {
+  explicit ComputationInstructionOrdering(const HloComputation& computation)
+      : computation_(&computation) {
+    // Allocate GraphCycles nodes in ascending topological-depth (Kahn level)
+    // order so that:
+    //  1. Every existing DAG edge satisfies rank(pred) < rank(instr), avoiding
+    //     all dynamic Reorder() DFS traversals during initial construction.
+    //  2. Early loop-parameter readers receive low ranks and late loop-output
+    //     writers receive high ranks, making almost all subsequent (read,write)
+    //     InsertEdge calls O(1) rank comparisons with zero Reorder().
+    std::vector<HloInstruction*> post_order =
+        computation.MakeInstructionPostOrder();
+    int32_t max_local_id = -1;
+    for (const HloInstruction* instr : post_order) {
+      max_local_id = std::max(max_local_id, instr->local_id());
+    }
+    if (max_local_id >= 0) {
+      local_id_to_graph_id_.assign(static_cast<size_t>(max_local_id) + 1, -1);
+    }
+
+    std::vector<int32_t> local_id_to_pos(local_id_to_graph_id_.size(), -1);
+    for (size_t p = 0; p < post_order.size(); ++p) {
+      const int32_t local_id = post_order[p]->local_id();
+      if (local_id >= 0 &&
+          static_cast<size_t>(local_id) < local_id_to_pos.size()) {
+        local_id_to_pos[local_id] = static_cast<int32_t>(p);
+      }
+    }
+
+    std::vector<int32_t> depth(post_order.size(), 0);
+    int32_t max_depth = 0;
+    for (size_t p = 0; p < post_order.size(); ++p) {
+      const HloInstruction* instr = post_order[p];
+      int32_t d = 0;
+      for (const HloInstruction* op : instr->operands()) {
+        const int32_t op_pos = local_id_to_pos[op->local_id()];
+        if (op_pos >= 0) {
+          d = std::max(d, depth[op_pos] + 1);
+        }
+      }
       for (const HloInstruction* control_pred : instr->control_predecessors()) {
-        CHECK(this->InsertEdge(*control_pred, *instr))
+        const int32_t cp_pos = local_id_to_pos[control_pred->local_id()];
+        if (cp_pos >= 0) {
+          d = std::max(d, depth[cp_pos] + 1);
+        }
+      }
+      depth[p] = d;
+      max_depth = std::max(max_depth, d);
+    }
+
+    std::vector<size_t> level_offsets(static_cast<size_t>(max_depth) + 2, 0);
+    for (int32_t d : depth) {
+      ++level_offsets[static_cast<size_t>(d) + 1];
+    }
+    for (size_t i = 1; i < level_offsets.size(); ++i) {
+      level_offsets[i] += level_offsets[i - 1];
+    }
+    std::vector<const HloInstruction*> level_order(post_order.size());
+    for (size_t p = 0; p < post_order.size(); ++p) {
+      level_order[level_offsets[static_cast<size_t>(depth[p])]++] =
+          post_order[p];
+    }
+
+    for (const HloInstruction* instr : level_order) {
+      const int32_t local_id = instr->local_id();
+      if (local_id >= 0 &&
+          static_cast<size_t>(local_id) < local_id_to_graph_id_.size()) {
+        local_id_to_graph_id_[local_id] = graph_cycles_.NewNode();
+      }
+    }
+    for (const HloInstruction* instr : level_order) {
+      const int32_t dest_id = NodeIdForInstruction(*instr);
+      for (const HloInstruction* control_pred : instr->control_predecessors()) {
+        CHECK(graph_cycles_.InsertEdge(NodeIdForInstruction(*control_pred),
+                                       dest_id))
             << "Graph already contained a cycle";
       }
 
-      for (int op_id = 0; op_id < instr->operand_count(); op_id++) {
-        const HloInstruction* op = instr->operand(op_id);
-        CHECK(this->InsertEdge(*op, *instr))
+      for (const HloInstruction* op : instr->operands()) {
+        CHECK(graph_cycles_.InsertEdge(NodeIdForInstruction(*op), dest_id))
             << "Graph already contained a cycle";
       }
     }
   }
 
   int32_t NodeIdForInstruction(const HloInstruction& instr) {
+    const int32_t local_id = instr.local_id();
+    if (instr.parent() == computation_ && local_id >= 0 &&
+        static_cast<size_t>(local_id) < local_id_to_graph_id_.size()) {
+      int32_t& node_id = local_id_to_graph_id_[local_id];
+      if (node_id < 0) {
+        node_id = graph_cycles_.NewNode();
+      }
+      return node_id;
+    }
     int32_t instruction_id = instr.unique_id();
-    auto it = node_id_to_graph_id_.find(instruction_id);
-
-    if (it != node_id_to_graph_id_.end()) {
+    auto it = external_id_to_graph_id_.find(instruction_id);
+    if (it != external_id_to_graph_id_.end()) {
       return it->second;
     }
     int32_t node_id = graph_cycles_.NewNode();
-    node_id_to_graph_id_[instruction_id] = node_id;
+    external_id_to_graph_id_[instruction_id] = node_id;
     return node_id;
   }
 
@@ -84,43 +164,45 @@ class ComputationInstructionOrdering {
   }
 
  private:
-  absl::flat_hash_map<int32_t, int32_t> node_id_to_graph_id_;
+  const HloComputation* computation_;
+  std::vector<int32_t> local_id_to_graph_id_;
+  absl::flat_hash_map<int32_t, int32_t> external_id_to_graph_id_;
   GraphCycles graph_cycles_;
 };
 
 }  // namespace
 
 static absl::StatusOr<bool> AddControlEdgesForLoopWrites(
-    HloInstruction* xla_while, HloAliasAnalysis& alias_analysis) {
-  HloDataflowAnalysis& dataflow = alias_analysis.dataflow_analysis();
+    HloInstruction* xla_while, HloDataflowAnalysis& dataflow) {
   HloComputation* body = xla_while->while_body();
   HloInstruction* root = body->root_instruction();
   HloInstruction* input = body->parameter_instruction(0);
 
   bool changed = false;
 
-  // Compute dependency ordering ourselves. The reason we don't reuse other
-  // computations is because it is hard to extract the underlying graph from
-  // those abstractions.
-  ComputationInstructionOrdering ordering(*body);
-  ShapeTree<bool> indices_to_copy(&xla_while->shape());
+  // Lazily construct dependency ordering only when a candidate control edge is
+  // actually considered.
+  std::optional<ComputationInstructionOrdering> ordering;
+  const InstructionValueSet& root_value_sets =
+      dataflow.GetInstructionValueSet(root);
+  const InstructionValueSet& input_value_sets =
+      dataflow.GetInstructionValueSet(input);
 
-  for (auto& p : indices_to_copy) {
-    const ShapeIndex& index = p.first;
-
+  for (const auto& [index, root_value_set] : root_value_sets) {
     if (index.empty()) {
       continue;
     }
 
-    if (dataflow.GetValueSet(root, index).values().size() > 1 ||
-        dataflow.GetValueSet(input, index).values().size() > 1) {
+    const HloValueSet& input_value_set = input_value_sets.element(index);
+    if (root_value_set.values().size() > 1 ||
+        input_value_set.values().size() > 1) {
       VLOG(2) << "Index " << index.ToString() << " is associated with multiple "
               << "values, not attempting to introduce stricter dependencies";
     } else {
-      HloValue& value_at_root = dataflow.GetUniqueValueAt(root, index);
-      HloValue& value_at_input = dataflow.GetUniqueValueAt(input, index);
+      const HloValue& value_at_root = root_value_set.GetUniqueValue();
+      const HloValue& value_at_input = input_value_set.GetUniqueValue();
 
-      if (value_at_root.shape().IsTuple()) {
+      if (value_at_root.shape().IsTuple() || value_at_root == value_at_input) {
         // TODO(cheshire): For simplicity we currently do not handle nested
         // tuples, as we haven't seen them in the examples we care about.
         continue;
@@ -133,31 +215,34 @@ static absl::StatusOr<bool> AddControlEdgesForLoopWrites(
       for (const HloUse& use : value_at_input.GetUses()) {
         HloInstruction* read = use.instruction;
 
-        if (read != write &&
-            value_at_root != value_at_input
+        if (read != write
 
             // TODO(cheshire): Parents sometimes differ in case of e.g. nested
             // loops, where the value is read/written into in the inner loop.
             // For now we skip this case for simplicity (as the inner loop
             // performance is more important in any case)
             && read->parent() == write->parent()) {
+          // Skip if the control dependency already exists.
+          if (absl::c_linear_search(read->control_successors(), write)) {
+            continue;
+          }
+          if (!ordering.has_value()) {
+            ordering.emplace(*body);
+          }
           VLOG(2) << "Inside " << body->name() << ", index "
                   << index.ToString();
-          if (!ordering.InsertEdge(*read, *write)) {
+          if (!ordering->InsertEdge(*read, *write)) {
             VLOG(2) << "Not adding a control dependency from "
                     << read->ToShortString() << " to " << write->ToShortString()
                     << " as it would introduce a cycle";
             continue;
           }
 
-          // Add control dependency if it does not already exist.
-          if (!absl::c_linear_search(read->control_successors(), write)) {
-            // Unless we want a copy, read should happen before write.
-            ABSL_RETURN_IF_ERROR(read->AddControlDependencyTo(write));
-            VLOG(2) << "Adding dependency: " << read->ToShortString()
-                    << " before " << write->ToShortString();
-            changed = true;
-          }
+          // Unless we want a copy, read should happen before write.
+          ABSL_RETURN_IF_ERROR(read->AddControlDependencyTo(write));
+          VLOG(2) << "Adding dependency: " << read->ToShortString()
+                  << " before " << write->ToShortString();
+          changed = true;
         }
       }
     }
@@ -168,9 +253,12 @@ static absl::StatusOr<bool> AddControlEdgesForLoopWrites(
 absl::StatusOr<bool> LoopScheduleLinearizer::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Constructing HloAliasAnalysis is expensive, so don't do it until we find at
-  // least one kWhile op in the module.
-  std::unique_ptr<HloAliasAnalysis> alias_analysis;
+  // AddControlEdgesForLoopWrites only consults HloDataflowAnalysis (never
+  // HloBuffers), so running HloDataflowAnalysis directly with the same options
+  // as HloAliasAnalysis::Run avoids expensive buffer creation across all
+  // computations.
+  (void)alias_info_;
+  std::unique_ptr<HloDataflowAnalysis> dataflow;
 
   bool changed = false;
   for (HloComputation* computation :
@@ -198,13 +286,22 @@ absl::StatusOr<bool> LoopScheduleLinearizer::RunImpl(
         continue;
       }
 
-      if (alias_analysis == nullptr) {
-        ABSL_ASSIGN_OR_RETURN(alias_analysis,
-                              HloAliasAnalysis::Run(module, alias_info_));
+      if (dataflow == nullptr) {
+        ABSL_ASSIGN_OR_RETURN(
+            dataflow,
+            HloDataflowAnalysis::Run(
+                *module, /*ssa_form=*/true,
+                /*bitcast_defines_value=*/false,
+                /*execution_threads=*/{},
+                /*propagate_through_calls=*/true,
+                /*precompute_uses=*/std::nullopt,
+                /*propagate_through_control_flow=*/true,
+                /*is_passthrough=*/nullptr,
+                /*skip_fusion_computations=*/true));
       }
       ABSL_ASSIGN_OR_RETURN(
           bool updated_loop,
-          AddControlEdgesForLoopWrites(instruction, *alias_analysis));
+          AddControlEdgesForLoopWrites(instruction, *dataflow));
       changed |= updated_loop;
     }
   }

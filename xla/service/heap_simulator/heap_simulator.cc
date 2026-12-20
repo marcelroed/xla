@@ -329,23 +329,22 @@ absl::Status HeapSimulator::RunComputation(
   // Record the buffer define/free event for each time step. We free all
   // remaining buffers (entry parameter, etc) after the program has finished
   // running, so we set the size of to program_end_time + 1.
-  std::vector<std::vector<const HloValue*>> buffers_defined(
+  std::vector<absl::InlinedVector<const HloValue*, 2>> buffers_defined(
       hlo_live_range->schedule_end_time() + 1);
-  std::vector<std::vector<const HloValue*>> buffers_freed(
+  std::vector<absl::InlinedVector<const HloValue*, 2>> buffers_freed(
       hlo_live_range->schedule_end_time() + 1);
 
-  // values_to_assign tracks the HloValues that we need to assign a buffer to.
-  // Note that we only need to assign a buffer to a value when both of the
-  // following conditions are met:
-  //
-  // - The user specifically asks us to assign a buffer to a set of HloValues,
-  // and the value is in the set. If the user don't provide such a set, by
-  // default we assign buffer to all HloValues.
-  //
-  // - If the instruction is in a nested call of the current computation, only
-  // assign a buffer if we are doing global heap simulation.
-  std::vector<const HloValue*> values_to_assign;
-  values_to_assign.reserve(dataflow_analysis.values().size());
+  // value_events tracks the HloValues that we need to assign a buffer to,
+  // paired with their pre-fetched live range bounds to avoid repeating
+  // flat_hash_map lookups during O(N log N) sorting.
+  struct ValueEvent {
+    const HloValue* value;
+    int64_t start;
+    int64_t end;
+    HloValue::Id id;
+  };
+  std::vector<ValueEvent> value_events;
+  value_events.reserve(dataflow_analysis.values().size());
 
   auto& buffer_live_ranges = hlo_live_range->buffer_live_ranges();
 
@@ -360,35 +359,63 @@ absl::Status HeapSimulator::RunComputation(
                              *options_.view_color);
   }
 
+  HloValue::Id max_assigned_id = -1;
   for (const HloValue* value : dataflow_analysis.values()) {
     // Ignore buffers that are not tracked.
-    if (!buffer_live_ranges.contains(value)) {
+    auto lr_it = buffer_live_ranges.find(value);
+    if (lr_it == buffer_live_ranges.end()) {
       continue;
     }
     if (!IsHeapPressureImpacting(value)) {
       continue;
     }
-
-    values_to_assign.push_back(value);
+    const HloValue::Id id = value->id();
+    if (id > max_assigned_id) {
+      max_assigned_id = id;
+    }
+    value_events.push_back(
+        ValueEvent{value, lr_it->second.start, lr_it->second.end, id});
   }
 
-  absl::c_sort(values_to_assign,
-               [&](const HloValue* value1, const HloValue* value2) {
-                 const auto& live_range1 = buffer_live_ranges.at(value1);
-                 const auto& live_range2 = buffer_live_ranges.at(value2);
-                 return std::forward_as_tuple(live_range1.start,
-                                              live_range1.end, value1->id()) <
-                        std::forward_as_tuple(live_range2.start,
-                                              live_range2.end, value2->id());
-               });
+  absl::c_sort(value_events, [](const ValueEvent& a, const ValueEvent& b) {
+    if (a.start != b.start) {
+      return a.start < b.start;
+    }
+    if (a.end != b.end) {
+      return a.end < b.end;
+    }
+    return a.id < b.id;
+  });
 
   // For each value that we need to assign a buffer to, add the define and free
-  // events.
-  for (const HloValue* value : values_to_assign) {
-    auto live_range = buffer_live_ranges.at(value);
-    buffers_defined[live_range.start].push_back(value);
-    buffers_freed[live_range.end].push_back(value);
+  // events, and record membership for filtering `buffer_groups_`.
+  const bool use_dense_membership =
+      max_assigned_id >= 0 && max_assigned_id <= 2'000'000;
+  std::vector<uint8_t> in_assigned_dense;
+  absl::flat_hash_set<const HloValue*> in_assigned_set;
+  if (use_dense_membership) {
+    in_assigned_dense.assign(static_cast<size_t>(max_assigned_id) + 1, 0);
+  } else {
+    in_assigned_set.reserve(value_events.size());
   }
+  for (const ValueEvent& ev : value_events) {
+    buffers_defined[ev.start].push_back(ev.value);
+    buffers_freed[ev.end].push_back(ev.value);
+    if (use_dense_membership) {
+      in_assigned_dense[static_cast<size_t>(ev.id)] = 1;
+    } else {
+      in_assigned_set.insert(ev.value);
+    }
+  }
+
+  auto is_assigned_value = [&](const HloValue* value) -> bool {
+    if (use_dense_membership) {
+      const HloValue::Id id = value->id();
+      return id >= 0 && static_cast<size_t>(id) < in_assigned_dense.size() &&
+             in_assigned_dense[static_cast<size_t>(id)] != 0;
+    }
+    return in_assigned_set.contains(value);
+  };
 
   // All HloValues in a hlo buffer should be allocated to the same address. This
   // map tracks the first value that got allocated in a buffer.
@@ -396,16 +423,35 @@ absl::Status HeapSimulator::RunComputation(
 
   VLOG(1) << "Program time" << hlo_live_range->schedule_end_time();
 
-  // Populate buffer sizes with the maximum size of the constituent HloValues.
+  // Populate buffer sizes with the maximum size of the constituent HloValues
+  // for buffers that participate in this heap simulation.
+  buffer_groups_.reserve(value_events.size());
+  allocated_buffers_.reserve(value_events.size());
+  freed_buffers_.reserve(value_events.size());
+  debug_trace_.mutable_events()->Reserve(
+      static_cast<int>(value_events.size() * 2));
   for (const HloBuffer& buffer : alias_analysis.buffers()) {
-    int64_t size = buffer.ComputeSize(*size_fn_);
-    const HloValue* first_value = nullptr;
+    bool any_assigned = false;
     for (const HloValue* value : buffer.values()) {
-      buffer_groups_.emplace(value, size);
-      if (first_value == nullptr) {
-        first_value = value;
+      if (is_assigned_value(value)) {
+        any_assigned = true;
+        break;
+      }
+    }
+    if (!any_assigned) {
+      continue;
+    }
+    int64_t size = buffer.ComputeSize(*size_fn_);
+    UnionFind<int64_t>* first_group = nullptr;
+    for (const HloValue* value : buffer.values()) {
+      if (!is_assigned_value(value)) {
+        continue;
+      }
+      auto [it, inserted] = buffer_groups_.emplace(value, size);
+      if (first_group == nullptr) {
+        first_group = &it->second;
       } else {
-        buffer_groups_.at(first_value).Merge(&buffer_groups_.at(value));
+        first_group->Merge(&it->second);
       }
     }
   }
@@ -431,7 +477,7 @@ absl::Status HeapSimulator::RunComputation(
                 << first_allocated_value[hlo_buffer]->ToShortString();
         continue;
       }
-      if (options_.may_reuse_operand_buffers &&
+      if (options_.may_reuse_operand_buffers && !buffers_freed[i].empty() &&
           hlo_buffer->values().size() == 1 &&
           value->instruction()->opcode() != HloOpcode::kCopy) {
         // We don't support sharing an aliased buffer
@@ -452,8 +498,6 @@ absl::Status HeapSimulator::RunComputation(
 
             auto& operand_live_range = it->second;
 
-            auto& user_live_range = buffer_live_ranges[value];
-
             // Can only share buffers that are about to be freed.
             if (operand_live_range.end != i) {
               continue;
@@ -463,7 +507,8 @@ absl::Status HeapSimulator::RunComputation(
               continue;
             }
 
-            if (!absl::c_linear_search(buffers_freed[i], operand_value)) {
+            auto freed_it = absl::c_find(buffers_freed[i], operand_value);
+            if (freed_it == buffers_freed[i].end()) {
               // If the operand buffer is not being freed (either because it has
               // existing users, or it has been reused by other buffers), don't
               // consider the operand as a candidate of buffer sharing.
@@ -482,11 +527,11 @@ absl::Status HeapSimulator::RunComputation(
               // Remove the operand buffer right before sharing (allocating) a
               // new one.
               Free(operand_value, operand_value->instruction());
-              std::erase(buffers_freed[i], operand_value);
+              buffers_freed[i].erase(freed_it);
               ShareBuffer(value, operand_value, value->instruction());
               // The live range of the operand buffer is now extended to the end
               // of the current instruction.
-              operand_live_range.end = user_live_range.end;
+              operand_live_range.end = buffer_live_ranges[value].end;
               VLOG(1) << "Sharing " << value->ToShortString() << " with "
                       << operand_value->ToShortString()
                       << ", size:" << (*size_fn_)(*value);
@@ -626,9 +671,10 @@ void HeapSimulator::FillDebugTrace(HeapSimulatorTrace::Event::Kind kind,
   HeapSimulatorTrace::Event* event = debug_trace_.add_events();
   event->set_kind(kind);
   event->set_buffer_id(buffer->id());
-  *event->mutable_computation_name() =
-      std::string(instruction->parent()->name());
-  *event->mutable_instruction_name() = std::string(instruction->name());
+  const absl::string_view comp_name = instruction->parent()->name();
+  event->set_computation_name(comp_name.data(), comp_name.size());
+  const absl::string_view instr_name = instruction->name();
+  event->set_instruction_name(instr_name.data(), instr_name.size());
   if (kind == HeapSimulatorTrace::Event::SHARE_WITH) {
     CHECK(share_with_canonical != nullptr);
     event->set_share_with_canonical_id(share_with_canonical->id());
@@ -801,8 +847,11 @@ template <typename BufferType>
 absl::flat_hash_set<const BufferType*>
 GlobalDecreasingSizeBestFitHeap<BufferType>::GetTransitiveColocations(
     const BufferInterval& interval) const {
+  if (interval.colocations.empty()) {
+    return {};
+  }
   absl::flat_hash_set<const BufferType*> result;
-  std::vector<const BufferInterval*> worklist = {&interval};
+  absl::InlinedVector<const BufferInterval*, 8> worklist = {&interval};
   while (!worklist.empty()) {
     const BufferInterval* item = worklist.back();
     worklist.pop_back();
@@ -1053,29 +1102,27 @@ bool BufferIntervalTree::Remove(int64_t start, int64_t end,
 void BufferIntervalTree::ApplyToNodesOverlappingInTime(
     int64_t start, int64_t end,
     absl::FunctionRef<void(const BufferIntervalTreeNode*)> fn) const {
-  if (root_ == nullptr) {
+  if (root_ == nullptr || start > root_->subtree_end) {
     return;
   }
-  std::vector<const BufferIntervalTreeNode*> visiting_stack;
+  absl::InlinedVector<const BufferIntervalTreeNode*, 64> visiting_stack;
   visiting_stack.push_back(root_);
   while (!visiting_stack.empty()) {
     const BufferIntervalTreeNode* top = visiting_stack.back();
     visiting_stack.pop_back();
-    if (start > top->subtree_end) {
-      continue;
-    }
-    if (const BufferIntervalTreeNode* left = top->left; left != nullptr) {
+    if (const BufferIntervalTreeNode* left = top->left;
+        left != nullptr && start <= left->subtree_end) {
       visiting_stack.push_back(left);
     }
     const int64_t top_start = top->start;
     if (top_start <= end && top->end >= start) {
       fn(top);
     }
-    if (end < top_start) {
-      continue;
-    }
-    if (const BufferIntervalTreeNode* right = top->right; right != nullptr) {
-      visiting_stack.push_back(right);
+    if (end >= top_start) {
+      if (const BufferIntervalTreeNode* right = top->right;
+          right != nullptr && start <= right->subtree_end) {
+        visiting_stack.push_back(right);
+      }
     }
   }
 }
@@ -1083,7 +1130,7 @@ void BufferIntervalTree::ApplyToNodesOverlappingInTime(
 void BufferIntervalTree::ApplyToSortedNodesOverlapping(
     int64_t start, int64_t end,
     absl::FunctionRef<bool(const BufferIntervalTreeNode*)> fn) const {
-  if (root_ == nullptr) {
+  if (root_ == nullptr || start > root_->subtree_end) {
     return;
   }
   // We do an inorder traversal of the binary tree, keeping in the visiting
@@ -1095,7 +1142,7 @@ void BufferIntervalTree::ApplyToSortedNodesOverlapping(
     NodeInfo(const BufferIntervalTreeNode* node, bool have_visited_left_subtree)
         : node(node), have_visited_left_subtree(have_visited_left_subtree) {}
   };
-  std::vector<NodeInfo> visiting_stack;
+  absl::InlinedVector<NodeInfo, 64> visiting_stack;
   visiting_stack.emplace_back(root_, false);
   int64_t prev_start = -1;
   while (!visiting_stack.empty()) {
@@ -2122,6 +2169,117 @@ void AdaptiveHybridSortChunks(std::vector<HeapSimulator::Chunk>& chunks,
   operations_research::AutoRadixSort(
       chunks, scratch, [](const Chunk& chunk) { return chunk.offset; });
 }
+#else
+template <int kRadixBits>
+void RunRadixSortChunks(std::vector<HeapSimulator::Chunk>& chunks,
+                        std::vector<HeapSimulator::Chunk>& scratch,
+                        uint64_t diff_mask) {
+  using Chunk = HeapSimulator::Chunk;
+  const size_t n = chunks.size();
+  auto to_key = [](int64_t offset) -> uint64_t {
+    return static_cast<uint64_t>(offset) ^ (uint64_t{1} << 63);
+  };
+  constexpr size_t kNumBuckets = size_t{1} << kRadixBits;
+  constexpr uint64_t kRadixMask = kNumBuckets - 1;
+
+  Chunk* src = chunks.data();
+  Chunk* dst = scratch.data();
+  bool in_scratch = false;
+
+  const int start_bit = absl::countr_zero(diff_mask);
+  for (int shift = start_bit; shift < 64; shift += kRadixBits) {
+    if (((diff_mask >> shift) & kRadixMask) == 0) {
+      continue;
+    }
+    size_t counts[kNumBuckets] = {};
+    for (size_t i = 0; i < n; ++i) {
+      ++counts[(to_key(src[i].offset) >> shift) & kRadixMask];
+    }
+    size_t sum = 0;
+    for (size_t b = 0; b < kNumBuckets; ++b) {
+      const size_t c = counts[b];
+      counts[b] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const size_t bucket = (to_key(src[i].offset) >> shift) & kRadixMask;
+      dst[counts[bucket]++] = src[i];
+    }
+    std::swap(src, dst);
+    in_scratch = !in_scratch;
+  }
+
+  if (in_scratch) {
+    chunks.swap(scratch);
+  }
+}
+
+// Sorts `chunks` in ascending order of `Chunk::offset` using an adaptive hybrid
+// strategy: introsort for small (<= 512) or nearly-sorted arrays, L1-resident
+// 8-bit LSD radix sort for medium arrays (513..4095), and 11-bit LSD radix sort
+// for large arrays (>= 4096), reusing a thread-local scratch buffer.
+void RadixSortChunksByOffset(std::vector<HeapSimulator::Chunk>& chunks) {
+  using Chunk = HeapSimulator::Chunk;
+  const size_t n = chunks.size();
+  if (n <= 1) {
+    return;
+  }
+
+  auto to_key = [](int64_t offset) -> uint64_t {
+    return static_cast<uint64_t>(offset) ^ (uint64_t{1} << 63);
+  };
+
+  if (n <= 512) {
+    bool is_sorted = true;
+    int64_t prev = chunks[0].offset;
+    for (size_t i = 1; i < n; ++i) {
+      const int64_t curr = chunks[i].offset;
+      if (curr < prev) {
+        is_sorted = false;
+        break;
+      }
+      prev = curr;
+    }
+    if (!is_sorted) {
+      std::sort(chunks.begin(), chunks.end(),
+                [](const Chunk& a, const Chunk& b) {
+                  return a.offset < b.offset;
+                });
+    }
+    return;
+  }
+
+  const uint64_t first_key = to_key(chunks[0].offset);
+  uint64_t prev_key = first_key;
+  uint64_t diff_mask = 0;
+  size_t inversions = 0;
+  for (size_t i = 1; i < n; ++i) {
+    const uint64_t key = to_key(chunks[i].offset);
+    if (key < prev_key) {
+      ++inversions;
+    }
+    diff_mask |= (key ^ first_key);
+    prev_key = key;
+  }
+  if (inversions == 0 || diff_mask == 0) {
+    return;
+  }
+  if (inversions <= n / 10) {
+    std::sort(chunks.begin(), chunks.end(), [](const Chunk& a, const Chunk& b) {
+      return a.offset < b.offset;
+    });
+    return;
+  }
+
+  thread_local std::vector<Chunk> scratch;
+  scratch.resize(n);
+
+  if (n < 4096) {
+    RunRadixSortChunks<8>(chunks, scratch, diff_mask);
+  } else {
+    RunRadixSortChunks<11>(chunks, scratch, diff_mask);
+  }
+}
 #endif  // PLATFORM_GOOGLE
 
 template <typename BufferType>
@@ -2570,21 +2728,539 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::SlicedAllocationFinder::
   return chunks;
 }
 
+namespace {
+
+struct OccupiedRange {
+  int64_t offset;
+  int64_t end;  // Already aligned via ComputeAlignedChunkEnd.
+};
+
+struct PartialIntervalEntry {
+  int64_t start;
+  int64_t end;
+  int64_t offset;
+  int64_t aligned_end;
+};
+
+template <int kRadixBits>
+void RunRadixSortOccupiedRanges(std::vector<OccupiedRange>& ranges,
+                                std::vector<OccupiedRange>& scratch,
+                                uint64_t diff_mask) {
+  const size_t n = ranges.size();
+  auto to_key = [](int64_t offset) -> uint64_t {
+    return static_cast<uint64_t>(offset) ^ (uint64_t{1} << 63);
+  };
+  constexpr size_t kNumBuckets = size_t{1} << kRadixBits;
+  constexpr uint64_t kRadixMask = kNumBuckets - 1;
+
+  OccupiedRange* src = ranges.data();
+  OccupiedRange* dst = scratch.data();
+  bool in_scratch = false;
+
+  const int start_bit = absl::countr_zero(diff_mask);
+  for (int shift = start_bit; shift < 64; shift += kRadixBits) {
+    if (((diff_mask >> shift) & kRadixMask) == 0) {
+      continue;
+    }
+    size_t counts[kNumBuckets] = {};
+    for (size_t i = 0; i < n; ++i) {
+      ++counts[(to_key(src[i].offset) >> shift) & kRadixMask];
+    }
+    size_t sum = 0;
+    for (size_t b = 0; b < kNumBuckets; ++b) {
+      const size_t c = counts[b];
+      counts[b] = sum;
+      sum += c;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      const size_t bucket = (to_key(src[i].offset) >> shift) & kRadixMask;
+      dst[counts[bucket]++] = src[i];
+    }
+    std::swap(src, dst);
+    in_scratch = !in_scratch;
+  }
+
+  if (in_scratch) {
+    ranges.swap(scratch);
+  }
+}
+
+void InsertionSortOccupiedRanges(OccupiedRange* data, size_t n) {
+  for (size_t i = 1; i < n; ++i) {
+    OccupiedRange key = data[i];
+    size_t j = i;
+    while (j > 0 && key.offset < data[j - 1].offset) {
+      data[j] = data[j - 1];
+      --j;
+    }
+    data[j] = key;
+  }
+}
+
+void SortOccupiedRangesByOffset(std::vector<OccupiedRange>& ranges,
+                                std::vector<OccupiedRange>& scratch) {
+  const size_t n = ranges.size();
+  if (n <= 1) {
+    return;
+  }
+
+  OccupiedRange* data = ranges.data();
+  if (n <= 32) {
+    InsertionSortOccupiedRanges(data, n);
+    return;
+  }
+
+  auto to_key = [](int64_t offset) -> uint64_t {
+    return static_cast<uint64_t>(offset) ^ (uint64_t{1} << 63);
+  };
+  const uint64_t first_key = to_key(data[0].offset);
+  uint64_t prev_key = first_key;
+  uint64_t diff_mask = 0;
+  size_t inversions = 0;
+  for (size_t i = 1; i < n; ++i) {
+    const uint64_t key = to_key(data[i].offset);
+    if (key < prev_key) {
+      ++inversions;
+    }
+    diff_mask |= (key ^ first_key);
+    prev_key = key;
+  }
+  if (inversions == 0 || diff_mask == 0) {
+    return;
+  }
+  if (inversions <= 8) {
+    InsertionSortOccupiedRanges(data, n);
+    return;
+  }
+  if (n < 128 || inversions <= n / 10) {
+    std::sort(data, data + n, [](const OccupiedRange& a,
+                                 const OccupiedRange& b) {
+      return a.offset < b.offset;
+    });
+    return;
+  }
+
+  scratch.resize(n);
+  if (n < 4096) {
+    RunRadixSortOccupiedRanges<8>(ranges, scratch, diff_mask);
+  } else {
+    RunRadixSortOccupiedRanges<11>(ranges, scratch, diff_mask);
+  }
+}
+
+// Inserts [offset, end) into a sorted, disjoint, non-adjacent vector of
+// OccupiedRanges, merging any overlapping or touching ranges in-place.
+void CoalesceInsert(std::vector<OccupiedRange>& ranges, int64_t offset,
+                    int64_t end) {
+  if (offset >= end) {
+    return;
+  }
+  if (ranges.empty()) {
+    ranges.push_back(OccupiedRange{offset, end});
+    return;
+  }
+  OccupiedRange& back = ranges.back();
+  if (offset > back.end) {
+    ranges.push_back(OccupiedRange{offset, end});
+    return;
+  }
+  if (offset >= back.offset) {
+    if (end > back.end) {
+      back.end = end;
+    }
+    return;
+  }
+  if (offset >= ranges.front().offset && end <= ranges.front().end) {
+    return;
+  }
+
+  size_t i = 0;
+  if (ranges.size() <= 16) {
+    while (i < ranges.size() && ranges[i].end < offset) {
+      ++i;
+    }
+  } else {
+    i = static_cast<size_t>(
+        std::lower_bound(ranges.begin(), ranges.end(), offset,
+                         [](const OccupiedRange& r, int64_t off) {
+                           return r.end < off;
+                         }) -
+        ranges.begin());
+  }
+  if (i == ranges.size() || end < ranges[i].offset) {
+    ranges.insert(ranges.begin() + i, OccupiedRange{offset, end});
+    return;
+  }
+  int64_t merged_offset = std::min(offset, ranges[i].offset);
+  int64_t merged_end = std::max(end, ranges[i].end);
+  size_t j = i + 1;
+  while (j < ranges.size() && ranges[j].offset <= merged_end) {
+    if (ranges[j].end > merged_end) {
+      merged_end = ranges[j].end;
+    }
+    ++j;
+  }
+  ranges[i].offset = merged_offset;
+  ranges[i].end = merged_end;
+  if (j > i + 1) {
+    ranges.erase(ranges.begin() + i + 1, ranges.begin() + j);
+  }
+}
+
+// Hierarchical coalesced interval index that computes the exact same best-fit
+// offset as BufferIntervalTree + MakeFreeChunksList + SelectBestFitOffset
+// (for preferred_offset == -1 and positive buffer sizes), while collapsing:
+//  - Full-lifetime buffers (start <= min_end && end >= max_start) into a
+//    single coalesced sorted vector `global_occupied_`.
+//  - Multi-bucket buffers into canonical coalesced segment-tree nodes over
+//    up to 128 time buckets, with per-subtree coalesced unions for O(log B)
+//    queries on long intervals and flat L1-resident partial lists at leaves.
+class CoalescedIntervalHeap {
+ public:
+  static constexpr int kMaxBuckets = 512;
+
+  CoalescedIntervalHeap(int64_t min_start, int64_t max_end, int64_t min_end,
+                        int64_t max_start)
+      : min_start_(min_start),
+        max_end_(max_end),
+        min_end_(min_end),
+        max_start_(max_start),
+        span_(max_end - min_start + 1) {
+    int b = 1;
+    while ((b << 1) <= kMaxBuckets && (b << 1) <= span_) {
+      b <<= 1;
+    }
+    num_buckets_ = b;
+
+    const int64_t q = span_ / num_buckets_;
+    const int64_t r = span_ % num_buckets_;
+    for (int i = 0; i < num_buckets_; ++i) {
+      bucket_lo_[i] = min_start_ + i * q + (i * r) / num_buckets_;
+    }
+    for (int i = 0; i + 1 < num_buckets_; ++i) {
+      bucket_hi_[i] = bucket_lo_[i + 1] - 1;
+    }
+    bucket_hi_[num_buckets_ - 1] = max_end_;
+
+    for (int i = 0; i < num_buckets_; ++i) {
+      const int v = num_buckets_ + i;
+      node_lo_[v] = i;
+      node_hi_[v] = i;
+      node_time_lo_[v] = bucket_lo_[i];
+      node_time_hi_[v] = bucket_hi_[i];
+    }
+    for (int v = num_buckets_ - 1; v >= 1; --v) {
+      node_lo_[v] = node_lo_[v << 1];
+      node_hi_[v] = node_hi_[(v << 1) | 1];
+      node_time_lo_[v] = node_time_lo_[v << 1];
+      node_time_hi_[v] = node_time_hi_[(v << 1) | 1];
+    }
+
+    seg_full_.resize(2 * num_buckets_);
+    seg_any_union_.resize(2 * num_buckets_);
+    leaf_partials_.resize(num_buckets_);
+  }
+
+  void Add(int64_t start, int64_t end, int64_t offset, int64_t aligned_end) {
+    if (start <= min_end_ && end >= max_start_) {
+      CoalesceInsert(global_occupied_, offset, aligned_end);
+      return;
+    }
+
+    const int b_lo = BucketOf(start);
+    const int b_hi = BucketOf(end);
+    uint64_t any_visited[16] = {};
+    auto update_any_ancestors = [&](int node) {
+      for (int a = node; a >= 1; a >>= 1) {
+        const uint64_t bit = uint64_t{1} << (a & 63);
+        if (any_visited[a >> 6] & bit) {
+          break;
+        }
+        any_visited[a >> 6] |= bit;
+        CoalesceInsert(seg_any_union_[a], offset, aligned_end);
+      }
+    };
+
+    if (b_lo == b_hi) {
+      if (start == bucket_lo_[b_lo] && end == bucket_hi_[b_lo]) {
+        const int leaf = num_buckets_ + b_lo;
+        CoalesceInsert(seg_full_[leaf], offset, aligned_end);
+        update_any_ancestors(leaf >> 1);
+      } else {
+        leaf_partials_[b_lo].push_back(
+            PartialIntervalEntry{start, end, offset, aligned_end});
+        update_any_ancestors(num_buckets_ + b_lo);
+      }
+      return;
+    }
+
+    int full_lo = b_lo;
+    if (start > bucket_lo_[b_lo]) {
+      leaf_partials_[b_lo].push_back(
+          PartialIntervalEntry{start, bucket_hi_[b_lo], offset, aligned_end});
+      update_any_ancestors(num_buckets_ + b_lo);
+      full_lo = b_lo + 1;
+    }
+
+    int full_hi = b_hi;
+    if (end < bucket_hi_[b_hi]) {
+      leaf_partials_[b_hi].push_back(
+          PartialIntervalEntry{bucket_lo_[b_hi], end, offset, aligned_end});
+      update_any_ancestors(num_buckets_ + b_hi);
+      full_hi = b_hi - 1;
+    }
+
+    if (full_lo <= full_hi) {
+      for (int l = full_lo + num_buckets_, r = full_hi + num_buckets_ + 1;
+           l < r; l >>= 1, r >>= 1) {
+        if (l & 1) {
+          CoalesceInsert(seg_full_[l], offset, aligned_end);
+          update_any_ancestors(l >> 1);
+          ++l;
+        }
+        if (r & 1) {
+          --r;
+          CoalesceInsert(seg_full_[r], offset, aligned_end);
+          update_any_ancestors(r >> 1);
+        }
+      }
+    }
+  }
+
+  int64_t FindBestFitOffset(
+      absl::Span<const std::pair<int64_t, int64_t>> query_intervals,
+      int64_t max_colocation_size) {
+    used_ranges_.clear();
+    if (!global_occupied_.empty()) {
+      used_ranges_.insert(used_ranges_.end(), global_occupied_.begin(),
+                          global_occupied_.end());
+    }
+    for (const auto& [q_start, q_end] : query_intervals) {
+      CollectOverlapping(q_start, q_end);
+    }
+
+    SortOccupiedRangesByOffset(used_ranges_, sort_scratch_);
+
+    int64_t current_free_chunk_start = 0;
+    int64_t best_offset = -1;
+    int64_t best_size = std::numeric_limits<int64_t>::max();
+
+    if (!used_ranges_.empty()) {
+      int64_t current_offset = used_ranges_[0].offset;
+      int64_t current_end = used_ranges_[0].end;
+      for (size_t i = 1; i < used_ranges_.size(); ++i) {
+        const OccupiedRange& curr = used_ranges_[i];
+        if (curr.offset <= current_end) {
+          if (curr.end > current_end) {
+            current_end = curr.end;
+          }
+        } else {
+          if (current_offset - current_free_chunk_start >=
+              max_colocation_size) {
+            const int64_t gap_size = current_offset - current_free_chunk_start;
+            if (best_offset < 0 || gap_size < best_size) {
+              best_size = gap_size;
+              best_offset = current_free_chunk_start;
+            }
+          }
+          if (current_end > current_free_chunk_start) {
+            current_free_chunk_start = current_end;
+          }
+          current_offset = curr.offset;
+          current_end = curr.end;
+        }
+      }
+      if (current_offset - current_free_chunk_start >= max_colocation_size) {
+        const int64_t gap_size = current_offset - current_free_chunk_start;
+        if (best_offset < 0 || gap_size < best_size) {
+          best_size = gap_size;
+          best_offset = current_free_chunk_start;
+        }
+      }
+      if (current_end > current_free_chunk_start) {
+        current_free_chunk_start = current_end;
+      }
+    }
+
+    const int64_t tail_size =
+        std::numeric_limits<int64_t>::max() - current_free_chunk_start;
+    if (tail_size >= max_colocation_size &&
+        (best_offset < 0 || tail_size < best_size)) {
+      best_offset = current_free_chunk_start;
+    }
+    return best_offset;
+  }
+
+ private:
+  int BucketOf(int64_t t) const {
+    if (num_buckets_ == 1) {
+      return 0;
+    }
+    int b = static_cast<int>(static_cast<double>(t - min_start_) *
+                             num_buckets_ / static_cast<double>(span_));
+    if (b < 0) {
+      b = 0;
+    } else if (b >= num_buckets_) {
+      b = num_buckets_ - 1;
+    }
+    while (b > 0 && t < bucket_lo_[b]) {
+      --b;
+    }
+    while (b + 1 < num_buckets_ && t > bucket_hi_[b]) {
+      ++b;
+    }
+    return b;
+  }
+
+  void CollectOverlapping(int64_t q_start, int64_t q_end) {
+    const int qb_lo = BucketOf(q_start);
+    const int qb_hi = BucketOf(q_end);
+    int stack[32];
+    int top = 0;
+    stack[top++] = 1;
+    while (top > 0) {
+      const int v = stack[--top];
+      const std::vector<OccupiedRange>& full_vec = seg_full_[v];
+      if (!full_vec.empty()) {
+        used_ranges_.insert(used_ranges_.end(), full_vec.begin(),
+                            full_vec.end());
+      }
+      if (q_start <= node_time_lo_[v] && node_time_hi_[v] <= q_end) {
+        const std::vector<OccupiedRange>& any_vec = seg_any_union_[v];
+        if (!any_vec.empty()) {
+          used_ranges_.insert(used_ranges_.end(), any_vec.begin(),
+                              any_vec.end());
+        }
+        continue;
+      }
+      if (v >= num_buckets_) {
+        const int b = v - num_buckets_;
+        for (const PartialIntervalEntry& p : leaf_partials_[b]) {
+          if (p.start <= q_end && p.end >= q_start) {
+            used_ranges_.push_back(OccupiedRange{p.offset, p.aligned_end});
+          }
+        }
+        continue;
+      }
+      const int left = v << 1;
+      const int right = left | 1;
+      if (qb_hi >= node_lo_[right]) {
+        stack[top++] = right;
+      }
+      if (qb_lo <= node_hi_[left]) {
+        stack[top++] = left;
+      }
+    }
+  }
+
+  int64_t min_start_;
+  int64_t max_end_;
+  int64_t min_end_;
+  int64_t max_start_;
+  int64_t span_;
+  int num_buckets_ = 1;
+
+  int64_t bucket_lo_[kMaxBuckets];
+  int64_t bucket_hi_[kMaxBuckets];
+  int node_lo_[2 * kMaxBuckets];
+  int node_hi_[2 * kMaxBuckets];
+  int64_t node_time_lo_[2 * kMaxBuckets];
+  int64_t node_time_hi_[2 * kMaxBuckets];
+
+  std::vector<OccupiedRange> global_occupied_;
+  std::vector<std::vector<OccupiedRange>> seg_full_;
+  std::vector<std::vector<OccupiedRange>> seg_any_union_;
+  std::vector<std::vector<PartialIntervalEntry>> leaf_partials_;
+
+  std::vector<OccupiedRange> used_ranges_;
+  std::vector<OccupiedRange> sort_scratch_;
+};
+
+}  // namespace
+
 template <typename BufferType>
 absl::StatusOr<HeapSimulator::Result<BufferType>>
 GlobalDecreasingSizeBestFitHeap<BufferType>::Finish() {
   std::vector<BufferInterval> sorted_buffer_intervals =
       GetSortedBufferIntervals();
 
-  for (auto& buffer_interval : sorted_buffer_intervals) {
-    if (!buffer_interval.need_allocation) {
-      continue;
+  // Compute global time bounds across all intervals (including colocations,
+  // which are also entries in sorted_buffer_intervals) to enable the coalesced
+  // hierarchical interval heap fast path.
+  int64_t min_start = std::numeric_limits<int64_t>::max();
+  int64_t max_end = std::numeric_limits<int64_t>::min();
+  int64_t min_end = std::numeric_limits<int64_t>::max();
+  int64_t max_start = std::numeric_limits<int64_t>::min();
+  bool can_use_coalesced_heap = !sorted_buffer_intervals.empty();
+  for (const BufferInterval& interval : sorted_buffer_intervals) {
+    if (interval.start < 0 || interval.end < interval.start ||
+        interval.size <= 0) {
+      can_use_coalesced_heap = false;
+      break;
     }
+    min_start = std::min(min_start, interval.start);
+    max_end = std::max(max_end, interval.end);
+    min_end = std::min(min_end, interval.end);
+    max_start = std::max(max_start, interval.start);
+  }
+  if (can_use_coalesced_heap &&
+      max_end - min_start >= std::numeric_limits<int64_t>::max() - 1) {
+    can_use_coalesced_heap = false;
+  }
 
-    // This implementation of the heap algorithm does not have a notion of
-    // maximum heap size, so it just commits.
-    CommitChunkAndInterval(buffer_interval,
-                           FindChunkCandidate(buffer_interval));
+  if (can_use_coalesced_heap) {
+    CoalescedIntervalHeap coalesced_heap(min_start, max_end, min_end,
+                                         max_start);
+    std::vector<std::pair<int64_t, int64_t>> query_intervals;
+    for (auto& buffer_interval : sorted_buffer_intervals) {
+      if (!buffer_interval.need_allocation) {
+        continue;
+      }
+
+      int64_t max_colocation_size = buffer_interval.size;
+      query_intervals.clear();
+      query_intervals.emplace_back(buffer_interval.start, buffer_interval.end);
+      absl::flat_hash_set<const BufferType*> colocations;
+      if (!buffer_interval.colocations.empty()) {
+        colocations = GetTransitiveColocations(buffer_interval);
+        query_intervals.reserve(1 + colocations.size());
+        for (const BufferType* colocation : colocations) {
+          const BufferInterval& col_interval = buffer_intervals_.at(colocation);
+          max_colocation_size =
+              std::max(max_colocation_size, col_interval.size);
+          query_intervals.emplace_back(col_interval.start, col_interval.end);
+        }
+      }
+
+      const int64_t candidate_offset = coalesced_heap.FindBestFitOffset(
+          query_intervals, max_colocation_size);
+      CHECK_GE(candidate_offset, 0);
+      Chunk max_size_chunk =
+          Chunk::FromOffsetSize(candidate_offset, max_colocation_size);
+
+      result_.heap_size = result_.UpdatedHeapSize(max_size_chunk);
+      for (const BufferType* colocation : colocations) {
+        AddToChunkMap(colocation, max_size_chunk);
+      }
+      AddToChunkMap(buffer_interval.buffer, max_size_chunk);
+
+      const int64_t aligned_end =
+          ComputeAlignedChunkEnd(max_size_chunk.chunk_end());
+      for (const auto& [q_start, q_end] : query_intervals) {
+        coalesced_heap.Add(q_start, q_end, candidate_offset, aligned_end);
+      }
+    }
+  } else {
+    for (auto& buffer_interval : sorted_buffer_intervals) {
+      if (!buffer_interval.need_allocation) {
+        continue;
+      }
+
+      // This implementation of the heap algorithm does not have a notion of
+      // maximum heap size, so it just commits.
+      CommitChunkAndInterval(buffer_interval,
+                             FindChunkCandidate(buffer_interval));
+    }
   }
   VLOG(1) << "result heap_size: " << result_.heap_size;
   Result result;
@@ -2607,19 +3283,21 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::GetSortedBufferIntervals() const {
   for (BufferInterval& interval : sorted_buffer_intervals) {
     interval.min_colocation_start_time = interval.start;
     interval.max_colocation_end_time = interval.end;
-    // TODO(vedernikova): Optimize this using a Union-Find algorithm updated
-    // during ShareWith() to incrementally track min/max times and sizes.
-    // Using a sorted container in the following cycle instead of the hash set
-    // would result in increasing time complexity for this function. After the
-    // optimization is implemented, we can remove the NOLINTNEXTLINE below.
-    // NOLINTNEXTLINE
-    for (const BufferType* colocation : GetTransitiveColocations(interval)) {
-      const BufferInterval& colocated_interval =
-          buffer_intervals_.at(colocation);
-      interval.min_colocation_start_time = std::min(
-          interval.min_colocation_start_time, colocated_interval.start);
-      interval.max_colocation_end_time =
-          std::max(interval.max_colocation_end_time, colocated_interval.end);
+    if (!interval.colocations.empty()) {
+      // TODO(vedernikova): Optimize this using a Union-Find algorithm updated
+      // during ShareWith() to incrementally track min/max times and sizes.
+      // Using a sorted container in the following cycle instead of the hash set
+      // would result in increasing time complexity for this function. After the
+      // optimization is implemented, we can remove the NOLINTNEXTLINE below.
+      // NOLINTNEXTLINE
+      for (const BufferType* colocation : GetTransitiveColocations(interval)) {
+        const BufferInterval& colocated_interval =
+            buffer_intervals_.at(colocation);
+        interval.min_colocation_start_time = std::min(
+            interval.min_colocation_start_time, colocated_interval.start);
+        interval.max_colocation_end_time =
+            std::max(interval.max_colocation_end_time, colocated_interval.end);
+      }
     }
   }
 
@@ -2628,17 +3306,78 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::GetSortedBufferIntervals() const {
   return sorted_buffer_intervals;
 }
 
+namespace {
+
+int64_t SelectBestFitOffset(
+    const std::vector<std::pair<int64_t, int64_t>>& free_chunks,
+    int64_t max_colocation_size, int64_t preferred_offset, int64_t alignment) {
+  const bool pow2_align =
+      alignment > 1 && absl::has_single_bit(static_cast<uint64_t>(alignment));
+  const int64_t align_mask = alignment - 1;
+  auto align_up = [&](int64_t offset) -> int64_t {
+    if (alignment <= 1) {
+      return offset;
+    }
+    if (pow2_align) {
+      return (offset + align_mask) & ~align_mask;
+    }
+    int64_t rem = offset % alignment;
+    return rem == 0 ? offset : offset + (alignment - rem);
+  };
+
+  if (preferred_offset >= 0 &&
+      (pow2_align ? (preferred_offset & align_mask) == 0
+                  : (preferred_offset % alignment) == 0)) {
+    // Find the free chunk with the largest start <= preferred_offset.
+    auto it = std::upper_bound(
+        free_chunks.begin(), free_chunks.end(), preferred_offset,
+        [](int64_t offset, const std::pair<int64_t, int64_t>& free_chunk) {
+          return offset < free_chunk.first;
+        });
+    if (it != free_chunks.begin()) {
+      const std::pair<int64_t, int64_t>& free_chunk = *std::prev(it);
+      if (preferred_offset < free_chunk.second &&
+          free_chunk.second - max_colocation_size >= preferred_offset) {
+        return preferred_offset;
+      }
+    }
+  }
+  // Best fit: smallest (size, start) free chunk that fits
+  // max_colocation_size at its aligned start.
+  int64_t best_offset = -1;
+  int64_t best_size = std::numeric_limits<int64_t>::max();
+  for (const std::pair<int64_t, int64_t>& free_chunk : free_chunks) {
+    const int64_t aligned_start = align_up(free_chunk.first);
+    if (free_chunk.second - max_colocation_size < aligned_start) {
+      continue;
+    }
+    const int64_t size = free_chunk.second - free_chunk.first;
+    // Note: best_offset < 0 must be checked explicitly because the final
+    // free chunk extends to INT64_MAX, so its size can equal the best_size
+    // sentinel.
+    if (best_offset < 0 || size < best_size) {
+      best_size = size;
+      best_offset = aligned_start;
+    }
+  }
+  return best_offset;
+}
+
+}  // namespace
+
 template <typename BufferType>
 typename GlobalDecreasingSizeBestFitHeap<BufferType>::Chunk
 GlobalDecreasingSizeBestFitHeap<BufferType>::FindChunkCandidate(
     const GlobalDecreasingSizeBestFitHeap::BufferInterval& buffer_interval,
     int64_t preferred_offset) const {
-  const SlicedBufferInterval sliced_buffer_interval =
-      SlicedBufferInterval::CreateConstInterval(buffer_interval);
-  std::vector<Chunk> chunks =
-      FindChunkCandidates(sliced_buffer_interval, preferred_offset);
-  CHECK_EQ(chunks.size(), 1);
-  return chunks[0];
+  const int64_t max_colocation_size = GetMaxColocationSize(buffer_interval);
+  const std::vector<std::pair<int64_t, int64_t>>& free_chunks =
+      MakeFreeChunksList(buffer_interval, max_colocation_size);
+  CHECK(!free_chunks.empty());
+  const int64_t candidate_offset = SelectBestFitOffset(
+      free_chunks, max_colocation_size, preferred_offset, alignment_);
+  CHECK_GE(candidate_offset, 0);
+  return Chunk::FromOffsetSize(candidate_offset, buffer_interval.size);
 }
 
 template <typename BufferType>
@@ -2654,24 +3393,26 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::MakeFreeChunksList(
         used_chunks_.push_back(node->chunk);
       });
 
-  for (const BufferType* colocation :
-       GetTransitiveColocations(buffer_interval)) {
-    const BufferInterval& interval = buffer_intervals_.at(colocation);
-    VLOG(1) << "  Alias size " << interval.size << ", start " << interval.start
-            << ", end " << interval.end << " " << interval.buffer->ToString();
-    interval_tree_.ApplyToNodesOverlappingInTime(
-        interval.start, interval.end, [&](const BufferIntervalTreeNode* node) {
-          used_chunks_.push_back(node->chunk);
-        });
+  if (!buffer_interval.colocations.empty()) {
+    for (const BufferType* colocation :
+         GetTransitiveColocations(buffer_interval)) {
+      const BufferInterval& interval = buffer_intervals_.at(colocation);
+      VLOG(1) << "  Alias size " << interval.size << ", start "
+              << interval.start << ", end " << interval.end << " "
+              << interval.buffer->ToString();
+      interval_tree_.ApplyToNodesOverlappingInTime(
+          interval.start, interval.end, [&](const BufferIntervalTreeNode* node) {
+            used_chunks_.push_back(node->chunk);
+          });
+    }
   }
 
 #if defined(PLATFORM_GOOGLE)
   // Sort used chunks by offset ascending using adaptive hybrid sort.
   AdaptiveHybridSortChunks(used_chunks_, radix_scratch_);
 #else
-  // Sort used chunks by offset ascending.
-  std::sort(used_chunks_.begin(), used_chunks_.end(),
-            [](const Chunk& a, const Chunk& b) { return a.offset < b.offset; });
+  // Sort used chunks by offset ascending using 11-bit LSD radix sort for > 64.
+  RadixSortChunksByOffset(used_chunks_);
 #endif  // PLATFORM_GOOGLE
 
   free_chunks_list_.clear();
@@ -2806,47 +3547,8 @@ GlobalDecreasingSizeBestFitHeap<BufferType>::FindUnslicedChunkCandidates(
       sliced_buffer_interval.SliceSizesSortedByOffset().front();
   std::vector<Chunk> result;
 
-  auto compute_candidate = [&]() -> int64_t {
-    if (preferred_offset >= 0 && preferred_offset % alignment_ == 0) {
-      // Find the free chunk with the largest start <= preferred_offset.
-      auto it = std::upper_bound(
-          free_chunks.begin(), free_chunks.end(), preferred_offset,
-          [](int64_t offset, const std::pair<int64_t, int64_t>& free_chunk) {
-            return offset < free_chunk.first;
-          });
-      if (it != free_chunks.begin()) {
-        const std::pair<int64_t, int64_t>& free_chunk = *std::prev(it);
-        if (preferred_offset < free_chunk.second &&
-            free_chunk.second - max_colocation_size >= preferred_offset) {
-          return preferred_offset;
-        }
-      }
-    }
-    // Best fit: smallest (size, start) free chunk that fits
-    // max_colocation_size at its aligned start.
-    int64_t best_offset = -1;
-    int64_t best_size = std::numeric_limits<int64_t>::max();
-    for (const std::pair<int64_t, int64_t>& free_chunk : free_chunks) {
-      int64_t aligned_start = free_chunk.first;
-      if (aligned_start % alignment_ != 0) {
-        aligned_start += alignment_ - (aligned_start % alignment_);
-      }
-      if (free_chunk.second - max_colocation_size < aligned_start) {
-        continue;
-      }
-      int64_t size = free_chunk.second - free_chunk.first;
-      // Note: best_offset < 0 must be checked explicitly because the final
-      // free chunk extends to INT64_MAX, so its size can equal the best_size
-      // sentinel.
-      if (best_offset < 0 || size < best_size) {
-        best_size = size;
-        best_offset = aligned_start;
-      }
-    }
-    return best_offset;
-  };
-
-  int64_t candidate_offset = compute_candidate();
+  const int64_t candidate_offset = SelectBestFitOffset(
+      free_chunks, max_colocation_size, preferred_offset, alignment_);
   if (candidate_offset >= 0) {
     result.push_back(Chunk::FromOffsetSize(candidate_offset, slice_size));
   }
@@ -2858,10 +3560,12 @@ template <typename BufferType>
 int64_t GlobalDecreasingSizeBestFitHeap<BufferType>::GetMaxColocationSize(
     const BufferInterval& buffer_interval) const {
   int64_t max_colocation_size = buffer_interval.size;
-  for (const BufferType* colocation :
-       GetTransitiveColocations(buffer_interval)) {
-    max_colocation_size =
-        std::max(max_colocation_size, buffer_intervals_.at(colocation).size);
+  if (!buffer_interval.colocations.empty()) {
+    for (const BufferType* colocation :
+         GetTransitiveColocations(buffer_interval)) {
+      max_colocation_size =
+          std::max(max_colocation_size, buffer_intervals_.at(colocation).size);
+    }
   }
 
   return max_colocation_size;
@@ -2931,9 +3635,11 @@ void GlobalDecreasingSizeBestFitHeap<BufferType>::CommitChunkOnly(
       Chunk::FromOffsetSize(chunk.offset, max_colocation_size);
 
   result_.heap_size = result_.UpdatedHeapSize(max_size_chunk);
-  // NOLINTNEXTLINE
-  for (auto colocation : GetTransitiveColocations(buffer_interval)) {
-    AddToChunkMap(colocation, max_size_chunk);
+  if (!buffer_interval.colocations.empty()) {
+    // NOLINTNEXTLINE
+    for (auto colocation : GetTransitiveColocations(buffer_interval)) {
+      AddToChunkMap(colocation, max_size_chunk);
+    }
   }
 
   AddToChunkMap(buffer_interval.buffer, max_size_chunk);
@@ -2950,11 +3656,13 @@ void GlobalDecreasingSizeBestFitHeap<BufferType>::CommitChunkAndInterval(
       Chunk::FromOffsetSize(chunk.offset, max_colocation_size);
   interval_tree_.Add(buffer_interval.start, buffer_interval.end,
                      max_size_chunk);
-  // NOLINTNEXTLINE
-  for (auto colocation : GetTransitiveColocations(buffer_interval)) {
-    auto colocation_interval = buffer_intervals_[colocation];
-    interval_tree_.Add(colocation_interval.start, colocation_interval.end,
-                       max_size_chunk);
+  if (!buffer_interval.colocations.empty()) {
+    // NOLINTNEXTLINE
+    for (auto colocation : GetTransitiveColocations(buffer_interval)) {
+      auto colocation_interval = buffer_intervals_[colocation];
+      interval_tree_.Add(colocation_interval.start, colocation_interval.end,
+                         max_size_chunk);
+    }
   }
 }
 
@@ -3014,6 +3722,121 @@ int64_t ConstrainedGlobalDecreasingSizeBestFitHeap::AllocateBuffersInSingleHeap(
     std::list<BufferInterval>& buffer_intervals_in_order) {
   int64_t max_end = 0;
   uint64_t heap_limit = size_limit_per_heap_;
+
+  // Compute time bounds across all remaining intervals (and their colocations)
+  // so we can use the coalesced hierarchical interval heap instead of querying
+  // and sorting thousands of individual overlapping chunks per buffer.
+  int64_t min_start = std::numeric_limits<int64_t>::max();
+  int64_t max_interval_end = std::numeric_limits<int64_t>::min();
+  int64_t min_end = std::numeric_limits<int64_t>::max();
+  int64_t max_start = std::numeric_limits<int64_t>::min();
+  bool can_use_coalesced_heap = true;
+  bool any_alloc = false;
+  for (const BufferInterval& interval : buffer_intervals_in_order) {
+    if (!interval.need_allocation || interval.size == 0) {
+      continue;
+    }
+    any_alloc = true;
+    if (interval.start < 0 || interval.end < interval.start ||
+        interval.size < 0) {
+      can_use_coalesced_heap = false;
+      break;
+    }
+    min_start = std::min(min_start, interval.start);
+    max_interval_end = std::max(max_interval_end, interval.end);
+    min_end = std::min(min_end, interval.end);
+    max_start = std::max(max_start, interval.start);
+    if (!interval.colocations.empty()) {
+      for (const HloValue* colocation : GetTransitiveColocations(interval)) {
+        const BufferInterval& col = buffer_intervals_.at(colocation);
+        if (col.start < 0 || col.end < col.start) {
+          can_use_coalesced_heap = false;
+          break;
+        }
+        min_start = std::min(min_start, col.start);
+        max_interval_end = std::max(max_interval_end, col.end);
+        min_end = std::min(min_end, col.end);
+        max_start = std::max(max_start, col.start);
+      }
+      if (!can_use_coalesced_heap) {
+        break;
+      }
+    }
+  }
+  if (!any_alloc || (can_use_coalesced_heap &&
+                     max_interval_end - min_start >=
+                         std::numeric_limits<int64_t>::max() - 1)) {
+    can_use_coalesced_heap = false;
+  }
+
+  if (can_use_coalesced_heap) {
+    CoalescedIntervalHeap coalesced_heap(min_start, max_interval_end, min_end,
+                                         max_start);
+    std::vector<std::pair<int64_t, int64_t>> query_intervals;
+    for (auto it = buffer_intervals_in_order.begin();
+         it != buffer_intervals_in_order.end();) {
+      if (!RequiresAllocation(*it)) {
+        if (it->size == 0) {
+          // Trivial 0-sized buffers don't need heap space but need a mapping.
+          CommitChunkOnly(*it, Chunk::FromOffsetSize(0, 0));
+        }
+        it = buffer_intervals_in_order.erase(it);
+        continue;
+      }
+      const BufferInterval& buffer_interval = *it;
+      int64_t effective_size = buffer_interval.size;
+      query_intervals.clear();
+      query_intervals.emplace_back(buffer_interval.start, buffer_interval.end);
+      absl::flat_hash_set<const HloValue*> colocations;
+      if (!buffer_interval.colocations.empty()) {
+        colocations = GetTransitiveColocations(buffer_interval);
+        query_intervals.reserve(1 + colocations.size());
+        for (const HloValue* colocation : colocations) {
+          const BufferInterval& col_interval = buffer_intervals_.at(colocation);
+          effective_size = std::max(effective_size, col_interval.size);
+          query_intervals.emplace_back(col_interval.start, col_interval.end);
+        }
+      }
+
+      const int64_t candidate_offset =
+          coalesced_heap.FindBestFitOffset(query_intervals, effective_size);
+      CHECK_GE(candidate_offset, 0);
+      const int64_t chunk_end = candidate_offset + effective_size;
+      // A rounded up heap only takes buffers that need all of its limit.
+      const bool fits_in_heap =
+          chunk_end <= heap_limit && (heap_limit == size_limit_per_heap_ ||
+                                      static_cast<uint64_t>(effective_size) >
+                                          heap_limit - size_limit_per_heap_);
+      // Alloc places 0 byte buffers into result_.chunk_map before Finish(), so
+      // check chunk_map to keep oversized buffers out of that first heap.
+      const bool is_empty_heap = result_.chunk_map.empty();
+      if (fits_in_heap || is_empty_heap) {
+        if (size_limit_per_heap_ > 0 && is_empty_heap &&
+            chunk_end > heap_limit) {
+          heap_limit = RoundUpTo<uint64_t>(chunk_end, size_limit_per_heap_);
+        }
+        max_end = std::max(max_end, chunk_end);
+        Chunk max_size_chunk =
+            Chunk::FromOffsetSize(candidate_offset, effective_size);
+        result_.heap_size = result_.UpdatedHeapSize(max_size_chunk);
+        for (const HloValue* colocation : colocations) {
+          AddToChunkMap(colocation, max_size_chunk);
+        }
+        AddToChunkMap(buffer_interval.buffer, max_size_chunk);
+
+        const int64_t aligned_end = ComputeAlignedChunkEnd(chunk_end);
+        for (const auto& [q_start, q_end] : query_intervals) {
+          coalesced_heap.Add(q_start, q_end, candidate_offset, aligned_end);
+        }
+        it = buffer_intervals_in_order.erase(it);
+        continue;
+      }
+
+      ++it;
+    }
+    return max_end;
+  }
+
   // Place buffers into the currently processed heap as many as possible.
   for (auto it = buffer_intervals_in_order.begin();
        it != buffer_intervals_in_order.end();) {

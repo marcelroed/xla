@@ -113,6 +113,13 @@ class HloDataflowAnalysis {
   //   is_passthrough : Optional predicate identifying instructions (outside
   //     async computations) treated as transparent passthroughs; see
   //     PassthroughPredicate.
+  //
+  //   skip_fusion_computations : If true, skip creating HloValues and
+  //     InstructionValueSets for instructions inside kFusion computations
+  //     (except any fusion computation that contains a kControlFlow callsite
+  //     or is not called in kEmbedded context). Outer kFusion instructions
+  //     themselves are still analyzed normally. Callers that never query
+  //     fusion-internal instructions can set this to avoid O(fused_ops) work.
   static absl::StatusOr<std::unique_ptr<HloDataflowAnalysis>> Run(
       const HloModule& module, bool ssa_form = false,
       bool bitcast_defines_value = false,
@@ -121,7 +128,19 @@ class HloDataflowAnalysis {
       std::optional<absl::FunctionRef<bool(const HloValue&)>> precompute_uses =
           std::nullopt,
       bool propagate_through_control_flow = true,
-      PassthroughPredicate is_passthrough = nullptr);
+      PassthroughPredicate is_passthrough = nullptr,
+      bool skip_fusion_computations = false);
+
+  // Returns true if `computation` was included in this analysis (i.e., its
+  // execution thread is included and it was not skipped by
+  // `skip_fusion_computations`).
+  bool IsComputationIncluded(const HloComputation* computation) const;
+
+  // Returns true if `(instruction, index)` has any use (or reaches its
+  // computation root) when `instruction->parent()` was skipped by
+  // `skip_fusion_computations`.
+  bool HasUseAtSkippedPosition(const HloInstruction* instruction,
+                               const ShapeIndex& index) const;
 
   // Returns true if `instruction` is configured as a transparent passthrough in
   // this analysis.
@@ -275,7 +294,8 @@ class HloDataflowAnalysis {
                       bool bitcast_defines_value,
                       absl::flat_hash_set<absl::string_view> execution_threads,
                       bool propagate_through_calls = true,
-                      bool propagate_through_control_flow = true);
+                      bool propagate_through_control_flow = true,
+                      bool skip_fusion_computations = false);
 
   // Runs dataflow analysis on the module attached to this HloDataflowAnalysis.
   absl::Status RunImpl(const PassthroughPredicate& is_passthrough);
@@ -392,6 +412,9 @@ class HloDataflowAnalysis {
   const bool bitcast_defines_value_;
   bool propagate_through_calls_ = true;
   bool propagate_through_control_flow_ = true;
+  const bool skip_fusion_computations_ = false;
+  // Fusion computations skipped when `skip_fusion_computations_` is true.
+  absl::flat_hash_set<const HloComputation*> skipped_computations_;
   // Validated instructions matching the `is_passthrough` predicate passed to
   // `Run`, populated once during `InitializeInstructionValueSets`.
   absl::flat_hash_set<const HloInstruction*> passthrough_instructions_;

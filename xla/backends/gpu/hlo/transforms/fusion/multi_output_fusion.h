@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_MULTI_OUTPUT_FUSION_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_MULTI_OUTPUT_FUSION_H_
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 
@@ -28,6 +29,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/hlo/analysis/hlo_dfs_reachability.h"
+#include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -128,11 +130,21 @@ class MultiOutputFusion : public HloModulePass {
   void DumpFusionState(const HloInstruction& consumer, absl::string_view label,
                        const HloInstruction* producer = nullptr);
 
+  // Above this instruction count, fall back to HloDfsReachability to avoid
+  // O(N^2/8) bitset memory usage.
+  static constexpr int64_t kMaxInstructionsForReachabilityMap = 65536;
+
   // Computation for the pass.
   HloComputation* computation_;
 
-  // The reachability map of current computation.
-  std::unique_ptr<HloDfsReachability> reachability_;
+  // Incremental bitset reachability map used for computations with at most
+  // `kMaxInstructionsForReachabilityMap` instructions (O(1) queries and
+  // incremental merge updates without full rebuilds).
+  std::unique_ptr<HloReachabilityMap> reachability_map_;
+
+  // Fallback DFS reachability for very large computations (> 65536
+  // instructions).
+  std::unique_ptr<HloDfsReachability> dfs_reachability_;
 
   se::DeviceDescription device_info_;
   const GpuAliasInfo* alias_info_;

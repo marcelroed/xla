@@ -250,6 +250,9 @@ bool PositionIsUsed(const HloInstruction* instruction,
     return false;
   }
   const HloComputation* computation = instruction->parent();
+  if (!dataflow_analysis.IsComputationIncluded(computation)) {
+    return dataflow_analysis.HasUseAtSkippedPosition(instruction, shape_idx);
+  }
   const HloInstruction* root = computation->root_instruction();
   for (const HloValue* value :
        dataflow_analysis.GetValueSet(instruction, shape_idx).values()) {
@@ -2971,7 +2974,9 @@ absl::Status HloRematerialization::UpdateDataflowAnalysis(HloModule* module) {
             /*execution_threads=*/{},
             /*propagate_through_calls=*/false,
             /*precompute_uses=*/[](const HloValue&) { return true; },
-            /*propagate_through_control_flow=*/false));
+            /*propagate_through_control_flow=*/false,
+            /*is_passthrough=*/nullptr,
+            /*skip_fusion_computations=*/true));
   }
   return absl::OkStatus();
 }
@@ -2989,8 +2994,11 @@ absl::Status HloRematerialization::ComputeValueOverwriters(
   if (options_.alias_info == nullptr) {
     return absl::OkStatus();
   }
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                        HloAliasAnalysis::Run(module, options_.alias_info));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloAliasAnalysis> alias_analysis,
+      HloAliasAnalysis::Run(module, options_.alias_info,
+                            /*is_passthrough=*/nullptr,
+                            /*skip_fusion_computations=*/true));
   absl::flat_hash_map<const HloInstruction*, int64_t> position;
   for (const HloComputation* computation : module->computations()) {
     if (!module->schedule().is_computation_scheduled(computation)) {
@@ -3870,6 +3878,14 @@ absl::StatusOr<bool> HloRematerialization::RunImpl(
       before_entry_peak_memory + module_output_size + total_async_peak_memory;
   VLOG(1) << "Peak memory usage of module (before): "
           << HumanReadableNumBytes(before_peak_memory);
+
+  if (before_peak_memory <= options_.memory_limit_bytes &&
+      !options_.remat_mode_config.host_offload &&
+      options_.compact_shape_function == nullptr) {
+    sizes_.before_bytes = before_peak_memory;
+    sizes_.after_bytes = before_peak_memory;
+    return false;
+  }
 
   // Initialize the HloCostAnalysis on this computation.
   for (auto* computation :

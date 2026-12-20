@@ -439,43 +439,67 @@ AsyncThunkSequence MlirKernelFusion::Emit(
       discriminator += read_elsewhere ? '1' : '0';
     }
   }
-  std::string fingerprint = emitters::GetComputationFingerprint(
-      fusion.fused_instructions_computation(), args.args(), discriminator);
+  std::string fingerprint =
+      thunk_emitter_context.kernel_cache().GetComputationFingerprint(
+          fusion.fused_instructions_computation(), args.args(), discriminator);
   auto [future_entry, cached] =
       thunk_emitter_context.kernel_cache().GetWithStatus(
           fingerprint, args, [&]() -> xla::Future<KernelReuseCache::Entry> {
             std::string kernel_name =
                 thunk_emitter_context.GetSanitizedUniqueName(
                     std::string(fusion.name()));
-            BorrowedMlirContext borrowed_context =
-                thunk_emitter_context.BorrowMlirContext();
-            ABSL_ASSIGN_OR_RETURN(
-                MlirKernelSource source,
-                EmitMlirSource(thunk_emitter_context.gpu_device_info(), fusion,
-                               kernel_name,
-                               &thunk_emitter_context.buffer_assignment(),
-                               **borrowed_context));
             bool use_pdl =
                 IsPdlEnabled(fusion.GetModule()->config().debug_options(),
                              thunk_emitter_context.gpu_compute_capability());
-            GpuKernelSpec spec(kernel_name, launch_dimensions(), args,
-                               /*scratch_bytes=*/std::nullopt, use_pdl);
-            MlirKernelDefinition kernel_def(spec, std::move(source));
-            return thunk_emitter_context.kernel_compiler()
-                ->CompileToTargetBinary(std::move(kernel_def), fingerprint,
-                                        std::move(borrowed_context),
-                                        *fusion.GetModule(),
-                                        emitter_->unroll_factor())
-                .Map([spec =
-                          std::move(spec)](std::vector<uint8_t> cubin) mutable {
-                  KernelReuseCache::Entry entry{
-                      std::string{spec.name()}, spec.launch_dimensions(),
-                      /*shmem_bytes=*/0,
-                      std::make_shared<const std::vector<uint8_t>>(
-                          std::move(cubin))};
-                  entry.use_pdl = spec.use_pdl();
-                  return entry;
+            LaunchDimensions dims = launch_dimensions();
+            int unroll_factor = emitter_->unroll_factor();
+
+            auto emit_and_compile =
+                [this, &thunk_emitter_context, &fusion,
+                 kernel_name = std::move(kernel_name), dims = std::move(dims),
+                 args, use_pdl, unroll_factor,
+                 fingerprint]() mutable -> xla::Future<KernelReuseCache::Entry> {
+              BorrowedMlirContext borrowed_context =
+                  thunk_emitter_context.BorrowMlirContext();
+              ABSL_ASSIGN_OR_RETURN(
+                  MlirKernelSource source,
+                  EmitMlirSource(thunk_emitter_context.gpu_device_info(),
+                                 fusion, kernel_name,
+                                 &thunk_emitter_context.buffer_assignment(),
+                                 **borrowed_context));
+              GpuKernelSpec spec(kernel_name, dims, args,
+                                 /*scratch_bytes=*/std::nullopt, use_pdl);
+              MlirKernelDefinition kernel_def(spec, std::move(source));
+              return thunk_emitter_context.kernel_compiler()
+                  ->CompileToTargetBinary(std::move(kernel_def), fingerprint,
+                                          std::move(borrowed_context),
+                                          *fusion.GetModule(), unroll_factor)
+                  .Map([spec = std::move(spec)](
+                           std::vector<uint8_t> cubin) mutable {
+                    KernelReuseCache::Entry entry{
+                        std::string{spec.name()}, spec.launch_dimensions(),
+                        /*shmem_bytes=*/0,
+                        std::make_shared<const std::vector<uint8_t>>(
+                            std::move(cubin))};
+                    entry.use_pdl = spec.use_pdl();
+                    return entry;
+                  });
+            };
+
+            if (thunk_emitter_context.kernel_cache().thread_pool() == nullptr) {
+              return emit_and_compile();
+            }
+            auto [promise, future] =
+                xla::MakePromise<KernelReuseCache::Entry>();
+            thunk_emitter_context.kernel_cache().Schedule(
+                [promise = std::move(promise),
+                 emit_and_compile = std::move(emit_and_compile)]() mutable {
+                  emit_and_compile().OnReady(
+                      [promise = std::move(promise)](
+                          const absl::StatusOr<KernelReuseCache::Entry>&
+                              result) mutable { promise.Set(result); });
                 });
+            return std::move(future);
           });
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
       &fusion, thunk_emitter_context.GetNextThunkId());

@@ -56,19 +56,18 @@ SmallVector<std::string> GetVarNames(int64_t num_vars, llvm::StringRef prefix) {
   return var_names;
 }
 
-absl::StatusOr<SmallVector<int64_t>> ConvertSymbolicExprsToInts(
-    ArrayRef<SymbolicExpr> symbolic_exprs) {
-  SmallVector<int64_t> result;
-  result.reserve(symbolic_exprs.size());
-  for (const auto& symbolic_expr : symbolic_exprs) {
-    SymbolicExpr canonical_expr = symbolic_expr.Canonicalize();
-    if (canonical_expr.GetType() != SymbolicExprType::kConstant) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Symbolic expression is not a constant: ", canonical_expr));
-    }
-    result.push_back(canonical_expr.GetValue());
+absl::StatusOr<int64_t> ExtractStaticConstant(SymbolicExpr symbolic_expr) {
+  if (symbolic_expr &&
+      symbolic_expr.GetType() == SymbolicExprType::kConstant) {
+    return symbolic_expr.GetValue();
   }
-  return result;
+  SymbolicExpr canonical_expr = symbolic_expr.Canonicalize();
+  if (!canonical_expr ||
+      canonical_expr.GetType() != SymbolicExprType::kConstant) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Symbolic expression is not a constant: ", canonical_expr));
+  }
+  return canonical_expr.GetValue();
 }
 
 }  // namespace
@@ -246,12 +245,40 @@ SmallVector<SymbolicExpr> OpTile::upper_bounds(DimTileType type) const {
 }
 
 absl::StatusOr<llvm::SmallVector<int64_t>> OpTile::GetStaticTileSizes() const {
-  return ConvertSymbolicExprsToInts(sizes());
+  SmallVector<int64_t> result;
+  result.reserve(dim_tiles_.size());
+  for (const DimTile& dim_tile : dim_tiles_) {
+    if (dim_tile.size &&
+        dim_tile.size.GetType() == SymbolicExprType::kConstant) {
+      result.push_back(dim_tile.size.GetValue());
+      continue;
+    }
+    absl::StatusOr<int64_t> value = ExtractStaticConstant(dim_tile.size);
+    if (!value.ok()) {
+      return value.status();
+    }
+    result.push_back(*value);
+  }
+  return result;
 }
 
 absl::StatusOr<llvm::SmallVector<int64_t>> OpTile::GetStaticTileStrides()
     const {
-  return ConvertSymbolicExprsToInts(strides());
+  SmallVector<int64_t> result;
+  result.reserve(dim_tiles_.size());
+  for (const DimTile& dim_tile : dim_tiles_) {
+    if (dim_tile.stride &&
+        dim_tile.stride.GetType() == SymbolicExprType::kConstant) {
+      result.push_back(dim_tile.stride.GetValue());
+      continue;
+    }
+    absl::StatusOr<int64_t> value = ExtractStaticConstant(dim_tile.stride);
+    if (!value.ok()) {
+      return value.status();
+    }
+    result.push_back(*value);
+  }
+  return result;
 }
 
 void OpTile::Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map) {
@@ -330,7 +357,9 @@ void SimplifyDimTiles(
       // A trivial tile accesses only a single element, so any stride is
       // equivalent to stride 1.
       if (dim_tile.size.GetType() == SymbolicExprType::kConstant &&
-          dim_tile.size.GetValue() <= 1) {
+          dim_tile.size.GetValue() <= 1 &&
+          !(dim_tile.stride.GetType() == SymbolicExprType::kConstant &&
+            dim_tile.stride.GetValue() == 1)) {
         dim_tile.stride =
             CreateSymbolicConstant(1, dim_tile.stride.GetContext());
       }

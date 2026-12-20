@@ -86,8 +86,6 @@ namespace xla {
 
 namespace {
 
-constexpr int64_t kUninitializedStartTime = -1;
-
 struct BufferLiveRange {
   int64_t min_start = std::numeric_limits<int64_t>::max();
   int64_t max_end = -1;
@@ -128,8 +126,16 @@ class DefaultBufferAllocationsManagerForComputationsWithoutOrdering
  public:
   // `assignment` and `assigner` must outlive this manager.
   DefaultBufferAllocationsManagerForComputationsWithoutOrdering(
-      BufferAssignment* assignment, BufferAssigner* assigner)
-      : assignment_(assignment), assigner_(assigner) {}
+      BufferAssignment* assignment, BufferAssigner* assigner,
+      bool isolate_temps_from_non_donated_outputs = false,
+      bool has_custom_interference = false)
+      : assignment_(assignment),
+        assigner_(assigner),
+        isolate_temps_from_non_donated_outputs_(
+            isolate_temps_from_non_donated_outputs),
+        has_custom_interference_(has_custom_interference),
+        total_order_scheduled_(
+            assignment->hlo_live_range().total_order_scheduled()) {}
 
   DefaultBufferAllocationsManagerForComputationsWithoutOrdering(
       const DefaultBufferAllocationsManagerForComputationsWithoutOrdering&) =
@@ -144,23 +150,123 @@ class DefaultBufferAllocationsManagerForComputationsWithoutOrdering
 
   void RegisterAliasedEntryParameterAllocation(
       BufferAllocation::Index index) override {
-    allocation_indices_.push_back(index);
+    RegisterAllocation(index);
   }
 
   absl::StatusOr<bool> TryAssignToExistingAllocation(
       const HloBuffer* hlo_buffer, int64_t required_size) override {
-    // Reuses the smallest fitting allocation to preserve larger allocations for
-    // future large buffers.
-    for (int allocation_index = allocation_indices_.size() - 1;
-         allocation_index >= 0; --allocation_index) {
-      BufferAllocation* allocation = assignment_->GetMutableAllocation(
-          allocation_indices_[allocation_index]);
+    if (entries_.empty() || required_size > max_entry_size_) {
+      return false;
+    }
+    const bool buffer_lives_out = assignment_->BufferLivesOut(*hlo_buffer);
+    if (isolate_temps_from_non_donated_outputs_ && !buffer_lives_out &&
+        non_live_out_or_param_aliased_count_ == 0) {
+      return false;
+    }
+    const bool can_fast_interfere =
+        total_order_scheduled_ && !has_custom_interference_ &&
+        !hlo_buffer->values().empty();
+    BufferAssignment::ValueLiveRange new_lr{-1, -1};
+    if (can_fast_interfere) {
+      new_lr = assignment_->GetValueLiveRange(hlo_buffer->values()[0]->id());
+    }
+    const bool has_valid_new_lr = can_fast_interfere && new_lr.start >= 0;
+
+    auto try_entry = [&](AllocEntry& entry) -> absl::StatusOr<bool> {
+      if (required_size > entry.size) {
+        return false;
+      }
+      if (buffer_lives_out && entry.size != required_size) {
+        return false;
+      }
+      if (isolate_temps_from_non_donated_outputs_ && !entry.is_param_aliased &&
+          entry.is_live_out && !buffer_lives_out) {
+        return false;
+      }
+      if (has_valid_new_lr) {
+        if (entry.first_start >= 0 && entry.first_start < new_lr.end &&
+            new_lr.start < entry.first_end) {
+          return false;
+        }
+        if (entry.second_start >= 0 && entry.second_start < new_lr.end &&
+            new_lr.start < entry.second_end) {
+          return false;
+        }
+      }
+      BufferAllocation* allocation =
+          assignment_->GetMutableAllocation(entry.index);
+      if (allocation->is_readonly() || !allocation->is_reusable()) {
+        return false;
+      }
+      if (isolate_temps_from_non_donated_outputs_ && !entry.is_param_aliased &&
+          buffer_lives_out != allocation->maybe_live_out()) {
+        if (allocation->maybe_live_out()) {
+          entry.is_live_out = true;
+        }
+        return false;
+      }
       ABSL_ASSIGN_OR_RETURN(
           bool success,
           assigner_->MaybeAssignBuffer(allocation, *hlo_buffer, assignment_));
       if (success) {
+        if (allocation->maybe_live_out()) {
+          entry.is_live_out = true;
+        }
+        if (total_order_scheduled_) {
+          UpdateEntryLiveRanges(entry, *allocation);
+        }
         VLOG(3) << "Reusing allocation #" << allocation->index()
                 << " for: " << *hlo_buffer;
+        return true;
+      }
+      return false;
+    };
+
+    // Live-out buffers require an exact size match; jump directly to matching
+    // entries in reverse registration order (bit-exact with full scan).
+    if (buffer_lives_out) {
+      auto it = entries_by_size_.find(required_size);
+      if (it == entries_by_size_.end()) {
+        return false;
+      }
+      const std::vector<int>& matching = it->second;
+      for (int idx = static_cast<int>(matching.size()) - 1; idx >= 0; --idx) {
+        ABSL_ASSIGN_OR_RETURN(bool assigned, try_entry(entries_[matching[idx]]));
+        if (assigned) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // When isolating temps from non-donated outputs, scan only the eligible
+    // subset (aliased entry params and non-live-out allocations).
+    if (isolate_temps_from_non_donated_outputs_) {
+      for (int idx = static_cast<int>(temp_eligible_indices_.size()) - 1;
+           idx >= 0; --idx) {
+        ABSL_ASSIGN_OR_RETURN(
+            bool assigned, try_entry(entries_[temp_eligible_indices_[idx]]));
+        if (assigned) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Reuses the smallest fitting allocation to preserve larger allocations for
+    // future large buffers. When sizes are non-increasing (kBiggestFirst),
+    // binary-search past entries smaller than `required_size`.
+    int start_i = static_cast<int>(entries_.size()) - 1;
+    if (sizes_non_increasing_ && start_i >= 16 &&
+        entries_[start_i].size < required_size) {
+      auto it = std::upper_bound(
+          entries_.begin(), entries_.end(), required_size,
+          [](int64_t req, const AllocEntry& e) { return req > e.size; });
+      start_i = static_cast<int>(it - entries_.begin()) - 1;
+    }
+    for (int i = start_i; i >= 0; --i) {
+      ABSL_ASSIGN_OR_RETURN(bool assigned, try_entry(entries_[i]));
+      if (assigned) {
         return true;
       }
     }
@@ -169,13 +275,93 @@ class DefaultBufferAllocationsManagerForComputationsWithoutOrdering
 
   void RegisterNewAllocation(const HloBuffer* hlo_buffer,
                              BufferAllocation::Index index) override {
-    allocation_indices_.push_back(index);
+    RegisterAllocation(index);
   }
 
  private:
+  struct AllocEntry {
+    BufferAllocation::Index index;
+    int64_t size;
+    int64_t first_start;
+    int64_t first_end;
+    int64_t second_start;
+    int64_t second_end;
+    bool is_param_aliased;
+    bool is_live_out;
+  };
+
+  void UpdateEntryLiveRanges(AllocEntry& entry,
+                             const BufferAllocation& allocation) const {
+    const auto& ranges = assignment_->values(allocation).assigned_live_ranges;
+    if (ranges.empty()) {
+      return;
+    }
+    if (entry.first_start < 0) {
+      entry.first_start = ranges[0].start;
+      entry.first_end = ranges[0].end;
+    }
+    // Track a second distinct/widest live range (e.g. donated parameter output
+    // range in addition to its input range) for fast overlap rejection.
+    int64_t best_span =
+        entry.second_start >= 0 ? (entry.second_end - entry.second_start) : -1;
+    for (size_t k = 1; k < ranges.size(); ++k) {
+      const auto& lr = ranges[k];
+      if (lr.start < 0) {
+        continue;
+      }
+      if (lr.start == entry.first_start && lr.end == entry.first_end) {
+        continue;
+      }
+      const int64_t span = lr.end - lr.start;
+      if (span > best_span) {
+        best_span = span;
+        entry.second_start = lr.start;
+        entry.second_end = lr.end;
+      }
+    }
+  }
+
+  void RegisterAllocation(BufferAllocation::Index index) {
+    const BufferAllocation* allocation =
+        assignment_->GetMutableAllocation(index);
+    if (allocation->is_readonly() || !allocation->is_reusable()) {
+      return;
+    }
+    const bool is_param_aliased =
+        allocation->is_parameter_aliased_with_output();
+    const bool is_live_out = allocation->maybe_live_out();
+    const int entry_idx = static_cast<int>(entries_.size());
+    if (is_param_aliased || !is_live_out) {
+      ++non_live_out_or_param_aliased_count_;
+      temp_eligible_indices_.push_back(entry_idx);
+    }
+    const int64_t alloc_size = allocation->size();
+    if (!entries_.empty() && alloc_size > entries_.back().size) {
+      sizes_non_increasing_ = false;
+    }
+    if (alloc_size > max_entry_size_) {
+      max_entry_size_ = alloc_size;
+    }
+    AllocEntry entry{index, alloc_size, -1, -1, -1, -1, is_param_aliased,
+                     is_live_out};
+    if (total_order_scheduled_) {
+      UpdateEntryLiveRanges(entry, *allocation);
+    }
+    entries_.push_back(entry);
+    entries_by_size_[alloc_size].push_back(entry_idx);
+  }
+
   BufferAssignment* const assignment_;
   BufferAssigner* const assigner_;
-  std::vector<BufferAllocation::Index> allocation_indices_;
+  const bool isolate_temps_from_non_donated_outputs_;
+  const bool has_custom_interference_;
+  const bool total_order_scheduled_;
+  int non_live_out_or_param_aliased_count_ = 0;
+  int64_t max_entry_size_ = -1;
+  bool sizes_non_increasing_ = true;
+  std::vector<AllocEntry> entries_;
+  absl::flat_hash_map<int64_t, std::vector<int>> entries_by_size_;
+  std::vector<int> temp_eligible_indices_;
 };
 
 // An efficient buffer allocation manager for computations without ordering
@@ -392,72 +578,6 @@ using absl::StrAppendFormat;
 using memory_space_assignment::PresetAssignments;
 using ::tsl::strings::HumanReadableNumBytes;
 
-std::optional<bool> CompareSize(
-    absl::AnyInvocable<int64_t(const HloBuffer&)> size_of, const HloBuffer* a,
-    const HloBuffer* b) {
-  const int64_t a_size = size_of(*a);
-  const int64_t b_size = size_of(*b);
-  if (a_size != b_size) {
-    // Unbounded size is considered larger than any bounded size.
-    if (a_size == Shape::kUnboundedSize) {
-      return true;
-    }
-    if (b_size == Shape::kUnboundedSize) {
-      return false;
-    }
-    return a_size > b_size;  // use ">" for decreasing size.
-  }
-  return std::nullopt;
-};
-
-std::optional<bool> CompareLiveOut(const BufferAssignment* assignment,
-                                   const HloBuffer* a, const HloBuffer* b) {
-  const bool a_live_out = assignment->BufferLivesOut(*a);
-  const bool b_live_out = assignment->BufferLivesOut(*b);
-  if (a_live_out != b_live_out) {
-    return a_live_out;
-  }
-  return std::nullopt;
-};
-
-std::optional<bool> ComparePosition(
-    const absl::flat_hash_map<const HloInstruction*, int>* post_order_position,
-    const HloBuffer* a, const HloBuffer* b) {
-  auto compare = [post_order_position](const HloValue* value1,
-                                       const HloValue* value2) {
-    return post_order_position->at(value1->instruction()) <
-           post_order_position->at(value2->instruction());
-  };
-  const HloValue* a_min = *absl::c_min_element(a->values(), compare);
-  const HloValue* b_min = *absl::c_min_element(b->values(), compare);
-  int a_position = post_order_position->at(a_min->instruction());
-  int b_position = post_order_position->at(b_min->instruction());
-  if (a_position != b_position) {
-    return a_position < b_position;
-  }
-  return std::nullopt;
-}
-
-// Compares two buffers by their earliest live range start time.
-std::optional<bool> CompareLiveRangeStart(const BufferAssignment* assignment,
-                                          std::vector<int64_t>* min_start_cache,
-                                          const HloBuffer* a,
-                                          const HloBuffer* b) {
-  auto get_min_start = [assignment, min_start_cache](const HloBuffer* buffer) {
-    int64_t& cached = (*min_start_cache)[buffer->id()];
-    if (cached == kUninitializedStartTime) {
-      cached = GetHloBufferLiveRange(buffer, *assignment).min_start;
-    }
-    return cached;
-  };
-  int64_t a_start = get_min_start(a);
-  int64_t b_start = get_min_start(b);
-  if (a_start != b_start) {
-    return a_start < b_start;
-  }
-  return std::nullopt;
-}
-
 absl::flat_hash_map<int64_t, const HloInstruction*> BuildIdToHloInstructionMap(
     const HloModule* module) {
   // Build a map from a unique_id to corresponding HloInstruction in the module.
@@ -530,6 +650,167 @@ std::string GetMemorySpaceName(int color) {
   }
 }
 
+// Fast path of GatherComputationsByAllocationType when fusion computations are
+// excluded from buffer assignment: avoids enqueuing thousands of leaf fusion
+// computations into `thread_local_set` and avoids running
+// `module->MakeComputationPostOrder()` over thousands of fusion computations.
+absl::Status GatherNonFusionComputationsByAllocationType(
+    const HloModule* module,
+    std::vector<const HloComputation*>* thread_local_computations,
+    std::vector<const HloComputation*>* global_computations) {
+  std::deque<std::pair<const HloComputation*, bool>> worklist;
+  worklist.push_back(std::make_pair(module->entry_computation(),
+                                    /*is_thread_local=*/false));
+
+  flat_hash_set<const HloComputation*> thread_local_set;
+  flat_hash_set<const HloComputation*> global_set;
+  flat_hash_set<const HloComputation*> visited_fusions;
+  flat_hash_map<const HloComputation*, bool> is_fusion_cache;
+  auto is_fusion_cached = [&](const HloComputation* comp) -> bool {
+    auto [it, inserted] = is_fusion_cache.try_emplace(comp, false);
+    if (inserted) {
+      it->second = comp->IsFusionComputation();
+    }
+    return it->second;
+  };
+  std::vector<const HloComputation*> discovery_order;
+  flat_hash_map<const HloComputation*, std::vector<const HloComputation*>>
+      callees_map;
+
+  while (!worklist.empty()) {
+    auto [computation, is_thread_local] = worklist.front();
+    worklist.pop_front();
+
+    if (is_thread_local && visited_fusions.contains(computation)) {
+      continue;
+    }
+    const bool in_thread_local_set = thread_local_set.contains(computation);
+    const bool in_global_set = global_set.contains(computation);
+    if ((is_thread_local && in_thread_local_set) ||
+        (!is_thread_local && in_global_set)) {
+      continue;
+    }
+
+    const bool is_fusion =
+        (in_thread_local_set || in_global_set)
+            ? false
+            : is_fusion_cached(computation);
+    if (is_fusion) {
+      if (!is_thread_local) {
+        return InvalidArgument(
+            "computation %s has conflicting allocation requirements (global "
+            "and thread-local)",
+            computation->name());
+      }
+      if (!visited_fusions.insert(computation).second) {
+        continue;
+      }
+    } else {
+      if ((is_thread_local && in_global_set) ||
+          (!is_thread_local && in_thread_local_set)) {
+        return InvalidArgument(
+            "computation %s has conflicting allocation requirements (global "
+            "and thread-local)",
+            computation->name());
+      }
+      if (is_thread_local) {
+        thread_local_set.insert(computation);
+      } else {
+        global_set.insert(computation);
+      }
+      discovery_order.push_back(computation);
+    }
+
+    if (!computation->HasCalledComputations()) {
+      continue;
+    }
+
+    std::vector<const HloComputation*>* callees =
+        is_fusion ? nullptr : &callees_map[computation];
+    for (const HloInstructionInfo& instr_info :
+         computation->instructions_with_info()) {
+      if (!HloInstruction::MightHaveCalledComputations(instr_info.opcode())) {
+        continue;
+      }
+      const HloInstruction* instruction = instr_info.get();
+      for (HloComputation* subcomputation :
+           instruction->called_computations()) {
+        switch (instruction->opcode()) {
+          case HloOpcode::kCall:
+          case HloOpcode::kConditional:
+          case HloOpcode::kWhile:
+          case HloOpcode::kAsyncStart:
+          case HloOpcode::kAsyncUpdate:
+          case HloOpcode::kAsyncDone:
+            if (callees != nullptr && !is_fusion_cached(subcomputation)) {
+              callees->push_back(subcomputation);
+            }
+            if ((is_thread_local && !thread_local_set.contains(subcomputation) &&
+                 !visited_fusions.contains(subcomputation)) ||
+                (!is_thread_local && !global_set.contains(subcomputation))) {
+              worklist.push_back(
+                  std::make_pair(subcomputation, is_thread_local));
+            }
+            break;
+          case HloOpcode::kFusion:
+            is_fusion_cache.try_emplace(subcomputation, true);
+            if (subcomputation->HasCalledComputations() &&
+                !visited_fusions.contains(subcomputation)) {
+              worklist.push_back(std::make_pair(subcomputation, true));
+            }
+            break;
+          case HloOpcode::kCustomCall:
+          case HloOpcode::kAllReduce:
+          case HloOpcode::kReduceScatter:
+          case HloOpcode::kCollectiveReduce:
+          case HloOpcode::kAllReduceStart:
+          case HloOpcode::kMap:
+          case HloOpcode::kReduce:
+          case HloOpcode::kReduceWindow:
+          case HloOpcode::kScan:
+          case HloOpcode::kScatter:
+          case HloOpcode::kSelectAndScatter:
+          case HloOpcode::kSort:
+            if (callees != nullptr && !is_fusion_cached(subcomputation)) {
+              callees->push_back(subcomputation);
+            }
+            if (!thread_local_set.contains(subcomputation) &&
+                !visited_fusions.contains(subcomputation)) {
+              worklist.push_back(std::make_pair(subcomputation, true));
+            }
+            break;
+          default:
+            return Internal("Unexpected calling opcode: %s",
+                            HloOpcodeString(instruction->opcode()));
+        }
+      }
+    }
+  }
+
+  flat_hash_set<const HloComputation*> emitted;
+  emitted.reserve(discovery_order.size());
+  std::function<void(const HloComputation*)> emit_post_order =
+      [&](const HloComputation* comp) {
+        if (!emitted.insert(comp).second) {
+          return;
+        }
+        if (auto it = callees_map.find(comp); it != callees_map.end()) {
+          for (const HloComputation* callee : it->second) {
+            emit_post_order(callee);
+          }
+        }
+        if (thread_local_set.contains(comp)) {
+          thread_local_computations->push_back(comp);
+        } else if (global_set.contains(comp)) {
+          global_computations->push_back(comp);
+        }
+      };
+  for (const HloComputation* comp : discovery_order) {
+    emit_post_order(comp);
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::Status GatherComputationsByAllocationType(
@@ -581,7 +862,16 @@ absl::Status GatherComputationsByAllocationType(
       global_set.insert(computation);
     }
 
-    for (auto* instruction : computation->instructions()) {
+    if (!computation->HasCalledComputations()) {
+      continue;
+    }
+
+    for (const HloInstructionInfo& instr_info :
+         computation->instructions_with_info()) {
+      if (!HloInstruction::MightHaveCalledComputations(instr_info.opcode())) {
+        continue;
+      }
+      const HloInstruction* instruction = instr_info.get();
       for (HloComputation* subcomputation :
            instruction->called_computations()) {
         switch (instruction->opcode()) {
@@ -710,14 +1000,20 @@ absl::Status BufferAssignment::AddAssignmentToAllocation(
   // instruction's layout.
   for (const HloPosition& position : buffer.positions()) {
     const Shape& shape =
-        ShapeUtil::GetSubshape(position.instruction->shape(), position.index);
+        position.index.empty()
+            ? position.instruction->shape()
+            : ShapeUtil::GetSubshape(position.instruction->shape(),
+                                     position.index);
     if (!shape.has_layout() ||
         shape.layout().memory_space() == buffer.color()) {
       continue;
     }
 
-    Shape* mutable_shape = ShapeUtil::GetMutableSubshape(
-        position.instruction->mutable_shape(), position.index);
+    Shape* mutable_shape =
+        position.index.empty()
+            ? position.instruction->mutable_shape()
+            : ShapeUtil::GetMutableSubshape(
+                  position.instruction->mutable_shape(), position.index);
     mutable_shape->mutable_layout()->set_memory_space(buffer.color());
   }
   return absl::OkStatus();
@@ -872,11 +1168,10 @@ void BufferAssignment::InitCaches() {
   if (hlo_live_range_ != nullptr) {
     live_ranges_by_value_id_.resize(num_value_ids);
     const auto& buffer_live_ranges = hlo_live_range_->buffer_live_ranges();
-    for (const HloValue* value : dataflow_analysis().values()) {
-      if (auto it = buffer_live_ranges.find(value);
-          it != buffer_live_ranges.end()) {
-        live_ranges_by_value_id_[value->id()] =
-            ValueLiveRange{it->second.start, it->second.end};
+    for (const auto& [value, range] : buffer_live_ranges) {
+      const HloValue::Id id = value->id();
+      if (id >= 0 && static_cast<size_t>(id) < num_value_ids) {
+        live_ranges_by_value_id_[id] = ValueLiveRange{range.start, range.end};
       }
     }
   }
@@ -916,6 +1211,9 @@ BufferAllocation* BufferAssignment::GetMutableAssignedAllocation(
 std::set<BufferAllocation::Slice> BufferAssignment::GetAllSlices(
     const HloInstruction* instruction, const ShapeIndex& index) const {
   std::set<BufferAllocation::Slice> result;
+  if (!dataflow_analysis().IsComputationIncluded(instruction->parent())) {
+    return result;
+  }
   for (const HloValue* value :
        dataflow_analysis().GetValueSet(instruction, index).values()) {
     if (HasAllocation(*value)) {
@@ -934,6 +1232,9 @@ const BufferAllocation& BufferAssignment::GetAllocation(
 
 const BufferAllocation* BufferAssignment::GetInstructionAllocation(
     const HloInstruction* hlo, const ShapeIndex& shape_index) const {
+  if (!dataflow_analysis().IsComputationIncluded(hlo->parent())) {
+    return nullptr;
+  }
   const HloValue* value =
       dataflow_analysis().GetValueSet(hlo, shape_index).values()[0];
 
@@ -953,6 +1254,9 @@ BufferAllocation* BufferAssignment::GetMutableAllocation(
 
 bool BufferAssignment::HasAllocationAt(const HloInstruction* instruction,
                                        const ShapeIndex& index) const {
+  if (!dataflow_analysis().IsComputationIncluded(instruction->parent())) {
+    return false;
+  }
   return absl::c_any_of(
       dataflow_analysis().GetValueSet(instruction, index).values(),
       [this](const HloValue* value) { return HasAllocation(*value); });
@@ -967,6 +1271,11 @@ absl::StatusOr<BufferAllocation::Slice> BufferAssignment::GetUniqueSlice(
     const HloInstruction* instruction, const ShapeIndex& index) const {
   VLOG(3) << "Trying to find unique slice for " << instruction->name() << " ["
           << index << "]";
+  if (!dataflow_analysis().IsComputationIncluded(instruction->parent())) {
+    return FailedPrecondition(
+        "BufferAllocation::Slice not assigned for instruction %s at index %s",
+        instruction->name(), index.ToString());
+  }
   BufferAllocation::Slice result;
   for (const HloValue* value :
        dataflow_analysis().GetValueSet(instruction, index).values()) {
@@ -998,6 +1307,11 @@ absl::StatusOr<Shape> BufferAssignment::GetShapeForUniqueSlice(
     const HloInstruction* instruction, const ShapeIndex& index) const {
   VLOG(3) << "Trying to find shape for unique slice for " << instruction->name()
           << " [" << index << "]";
+  if (!dataflow_analysis().IsComputationIncluded(instruction->parent())) {
+    return FailedPrecondition(
+        "BufferAllocation::Slice not assigned for instruction %s at index %s",
+        instruction->name(), index.ToString());
+  }
   std::optional<Shape> result;
   for (const HloValue* value :
        dataflow_analysis().GetValueSet(instruction, index).values()) {
@@ -1334,6 +1648,12 @@ absl::Status BufferAssignment::CombineTempAllocations(
     // The offset of each buffer in the combined allocation is computed from
     // the base offset of the allocation.
     combined_allocation->set_size(base + temp_allocation.size());
+    const size_t new_total =
+        combined_vals.assigned_buffers.size() +
+        temp_vals.assigned_buffers.size();
+    combined_vals.assigned_buffers.reserve(new_total);
+    combined_vals.assigned_values.reserve(new_total);
+    combined_vals.assigned_live_ranges.reserve(new_total);
     // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
     for (const auto& buffer_offset_size : temp_vals.assigned_buffers) {
       const HloValue* value = buffer_offset_size.first;
@@ -1345,7 +1665,8 @@ absl::Status BufferAssignment::CombineTempAllocations(
     }
     if (!temp_vals.heap_traces.empty()) {
       CHECK_EQ(temp_vals.heap_traces.size(), 1);
-      combined_vals.heap_traces.push_back(temp_vals.heap_traces.front());
+      combined_vals.heap_traces.push_back(
+          std::move(temp_vals.heap_traces.front()));
       combined_vals.heap_traces.back().set_buffer_allocation_index(
           combined_allocation->index());
     }
@@ -2675,16 +2996,41 @@ bool BufferAssigner::DelayTemporaryBufferAssignment(
     return false;
   }
 
+  // Fast path for single-value buffers (common case): if the parent computation
+  // is already registered in `buffers_to_assign_sequentially`, it is guaranteed
+  // to have a sequential order (skip virtual SequentialOrder hash lookup).
+  const auto& values = hlo_buffer->values();
+  if (values.size() == 1) {
+    const HloValue* hlo_value = values[0];
+    HloComputation* computation = hlo_value->instruction()->parent();
+    if (auto it = buffers_to_assign_sequentially->find(computation);
+        it != buffers_to_assign_sequentially->end()) {
+      it->second.insert(hlo_value);
+      VLOG(3) << "Delaying assignment of temp buffer: " << *hlo_value;
+      return true;
+    }
+    if (assignment->hlo_ordering().SequentialOrder(*computation) != nullptr) {
+      (*buffers_to_assign_sequentially)[computation].insert(hlo_value);
+      VLOG(3) << "Delaying assignment of temp buffer: " << *hlo_value;
+      return true;
+    }
+    return false;
+  }
+
   bool all_computations_have_sequential_order = true;
-  for (const HloValue* hlo_value : hlo_buffer->values()) {
+  for (const HloValue* hlo_value : values) {
     HloComputation* computation = hlo_value->instruction()->parent();
     const bool has_sequential_order =
+        buffers_to_assign_sequentially->contains(computation) ||
         assignment->hlo_ordering().SequentialOrder(*computation) != nullptr;
-    all_computations_have_sequential_order &= has_sequential_order;
+    if (!has_sequential_order) {
+      all_computations_have_sequential_order = false;
+      break;
+    }
   }
 
   if (all_computations_have_sequential_order) {
-    for (const HloValue* hlo_value : hlo_buffer->values()) {
+    for (const HloValue* hlo_value : values) {
       HloComputation* computation = hlo_value->instruction()->parent();
       // There is a sequential instruction ordering, so we delay assignment
       // of temp buffers until after the loop. We do this right before we
@@ -2713,14 +3059,28 @@ absl::Status BufferAssigner::AssignSingleHloBuffer(
   const int64_t buffer_size = assignment->HloBufferSize(*hlo_buffer);
 
   // Attempt to reuse an existing allocation from an operand.
+  const HloDataflowAnalysis& dataflow = assignment->dataflow_analysis();
   for (const HloValue* value : hlo_buffer->values()) {
     if (value->IsTopLevel() && !value->IsTuple()) {
       const HloInstruction* instruction = value->instruction();
+      const HloComputation* parent_comp = instruction->parent();
       for (auto* operand : instruction->operands()) {
-        for (const auto& operand_slice :
-             assignment->GetAllSlices(operand, /*index=*/{})) {
-          BufferAllocation* allocation =
-              assignment->GetMutableAllocation(operand_slice.index());
+        if (operand->parent() != parent_comp &&
+            !dataflow.IsComputationIncluded(operand->parent())) {
+          continue;
+        }
+        const auto& op_values =
+            dataflow.GetValueSet(operand, /*index=*/{}).values();
+        if (op_values.size() == 1) {
+          const HloValue* op_val = op_values[0];
+          if (!assignment->HasAllocation(*op_val)) {
+            continue;
+          }
+          BufferAllocation* allocation = assignment->GetMutableAllocation(
+              assignment->allocation_index_for_value_id_[op_val->id()]);
+          if (allocation->is_readonly() || !allocation->is_reusable()) {
+            continue;
+          }
           ABSL_ASSIGN_OR_RETURN(
               bool buffer_assigned,
               MaybeAssignBuffer(allocation, *hlo_buffer, assignment));
@@ -2728,6 +3088,34 @@ absl::Status BufferAssigner::AssignSingleHloBuffer(
             VLOG(3) << "Reusing (operand) allocation #" << allocation->index()
                     << " for: " << *hlo_buffer;
             return absl::OkStatus();
+          }
+        } else if (!op_values.empty()) {
+          std::vector<BufferAllocation::Index> alloc_indices;
+          alloc_indices.reserve(op_values.size());
+          for (const HloValue* op_val : op_values) {
+            if (assignment->HasAllocation(*op_val)) {
+              alloc_indices.push_back(
+                  assignment->allocation_index_for_value_id_[op_val->id()]);
+            }
+          }
+          absl::c_sort(alloc_indices);
+          alloc_indices.erase(
+              std::unique(alloc_indices.begin(), alloc_indices.end()),
+              alloc_indices.end());
+          for (BufferAllocation::Index alloc_idx : alloc_indices) {
+            BufferAllocation* allocation =
+                assignment->GetMutableAllocation(alloc_idx);
+            if (allocation->is_readonly() || !allocation->is_reusable()) {
+              continue;
+            }
+            ABSL_ASSIGN_OR_RETURN(
+                bool buffer_assigned,
+                MaybeAssignBuffer(allocation, *hlo_buffer, assignment));
+            if (buffer_assigned) {
+              VLOG(3) << "Reusing (operand) allocation #" << allocation->index()
+                      << " for: " << *hlo_buffer;
+              return absl::OkStatus();
+            }
           }
         }
       }
@@ -2819,18 +3207,25 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
 
   const HloAliasAnalysis& alias_analysis = assignment->alias_analysis();
 
-  absl::flat_hash_set<const HloComputation*> computations_set(
-      computations.begin(), computations.end());
+  const bool single_computation = computations.size() == 1;
+  const HloComputation* single_comp =
+      single_computation ? computations[0] : nullptr;
+  absl::flat_hash_set<const HloComputation*> computations_set;
+  if (!single_computation) {
+    computations_set.insert(computations.begin(), computations.end());
+  }
+  const bool has_presets = !preset_assigned_buffers.empty();
+  sorted_buffers.reserve(alias_analysis.buffers().size());
   for (const HloBuffer& buffer : alias_analysis.buffers()) {
     // Skip if the buffer is already assigned since it had a preset allocation.
-    if (preset_assigned_buffers.find(&buffer) !=
-        preset_assigned_buffers.end()) {
+    if (has_presets && preset_assigned_buffers.contains(&buffer)) {
       VLOG(3) << "Skip allocation for buffer: " << buffer;
       continue;
     }
     TF_RET_CHECK(!buffer.values().empty());
     const HloComputation* comp = buffer.values()[0]->instruction()->parent();
-    if (computations_set.contains(comp)) {
+    if (single_computation ? (comp == single_comp)
+                           : computations_set.contains(comp)) {
       ABSL_ASSIGN_OR_RETURN(LogicalBuffer::Color color, buffer.color());
       if (colors_to_assign != nullptr && !colors_to_assign->contains(color)) {
         continue;
@@ -2848,46 +3243,16 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
       // buffers_to_assign_sequentially map, even if we end up with an empty
       // set of buffers. This ensures we can correctly determine whether to
       // run whole-module heap simulation.
-      buffers_to_assign_sequentially->emplace(computation,
-                                              flat_hash_set<const HloValue*>());
+      auto& seq_set = (*buffers_to_assign_sequentially)[computation];
+      if (single_computation && !sorted_buffers.empty()) {
+        seq_set.reserve(sorted_buffers.size());
+      }
     }
   }
   if (sorted_buffers.empty()) {
     return absl::OkStatus();
   }
 
-  // Generate a post order sort of instructions for sorting of the
-  // HloBuffers.
-  flat_hash_map<const HloInstruction*, int> post_order_position;
-  int position = 0;
-  std::vector<const HloComputation*> reverse_post_order_computations;
-  std::unique_ptr<CallGraph> call_graph =
-      CallGraph::Build(computations[0]->parent());
-  ABSL_RETURN_IF_ERROR(call_graph->VisitNodes([&](const CallGraphNode& node) {
-    if (computations_set.contains(node.computation())) {
-      reverse_post_order_computations.push_back(node.computation());
-    }
-    return absl::OkStatus();
-  }));
-  absl::c_reverse(reverse_post_order_computations);
-  for (auto* computation : reverse_post_order_computations) {
-    for (auto* instruction : computation->MakeInstructionPostOrder()) {
-      post_order_position.emplace(instruction, position);
-      position++;
-    }
-  }
-
-  using Comparator = absl::AnyInvocable<std::optional<bool>(
-      const HloBuffer* a, const HloBuffer* b)>;
-  auto size_of = std::bind_front(&BufferAssignment::HloBufferSize, assignment);
-  Comparator compare_size = std::bind_front(CompareSize, size_of);
-  Comparator compare_live_out = std::bind_front(CompareLiveOut, assignment);
-  Comparator compare_position =
-      std::bind_front(ComparePosition, &post_order_position);
-  std::vector<int64_t> min_start_cache(assignment->num_buffer_ids(),
-                                       kUninitializedStartTime);
-  Comparator compare_live_range_start =
-      std::bind_front(CompareLiveRangeStart, assignment, &min_start_cache);
   BufferOrder buffer_order = opts_.buffer_order;
   if (algorithm ==
       buffer_assignment::
@@ -2895,57 +3260,226 @@ absl::Status BufferAssigner::AssignBuffersForGlobalComputations(
     buffer_order = BufferOrder::kLiveRangeStart;
   }
 
+  // Generate a post order sort of instructions for sorting of the
+  // HloBuffers (only needed for kBiggestFirst and kTopological).
+  flat_hash_map<const HloInstruction*, int> post_order_position;
+  std::vector<int> single_comp_post_order;
+  bool use_dense_post_order = false;
+  const bool need_post_order = buffer_order != BufferOrder::kLiveRangeStart;
+  if (need_post_order) {
+    int position = 0;
+    if (single_computation) {
+      std::vector<HloInstruction*> post_order =
+          single_comp->MakeInstructionPostOrder();
+      int32_t max_local_id = -1;
+      for (const HloInstruction* instr : post_order) {
+        max_local_id = std::max(max_local_id, instr->local_id());
+      }
+      if (max_local_id >= 0 && max_local_id <= 2'000'000) {
+        single_comp_post_order.assign(static_cast<size_t>(max_local_id) + 1,
+                                      -1);
+        for (const HloInstruction* instr : post_order) {
+          single_comp_post_order[static_cast<size_t>(instr->local_id())] =
+              position++;
+        }
+        use_dense_post_order = true;
+      } else {
+        post_order_position.reserve(post_order.size());
+        for (const HloInstruction* instr : post_order) {
+          post_order_position.emplace(instr, position++);
+        }
+      }
+    } else {
+      // Compute reverse post-order over ONLY the global `computations` subset
+      // instead of calling CallGraph::Build on the full module (which would
+      // traverse thousands of fusion computations).
+      std::vector<const HloComputation*> reverse_post_order_computations;
+      flat_hash_map<const HloComputation*, std::vector<const HloComputation*>>
+          callees_in_set;
+      flat_hash_set<const HloComputation*> has_caller_in_set;
+      callees_in_set.reserve(computations.size());
+      for (const HloComputation* comp : computations) {
+        if (!comp->HasCalledComputations()) {
+          continue;
+        }
+        auto& callees = callees_in_set[comp];
+        for (const HloInstructionInfo& instr_info :
+             comp->instructions_with_info()) {
+          if (!HloInstruction::MightHaveCalledComputations(
+                  instr_info.opcode())) {
+            continue;
+          }
+          for (const HloComputation* callee :
+               instr_info.get()->called_computations()) {
+            if (computations_set.contains(callee)) {
+              callees.push_back(callee);
+              has_caller_in_set.insert(callee);
+            }
+          }
+        }
+      }
+
+      flat_hash_set<const HloComputation*> visited;
+      visited.reserve(computations.size());
+      reverse_post_order_computations.reserve(computations.size());
+      std::function<void(const HloComputation*)> dfs =
+          [&](const HloComputation* comp) {
+            if (!visited.insert(comp).second) {
+              return;
+            }
+            if (auto it = callees_in_set.find(comp);
+                it != callees_in_set.end()) {
+              for (const HloComputation* callee : it->second) {
+                dfs(callee);
+              }
+            }
+            reverse_post_order_computations.push_back(comp);
+          };
+      for (const HloComputation* comp : computations) {
+        if (!has_caller_in_set.contains(comp)) {
+          dfs(comp);
+        }
+      }
+      for (const HloComputation* comp : computations) {
+        if (!visited.contains(comp)) {
+          dfs(comp);
+        }
+      }
+      absl::c_reverse(reverse_post_order_computations);
+      size_t total_instructions = 0;
+      for (auto* computation : reverse_post_order_computations) {
+        total_instructions += computation->instruction_count();
+      }
+      post_order_position.reserve(total_instructions);
+      for (auto* computation : reverse_post_order_computations) {
+        for (auto* instruction : computation->MakeInstructionPostOrder()) {
+          post_order_position.emplace(instruction, position);
+          position++;
+        }
+      }
+    }
+  }
+
   auto has_fixed_offset = [&](const HloBuffer* buffer) {
     return GetRequiredFixedOffset(*buffer).has_value();
   };
+  const bool has_any_fixed_offsets = !fixed_offset_for_buffer_.empty();
 
-  std::vector<Comparator> comparators;
-  if (!fixed_offset_for_buffer_.empty()) {
-    comparators.push_back(
-        [&](const HloBuffer* a, const HloBuffer* b) -> std::optional<bool> {
-          bool a_fixed = has_fixed_offset(a);
-          bool b_fixed = has_fixed_offset(b);
-          if (a_fixed != b_fixed) {
-            return a_fixed > b_fixed;
-          }
-          if (a_fixed) {
-            return CompareSize(size_of, a, b);
-          }
-          return std::nullopt;
-        });
-  }
-  switch (buffer_order) {
-    case BufferOrder::kBiggestFirst:
-      comparators.push_back(std::move(compare_size));
-      comparators.push_back(std::move(compare_live_out));
-      comparators.push_back(std::move(compare_position));
-      break;
-    case BufferOrder::kTopological:
-      comparators.push_back(std::move(compare_position));
-      comparators.push_back(std::move(compare_size));
-      comparators.push_back(std::move(compare_live_out));
-      break;
-    case BufferOrder::kLiveRangeStart:
-      comparators.push_back(std::move(compare_live_range_start));
-      comparators.push_back(std::move(compare_size));
-      comparators.push_back(std::move(compare_live_out));
-      break;
+  // Precompute sort keys in O(N) to avoid repeating hash lookups and buffer
+  // size computations on every O(N log N) comparator invocation.
+  struct SortableBuffer {
+    const HloBuffer* buffer;
+    int64_t size;
+    int64_t min_start;
+    int position;
+    bool live_out;
+    bool fixed_offset;
+  };
+  std::vector<SortableBuffer> sortable_buffers;
+  sortable_buffers.reserve(sorted_buffers.size());
+  for (const HloBuffer* buffer : sorted_buffers) {
+    int pos = 0;
+    if (need_post_order) {
+      pos = std::numeric_limits<int>::max();
+      if (use_dense_post_order) {
+        for (const HloValue* value : buffer->values()) {
+          const HloInstruction* instr = value->instruction();
+          pos = std::min(pos, single_comp_post_order[static_cast<size_t>(
+                                  instr->local_id())]);
+        }
+      } else {
+        for (const HloValue* value : buffer->values()) {
+          pos = std::min(pos, post_order_position.at(value->instruction()));
+        }
+      }
+    }
+    int64_t min_start = 0;
+    if (buffer_order == BufferOrder::kLiveRangeStart) {
+      min_start = GetHloBufferLiveRange(buffer, *assignment).min_start;
+    }
+    sortable_buffers.push_back(SortableBuffer{
+        buffer,
+        assignment->HloBufferSize(*buffer),
+        min_start,
+        pos,
+        assignment->BufferLivesOut(*buffer),
+        has_any_fixed_offsets && has_fixed_offset(buffer),
+    });
   }
 
-  absl::c_sort(sorted_buffers,
-               [&comparators](const HloBuffer* a, const HloBuffer* b) {
-                 for (Comparator& c : comparators) {
-                   if (std::optional<bool> lt = c(a, b); lt.has_value()) {
-                     return *lt;
-                   }
-                 }
-                 return a->id() < b->id();
-               });
+  auto compare_size = [](int64_t a_size, int64_t b_size) -> int {
+    if (a_size == b_size) {
+      return 0;
+    }
+    // Unbounded size is considered larger than any bounded size.
+    if (a_size == Shape::kUnboundedSize) {
+      return -1;
+    }
+    if (b_size == Shape::kUnboundedSize) {
+      return 1;
+    }
+    return a_size > b_size ? -1 : 1;
+  };
+
+  absl::c_sort(sortable_buffers, [&](const SortableBuffer& a,
+                                     const SortableBuffer& b) {
+    if (has_any_fixed_offsets) {
+      if (a.fixed_offset != b.fixed_offset) {
+        return a.fixed_offset > b.fixed_offset;
+      }
+      if (a.fixed_offset) {
+        if (int cmp = compare_size(a.size, b.size); cmp != 0) {
+          return cmp < 0;
+        }
+      }
+    }
+    switch (buffer_order) {
+      case BufferOrder::kBiggestFirst:
+        if (int cmp = compare_size(a.size, b.size); cmp != 0) {
+          return cmp < 0;
+        }
+        if (a.live_out != b.live_out) {
+          return a.live_out;
+        }
+        if (a.position != b.position) {
+          return a.position < b.position;
+        }
+        break;
+      case BufferOrder::kTopological:
+        if (a.position != b.position) {
+          return a.position < b.position;
+        }
+        if (int cmp = compare_size(a.size, b.size); cmp != 0) {
+          return cmp < 0;
+        }
+        if (a.live_out != b.live_out) {
+          return a.live_out;
+        }
+        break;
+      case BufferOrder::kLiveRangeStart:
+        if (a.min_start != b.min_start) {
+          return a.min_start < b.min_start;
+        }
+        if (int cmp = compare_size(a.size, b.size); cmp != 0) {
+          return cmp < 0;
+        }
+        if (a.live_out != b.live_out) {
+          return a.live_out;
+        }
+        break;
+    }
+    return a.buffer->id() < b.buffer->id();
+  });
+
+  for (size_t i = 0; i < sortable_buffers.size(); ++i) {
+    sorted_buffers[i] = sortable_buffers[i].buffer;
+  }
 
   FastMergeBufferAllocationsManagerForComputationsWithoutOrdering fast_manager(
       assignment, this, opts_.live_range_interference_options);
   DefaultBufferAllocationsManagerForComputationsWithoutOrdering default_manager(
-      assignment, this);
+      assignment, this, opts_.isolate_temps_from_non_donated_outputs,
+      opts_.live_range_interference_options.has_value());
 
   auto get_manager = [&](const HloBuffer* buffer, LogicalBuffer::Color color)
       -> BufferAllocationsManagerForComputationsWithoutOrdering* {
@@ -3585,18 +4119,30 @@ absl::Status BufferAssigner::AssignBuffersWithSequentialOrdering(
     // instructions.
     VLOG(1) << "Running whole-module heap simulation";
     HloSchedule schedule(&assignment->module());
-    flat_hash_set<const HloValue*> all_buffers_to_assign;
+    size_t total_buffers = 0;
     for (const auto& pair : buffers_to_assign_sequentially) {
       const HloComputation* computation = pair.first;
-      const flat_hash_set<const HloValue*>& buffers_to_assign = pair.second;
       const HloInstructionSequence* instruction_sequence =
           hlo_ordering.SequentialOrder(*computation);
       CHECK(instruction_sequence != nullptr) << computation->name();
       schedule.set_sequence(computation, *instruction_sequence);
-      all_buffers_to_assign.insert(buffers_to_assign.begin(),
-                                   buffers_to_assign.end());
+      total_buffers += pair.second.size();
     }
-    auto color_map = SplitBuffersByColor(all_buffers_to_assign);
+    flat_hash_map<LogicalBuffer::Color, flat_hash_set<const HloValue*>>
+        color_map;
+    for (const auto& pair : buffers_to_assign_sequentially) {
+      for (const HloValue* buffer : pair.second) {
+        LogicalBuffer::Color color = buffer->color();
+        if (opts_.temp_buffer_color.has_value() && color == 0) {
+          color = *opts_.temp_buffer_color;
+        }
+        auto [it, inserted] = color_map.try_emplace(color);
+        if (inserted && color_map.size() == 1) {
+          it->second.reserve(total_buffers);
+        }
+        it->second.insert(buffer);
+      }
+    }
     std::vector<LogicalBuffer::Color> sorted_colors = GetColors(color_map);
     sorted_colors = SortColorsForCanUseAllocation(sorted_colors);
 
@@ -3673,10 +4219,134 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     const absl::flat_hash_map<const HloValue*, BufferAllocation::OffsetSize>&
         assigned_buffers,
     const HeapSimulatorTrace& heap_trace) {
+  if (assigned_buffers.empty() || heap_trace.events().empty()) {
+    return {};
+  }
+  VLOG(1) << "Compute peak memory logical buffers";
+
+  // Dense-ID fast path: HloValue::Id is sequentially assigned starting at 0, so
+  // O(1) flat-array indexing avoids hundreds of thousands of hash lookups and
+  // yields peak buffers already sorted by id.
+  int64_t min_id = std::numeric_limits<int64_t>::max();
+  int64_t max_id = -1;
+  for (const auto& [value, offset_size] : assigned_buffers) {
+    const int64_t id = value->id();
+    min_id = std::min(min_id, id);
+    max_id = std::max(max_id, id);
+  }
+  if (min_id >= 0 && max_id <= 1'000'000) {
+    struct PeakSlot {
+      const HloValue* value = nullptr;
+      int64_t size = 0;
+      int64_t allocated_size = 0;
+      int64_t shared_canon = -1;
+      int outstanding = 0;
+      uint8_t is_live = 0;
+    };
+    const size_t table_size = static_cast<size_t>(max_id) + 1;
+    std::vector<PeakSlot> slots(table_size);
+    for (const auto& [value, offset_size] : assigned_buffers) {
+      PeakSlot& slot = slots[static_cast<size_t>(value->id())];
+      slot.value = value;
+      slot.size = offset_size.size;
+    }
+
+    auto memory_delta = [&](const HeapSimulatorTrace::Event& event) -> int64_t {
+      const size_t id = static_cast<size_t>(event.buffer_id());
+      PeakSlot& slot = slots[id];
+      const int64_t buffer_size = slot.size;
+      if (event.kind() == HeapSimulatorTrace::Event::ALLOC) {
+        slot.outstanding = 1;
+        slot.allocated_size = buffer_size;
+        return buffer_size;
+      } else if (event.kind() == HeapSimulatorTrace::Event::SHARE_WITH) {
+        const int64_t canon = event.share_with_canonical_id();
+        slot.shared_canon = canon;
+        if (static_cast<size_t>(canon) >= slots.size()) {
+          slots.resize(static_cast<size_t>(canon) + 1);
+        }
+        if (++slots[static_cast<size_t>(canon)].outstanding == 1) {
+          slots[id].allocated_size = buffer_size;
+          return buffer_size;
+        }
+        slots[id].allocated_size = 0;
+        return 0;
+      } else if (event.kind() == HeapSimulatorTrace::Event::FREE) {
+        const int64_t canon = slot.shared_canon;
+        const size_t target_id = canon >= 0 ? static_cast<size_t>(canon) : id;
+        --slots[target_id].outstanding;
+        return -1 * slot.allocated_size;
+      }
+      LOG(FATAL) << "Unknown event kind: " << event.kind();
+    };
+
+    int64_t max_live_size = 0;
+    int64_t live_size = 0;
+    int peak_event_idx = -1;
+    const auto& events = heap_trace.events();
+    const int num_events = events.size();
+    for (int i = 0; i < num_events; ++i) {
+      const auto& event = events[i];
+      const int64_t raw_id = event.buffer_id();
+      if (raw_id < 0 || static_cast<size_t>(raw_id) >= table_size ||
+          slots[static_cast<size_t>(raw_id)].value == nullptr) {
+        continue;
+      }
+      live_size += memory_delta(event);
+      if (max_live_size < live_size) {
+        max_live_size = live_size;
+        peak_event_idx = i;
+      }
+    }
+
+    if (max_live_size == 0 || peak_event_idx < 0) {
+      return {};
+    }
+
+    live_size = 0;
+    for (PeakSlot& slot : slots) {
+      slot.outstanding = 0;
+      slot.shared_canon = -1;
+    }
+    for (int i = 0; i <= peak_event_idx; ++i) {
+      const auto& event = events[i];
+      const int64_t raw_id = event.buffer_id();
+      if (raw_id < 0 || static_cast<size_t>(raw_id) >= table_size ||
+          slots[static_cast<size_t>(raw_id)].value == nullptr) {
+        continue;
+      }
+      const size_t id = static_cast<size_t>(raw_id);
+      const int64_t delta = memory_delta(event);
+      if (delta > 0) {
+        CHECK_EQ(slots[id].is_live, 0);
+        slots[id].is_live = 1;
+      } else if (delta < 0) {
+        CHECK_EQ(slots[id].is_live, 1);
+        slots[id].is_live = 0;
+      }
+      live_size += delta;
+    }
+    CHECK_EQ(live_size, max_live_size);
+
+    std::vector<const HloValue*> live_values_vector;
+    for (size_t id = 0; id < table_size; ++id) {
+      if (slots[id].is_live != 0) {
+        live_values_vector.push_back(slots[id].value);
+      }
+    }
+    VLOG(4) << "Peak memory buffer:";
+    for (auto value : live_values_vector) {
+      VLOG(4) << "  " << value->ToString();
+    }
+    return live_values_vector;
+  }
+
   // Create a map from LogicalBuffer::Id to LogicalBuffer* for the logical
   // buffers in this allocation.
   absl::flat_hash_map<BufferValue::Id, const HloValue*> id_to_value;
   absl::flat_hash_map<const HloValue*, int64_t> buffer_sizes;
+  id_to_value.reserve(assigned_buffers.size());
+  buffer_sizes.reserve(assigned_buffers.size());
   // NOLINTNEXTLINE(google*-custom-deterministic-iteration-order)
   for (const auto& pair : assigned_buffers) {
     const HloValue* value = pair.first;
@@ -3684,7 +4354,6 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
     id_to_value[value->id()] = value;
     buffer_sizes[value] = offset_size.size;
   }
-  VLOG(1) << "Compute peak memory logical buffers";
 
   // To properly account for shared buffers, we keep track of the number of
   // instances of the same shared buffer are currently live, their canonical ids
@@ -3693,6 +4362,8 @@ std::vector<const HloValue*> ComputePeakMemoryLogicalBuffers(
   absl::flat_hash_map<int64_t, int> num_outstanding_shared_buffers;
   absl::flat_hash_map<int64_t, int64_t> shared_canonical_ids;
   absl::flat_hash_map<int64_t, int64_t> allocated_sizes;
+  num_outstanding_shared_buffers.reserve(assigned_buffers.size());
+  allocated_sizes.reserve(assigned_buffers.size());
   // Returns how much the given event increases the total size of live
   // buffers. Can be negative.
   auto memory_delta = [&](const HeapSimulatorTrace::Event& event) -> int64_t {
@@ -3881,16 +4552,23 @@ absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
         });
   }
   int64_t page_index = 0;
-  for (const HeapSimulator::HeapResult<HloValue>& heap_result :
-       result.heap_results) {
+  const size_t num_heap_results = result.heap_results.size();
+  for (size_t heap_idx = 0; heap_idx < num_heap_results; ++heap_idx) {
+    const HeapSimulator::HeapResult<HloValue>& heap_result =
+        result.heap_results[heap_idx];
     BufferAllocation* allocation =
         assignment->NewEmptyAllocation(heap_result.heap_size, color);
     if (page_size_bytes > 0 && color == BufferAssignment::kPagingColor) {
       allocation->set_page_id(page_index);
       page_index += assignment->AllocationNumPages(*allocation);
     }
+    auto& alloc_vals = assignment->mutable_values(allocation);
+    alloc_vals.assigned_buffers.reserve(heap_result.chunk_map.size());
+    alloc_vals.assigned_values.reserve(heap_result.chunk_map.size());
+    alloc_vals.assigned_live_ranges.reserve(heap_result.chunk_map.size());
     for (const auto& [value, chunk] : heap_result.chunk_map) {
       TF_RET_CHECK(
+          value->color() == allocation->color() ||
           opts_.can_use_allocation(value->color(), allocation->color()) ||
           (opts_.temp_buffer_color == allocation->color() &&
            value->color() == 0))
@@ -3905,7 +4583,11 @@ absl::Status BufferAssigner::AssignBuffersFromHeapSimulator(
 
     XLA_VLOG_LINES(2, assignment->AllocationToString(*allocation));
 
-    assignment->AddHeapTrace(allocation, result.debug_trace);
+    if (heap_idx + 1 == num_heap_results) {
+      assignment->AddHeapTrace(allocation, std::move(result.debug_trace));
+    } else {
+      assignment->AddHeapTrace(allocation, result.debug_trace);
+    }
   }
   return absl::OkStatus();
 }
@@ -3915,12 +4597,25 @@ BufferAssigner::CreateAssignment(
     const HloModule* module, std::unique_ptr<HloOrdering> hlo_ordering,
     BufferValue::SizeFunction buffer_size,
     LogicalBuffer::AlignmentFunction color_alignment) {
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                        HloAliasAnalysis::Run(module, alias_info_));
+  // BufferAssigner skips fusion computations (see RunAssignBuffers), so
+  // skipping fusion-internal dataflow/alias analysis avoids O(fused_ops) work
+  // whenever no fusion computation carries a sequential schedule.
+  const bool skip_fusion_computations = absl::c_none_of(
+      module->computations(), [&](const HloComputation* computation) {
+        return computation->IsFusionComputation() &&
+               hlo_ordering->SequentialOrder(*computation) != nullptr;
+      });
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloAliasAnalysis> alias_analysis,
+      HloAliasAnalysis::Run(module, alias_info_, /*is_passthrough=*/nullptr,
+                            skip_fusion_computations));
 
   // Set up a schedule for each computation.
   HloSchedule schedule(module);
   for (const HloComputation* computation : module->computations()) {
+    if (skip_fusion_computations && computation->IsFusionComputation()) {
+      continue;
+    }
     const HloInstructionSequence* instruction_sequence =
         hlo_ordering->SequentialOrder(*computation);
     const bool has_sequential_order = instruction_sequence != nullptr;
@@ -3966,8 +4661,13 @@ BufferAssigner::CreateAssignment(
 
   std::vector<const HloComputation*> thread_local_computations;
   std::vector<const HloComputation*> global_computations;
-  ABSL_RETURN_IF_ERROR(GatherComputationsByAllocationType(
-      module, &thread_local_computations, &global_computations));
+  if (skip_fusion_computations) {
+    ABSL_RETURN_IF_ERROR(GatherNonFusionComputationsByAllocationType(
+        module, &thread_local_computations, &global_computations));
+  } else {
+    ABSL_RETURN_IF_ERROR(GatherComputationsByAllocationType(
+        module, &thread_local_computations, &global_computations));
+  }
 
   if (!opts_.enable_fallback) {
     ABSL_RETURN_IF_ERROR(RunAssignBuffers(
@@ -4126,8 +4826,32 @@ absl::Status BufferAssigner::RunAssignBuffersWithFallback(
           global_computations, &cached_buffers_to_assign_sequentially,
           assignment, strategy.non_sequential_algorithm, colors_to_assign));
 
-      cached_non_sequential_algorithm = strategy.non_sequential_algorithm;
-      cached_non_sequential_assignment_state = assignment->GetState();
+      const bool can_fallback =
+          opts_.color_memory_limit != nullptr ||
+          assignment->module().config().device_memory_size() > 0;
+      const BufferAssigner::AssignmentStrategy* strategies_end =
+          assignment_strategies.data() + assignment_strategies.size();
+      // Skip eagerly deep-copying thousands of BufferAllocations and their
+      // hash maps on the first strategy when there are no preset assignments:
+      // in the common case the first strategy fits within device memory and
+      // never falls back; if fallback triggers, recomputing global assignments
+      // for only the overflowing colors is exact.
+      const bool should_cache_non_seq =
+          can_fallback &&
+          (backup_presets != nullptr ||
+           &strategy != &assignment_strategies.front()) &&
+          std::any_of(&strategy + 1, strategies_end,
+                      [&](const BufferAssigner::AssignmentStrategy& later) {
+                        return later.non_sequential_algorithm ==
+                               strategy.non_sequential_algorithm;
+                      });
+      if (should_cache_non_seq) {
+        cached_non_sequential_algorithm = strategy.non_sequential_algorithm;
+        cached_non_sequential_assignment_state = assignment->GetState();
+      } else {
+        cached_non_sequential_algorithm.reset();
+        cached_non_sequential_assignment_state = {};
+      }
     }
 
     // Proceed identically to what RunAssignBuffers does, but skip step 1

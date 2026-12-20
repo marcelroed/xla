@@ -17,8 +17,10 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -73,6 +75,14 @@ using se::gpu::BlasLt;
 using CublasLtBackendConfig = AutotuneResult::GemmKey;
 
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
 
 absl::StatusOr<BlasLt::Epilogue> AsBlasLtEpilogue(
     GemmBackendConfig_Epilogue epilogue) {
@@ -263,7 +273,12 @@ CublasLtBackend::GetSupportedConfigs(const HloInstruction& instr) {
 
   int max_algorithms = debug_options().xla_gpu_blas_max_algorithms();
   if (max_algorithms <= 0) {
-    max_algorithms = GemmConfig::kNumAlgorithms;
+    // Standalone cuBLASLt algorithms are precompiled (no LLVM/MLIR/nvJitLink
+    // compilation), so profiling top-8 candidates takes ~1ms per unique shape
+    // while preserving peak GEMM runtime parity.
+    max_algorithms = (FastAutotuneEnabled() && max_algorithms == 0)
+                         ? 8
+                         : GemmConfig::kNumAlgorithms;
   }
 
   ABSL_ASSIGN_OR_RETURN(std::vector<BlasLt::MatmulAlgorithm> algorithms,

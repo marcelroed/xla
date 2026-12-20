@@ -17,10 +17,15 @@ limitations under the License.
 
 #include <sys/stat.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -29,6 +34,9 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/const_init.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/btree_map.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
@@ -52,16 +60,298 @@ static auto EdgePredicate(ExecutionGraph::NodeId id) {
   return [id](const ExecutionGraph::NodeEdge& edge) { return edge.id == id; };
 }
 
-// If any of the resource uses requires execution edge, we return kExecution
-// edge kind, otherwise we return kScheduling edge kind.
-static auto EdgeKind(absl::Span<const ResourceUse> resource_uses) {
-  auto requires_execution_edge = [](const ResourceUse& resource_use) {
-    auto kind = resource_use.resource()->kind();
-    return ExecutionGraph::NodeEdge::KindOf(kind) == kExecution;
-  };
-  return absl::c_any_of(resource_uses, requires_execution_edge) ? kExecution
-                                                                : kScheduling;
-}
+namespace {
+
+struct AccessState {
+  ExecutionGraph::NodeId last_writer = ExecutionGraph::kInvalidNodeId;
+  absl::InlinedVector<ExecutionGraph::NodeId, 4> active_readers;
+};
+
+struct IntervalEntry {
+  int64_t end = 0;
+  AccessState state;
+};
+
+// Tracks per-allocation read/write history using an inline fast path for
+// single-slice allocations and a B-tree map of disjoint half-open byte
+// intervals [start, end) (plus a map for zero-sized slices) when an allocation
+// has multiple slices. Handles both exact-slice reuse and arbitrary partial
+// overlaps in O(1) (single slice) or O(log S) (multi-slice) time.
+struct AllocationTracker {
+  bool has_single = false;
+  bool use_map = false;
+  int64_t single_start = 0;
+  int64_t single_end = 0;
+  AccessState single_state;
+
+  absl::btree_map<int64_t, IntervalEntry> intervals;
+  absl::btree_map<int64_t, AccessState> zero_slices;
+
+  void PromoteToMap() {
+    if (use_map) {
+      return;
+    }
+    use_map = true;
+    if (has_single) {
+      intervals.emplace(single_start,
+                        IntervalEntry{single_end, std::move(single_state)});
+      has_single = false;
+    }
+  }
+
+  void QueryConflicts(
+      int64_t offset, int64_t size, bool is_write,
+      ExecutionGraph::NodeId current_node,
+      absl::InlinedVector<ExecutionGraph::NodeEdge, 16>& out_edges) const {
+    auto add_state_conflicts = [&](const AccessState& st) {
+      if (is_write) {
+        if (!st.active_readers.empty()) {
+          for (ExecutionGraph::NodeId r : st.active_readers) {
+            if (r != current_node) {
+              out_edges.push_back(ExecutionGraph::NodeEdge{kExecution, r});
+            }
+          }
+        } else if (st.last_writer != ExecutionGraph::kInvalidNodeId &&
+                   st.last_writer != current_node) {
+          out_edges.push_back(
+              ExecutionGraph::NodeEdge{kExecution, st.last_writer});
+        }
+      } else {
+        if (st.last_writer != ExecutionGraph::kInvalidNodeId &&
+            st.last_writer != current_node) {
+          out_edges.push_back(
+              ExecutionGraph::NodeEdge{kExecution, st.last_writer});
+        }
+      }
+    };
+
+    if (!use_map) {
+      if (!has_single) {
+        return;
+      }
+      const bool overlaps =
+          (size == 0) ? (single_start < offset && offset < single_end)
+                      : (offset < single_end && offset + size > single_start);
+      if (overlaps) {
+        add_state_conflicts(single_state);
+      }
+      return;
+    }
+
+    if (size == 0) {
+      if (auto zit = zero_slices.find(offset); zit != zero_slices.end()) {
+        add_state_conflicts(zit->second);
+      }
+      auto it = intervals.lower_bound(offset);
+      if (it != intervals.begin()) {
+        --it;
+        if (it->first < offset && offset < it->second.end) {
+          add_state_conflicts(it->second.state);
+        }
+      }
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    while (it != intervals.end() && it->first < end) {
+      add_state_conflicts(it->second.state);
+      ++it;
+    }
+
+    if (!zero_slices.empty()) {
+      for (auto zit = zero_slices.upper_bound(start);
+           zit != zero_slices.end() && zit->first < end; ++zit) {
+        add_state_conflicts(zit->second);
+      }
+    }
+  }
+
+  void RecordRead(int64_t offset, int64_t size, ExecutionGraph::NodeId node) {
+    auto append_reader = [node](AccessState& st) {
+      if (st.active_readers.empty() || st.active_readers.back() != node) {
+        st.active_readers.push_back(node);
+      }
+    };
+
+    if (!use_map) {
+      if (size > 0) {
+        const int64_t end = offset + size;
+        if (!has_single) {
+          has_single = true;
+          single_start = offset;
+          single_end = end;
+          single_state.last_writer = ExecutionGraph::kInvalidNodeId;
+          single_state.active_readers.clear();
+          single_state.active_readers.push_back(node);
+          return;
+        }
+        if (single_start == offset && single_end == end) {
+          append_reader(single_state);
+          return;
+        }
+      }
+      PromoteToMap();
+    }
+
+    if (size == 0) {
+      append_reader(zero_slices[offset]);
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.end() && it->first == start && it->second.end == end) {
+      append_reader(it->second.state);
+      return;
+    }
+
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    int64_t cursor = start;
+    while (it != intervals.end() && it->first < end) {
+      const int64_t seg_start = it->first;
+      const int64_t seg_end = it->second.end;
+      if (seg_start > cursor) {
+        AccessState gap_state;
+        gap_state.active_readers.push_back(node);
+        it = intervals.emplace_hint(
+            it, cursor,
+            IntervalEntry{std::min(seg_start, end), std::move(gap_state)});
+        ++it;
+      }
+      const int64_t overlap_start = std::max(seg_start, start);
+      const int64_t overlap_end = std::min(seg_end, end);
+      if (seg_start == overlap_start && seg_end == overlap_end) {
+        append_reader(it->second.state);
+        cursor = overlap_end;
+        ++it;
+      } else {
+        AccessState orig_state = std::move(it->second.state);
+        auto next_it = intervals.erase(it);
+        if (seg_start < overlap_start) {
+          next_it = intervals.emplace_hint(
+              next_it, seg_start, IntervalEntry{overlap_start, orig_state});
+          ++next_it;
+        }
+        AccessState mid_state = orig_state;
+        append_reader(mid_state);
+        next_it = intervals.emplace_hint(
+            next_it, overlap_start,
+            IntervalEntry{overlap_end, std::move(mid_state)});
+        ++next_it;
+        if (overlap_end < seg_end) {
+          next_it = intervals.emplace_hint(
+              next_it, overlap_end,
+              IntervalEntry{seg_end, std::move(orig_state)});
+          ++next_it;
+        }
+        cursor = overlap_end;
+        it = next_it;
+      }
+    }
+    if (cursor < end) {
+      AccessState gap_state;
+      gap_state.active_readers.push_back(node);
+      intervals.emplace_hint(it, cursor,
+                             IntervalEntry{end, std::move(gap_state)});
+    }
+  }
+
+  void RecordWrite(int64_t offset, int64_t size, ExecutionGraph::NodeId node) {
+    if (!use_map) {
+      if (size > 0) {
+        const int64_t end = offset + size;
+        if (!has_single) {
+          has_single = true;
+          single_start = offset;
+          single_end = end;
+          single_state.last_writer = node;
+          single_state.active_readers.clear();
+          return;
+        }
+        if (single_start == offset && single_end == end) {
+          single_state.last_writer = node;
+          single_state.active_readers.clear();
+          return;
+        }
+      }
+      PromoteToMap();
+    }
+
+    if (size == 0) {
+      AccessState& st = zero_slices[offset];
+      st.last_writer = node;
+      st.active_readers.clear();
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    if (!zero_slices.empty()) {
+      auto zit = zero_slices.upper_bound(start);
+      while (zit != zero_slices.end() && zit->first < end) {
+        zit = zero_slices.erase(zit);
+      }
+    }
+
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.end() && it->first == start && it->second.end == end) {
+      it->second.state.last_writer = node;
+      it->second.state.active_readers.clear();
+      return;
+    }
+
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    std::optional<std::pair<int64_t, IntervalEntry>> left_piece;
+    std::optional<std::pair<int64_t, IntervalEntry>> right_piece;
+    while (it != intervals.end() && it->first < end) {
+      const int64_t seg_start = it->first;
+      const int64_t seg_end = it->second.end;
+      if (seg_start < start) {
+        left_piece.emplace(seg_start, IntervalEntry{start, it->second.state});
+      }
+      if (seg_end > end) {
+        right_piece.emplace(
+            end, IntervalEntry{seg_end, std::move(it->second.state)});
+      }
+      it = intervals.erase(it);
+    }
+    if (left_piece.has_value()) {
+      it = intervals.emplace_hint(it, left_piece->first,
+                                  std::move(left_piece->second));
+      ++it;
+    }
+    AccessState write_state;
+    write_state.last_writer = node;
+    it = intervals.emplace_hint(it, start,
+                                IntervalEntry{end, std::move(write_state)});
+    ++it;
+    if (right_piece.has_value()) {
+      intervals.emplace_hint(it, right_piece->first,
+                             std::move(right_piece->second));
+    }
+  }
+};
+
+}  // namespace
 
 ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
                                NodesEdges nodes_out_edges,
@@ -84,12 +374,12 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   }
 
   // Check if constructed execution DAG is sequential: every node depends on the
-  // completion of the previous node.
+  // completion of the previous node. Because `in_edges` is sorted ascending by
+  // id and all in-edges have id < i, only `in_edges.back()` can have id == i-1.
   for (NodeId i = 1; i < nodes_defs_.size() && is_sequential_; ++i) {
-    is_sequential_ &=
-        absl::c_any_of(nodes_defs_[i].in_edges, [i](const NodeEdge& edge) {
-          return edge.id == i - 1 && edge.kind == kExecution;
-        });
+    const absl::Span<const NodeEdge> in_edges = nodes_defs_[i].in_edges;
+    is_sequential_ &= !in_edges.empty() && in_edges.back().id == i - 1 &&
+                      in_edges.back().kind == kExecution;
   }
 
   VLOG(2) << absl::StreamFormat(
@@ -112,36 +402,134 @@ absl::StatusOr<ExecutionGraph> ExecutionGraph::Create(
 
   std::vector<NodeDefBuilder> builders(operations.size());
 
-  std::vector<BufferUse::ReadWriteSet> buffer_rwsets(operations.size());
-  std::vector<ResourceUse::ReadWriteSet> resource_rwsets(operations.size());
-
-  // TODO(ezhulenev): This is very inefficient O(N^2) complexity algorithm
-  // that will create a lot of redundant edges. We can do much better by
-  // stopping traversal once we prove that we already have dependencies on the
-  // most recent updates that touch the whole buffer slice.
+  // Forward pass tracking last_writer and active_readers per allocation slice
+  // (handling arbitrary partial overlaps via disjoint byte intervals) and per
+  // Resource*, avoiding the O(T^2) pairwise conflict scan.
+  absl::flat_hash_map<int64_t, AllocationTracker> buffer_trackers;
+  absl::flat_hash_map<const Resource*, AccessState> resource_trackers;
+  resource_trackers.reserve(operations.size());
+  absl::InlinedVector<NodeEdge, 16> candidate_in_edges;
 
   for (NodeId i = 0; i < operations.size(); ++i) {
     VLOG(2) << "Processing operation " << i << " " << operations[i]->ToString();
     builders[i].id = i;
+    candidate_in_edges.clear();
 
     const Operation* op = operations[i];
-    buffer_rwsets[i].AddAll(op->BufferUses());
-    resource_rwsets[i].AddAll(op->ResourceUses());
+    absl::Span<const BufferUse> buffer_uses = op->BufferUses();
+    absl::Span<const ResourceUse> resource_uses = op->ResourceUses();
 
-    for (NodeId j = 0; j < i; ++j) {
-      if (buffer_rwsets[j].HasConflicts(buffer_rwsets[i])) {
-        // If we have buffer conflicts we must add an execution edge to
-        // guarantee that we don't have data races at run time.
-        builders[j].out_edges.push_back(NodeEdge{kExecution, i});
-        builders[i].in_edges.push_back(NodeEdge{kExecution, j});
+    // 1. Query conflicts against operations [0..i-1].
+    for (const BufferUse& use : buffer_uses) {
+      auto it = buffer_trackers.find(use.slice().index());
+      if (it == buffer_trackers.end()) {
+        continue;
+      }
+      it->second.QueryConflicts(use.slice().offset(), use.slice().size(),
+                                use.access() == BufferUse::MemoryAccess::kWrite,
+                                i, candidate_in_edges);
+    }
 
-      } else if (resource_rwsets[j].HasConflicts(resource_rwsets[i])) {
-        // If we have resource conflicts, we must check resources that are
-        // accessed by both nodes to find out what kind of edge we need to add.
-        auto kind = EdgeKind(resource_rwsets[j].Conflicts(resource_rwsets[i]));
-        builders[j].out_edges.push_back(NodeEdge{kind, i});
-        builders[i].in_edges.push_back(NodeEdge{kind, j});
-        VLOG(2) << "Added edge " << j << " -> " << i << " " << kind;
+    for (const ResourceUse& use : resource_uses) {
+      const Resource* resource = use.resource().get();
+      auto it = resource_trackers.find(resource);
+      if (it == resource_trackers.end()) {
+        continue;
+      }
+      const NodeEdge::Kind kind = NodeEdge::KindOf(resource->kind());
+      const AccessState& st = it->second;
+      if (use.access() == ResourceUse::kWrite) {
+        if (!st.active_readers.empty()) {
+          for (NodeId r : st.active_readers) {
+            if (r != i) {
+              candidate_in_edges.push_back(NodeEdge{kind, r});
+            }
+          }
+        } else if (st.last_writer != kInvalidNodeId && st.last_writer != i) {
+          candidate_in_edges.push_back(NodeEdge{kind, st.last_writer});
+        }
+      } else {
+        if (st.last_writer != kInvalidNodeId && st.last_writer != i) {
+          candidate_in_edges.push_back(NodeEdge{kind, st.last_writer});
+        }
+      }
+    }
+
+    // 2. Sort and deduplicate candidate in-edges, keeping the stronger
+    // EdgeKind (kExecution > kScheduling) when both exist for the same node.
+    if (candidate_in_edges.size() == 1) {
+      const NodeEdge edge = candidate_in_edges[0];
+      builders[i].in_edges.push_back(edge);
+      builders[edge.id].out_edges.push_back(NodeEdge{edge.kind, i});
+      VLOG(2) << "Added edge " << edge.id << " -> " << i << " " << edge.kind;
+    } else if (candidate_in_edges.size() == 2) {
+      NodeEdge a = candidate_in_edges[0];
+      NodeEdge b = candidate_in_edges[1];
+      if (a.id == b.id) {
+        const NodeEdge stronger = (a.kind >= b.kind) ? a : b;
+        builders[i].in_edges.push_back(stronger);
+        builders[stronger.id].out_edges.push_back(NodeEdge{stronger.kind, i});
+        VLOG(2) << "Added edge " << stronger.id << " -> " << i << " "
+                << stronger.kind;
+      } else {
+        if (b.id < a.id) {
+          std::swap(a, b);
+        }
+        builders[i].in_edges.push_back(a);
+        builders[a.id].out_edges.push_back(NodeEdge{a.kind, i});
+        VLOG(2) << "Added edge " << a.id << " -> " << i << " " << a.kind;
+        builders[i].in_edges.push_back(b);
+        builders[b.id].out_edges.push_back(NodeEdge{b.kind, i});
+        VLOG(2) << "Added edge " << b.id << " -> " << i << " " << b.kind;
+      }
+    } else if (!candidate_in_edges.empty()) {
+      absl::c_sort(candidate_in_edges,
+                   [](const NodeEdge& a, const NodeEdge& b) {
+                     if (a.id != b.id) {
+                       return a.id < b.id;
+                     }
+                     return a.kind > b.kind;
+                   });
+      NodeId last_id = kInvalidNodeId;
+      for (const NodeEdge& edge : candidate_in_edges) {
+        if (edge.id == last_id) {
+          continue;
+        }
+        last_id = edge.id;
+        builders[i].in_edges.push_back(edge);
+        builders[edge.id].out_edges.push_back(NodeEdge{edge.kind, i});
+        VLOG(2) << "Added edge " << edge.id << " -> " << i << " " << edge.kind;
+      }
+    }
+
+    // 3. Update trackers: record reads first, then writes (so writes supersede
+    // reads when the same operation both reads and writes a slice/resource).
+    for (const BufferUse& use : buffer_uses) {
+      if (use.access() == BufferUse::MemoryAccess::kRead) {
+        buffer_trackers[use.slice().index()].RecordRead(
+            use.slice().offset(), use.slice().size(), i);
+      }
+    }
+    for (const BufferUse& use : buffer_uses) {
+      if (use.access() == BufferUse::MemoryAccess::kWrite) {
+        buffer_trackers[use.slice().index()].RecordWrite(
+            use.slice().offset(), use.slice().size(), i);
+      }
+    }
+
+    for (const ResourceUse& use : resource_uses) {
+      if (use.access() == ResourceUse::kRead) {
+        AccessState& st = resource_trackers[use.resource().get()];
+        if (st.active_readers.empty() || st.active_readers.back() != i) {
+          st.active_readers.push_back(i);
+        }
+      }
+    }
+    for (const ResourceUse& use : resource_uses) {
+      if (use.access() == ResourceUse::kWrite) {
+        AccessState& st = resource_trackers[use.resource().get()];
+        st.last_writer = i;
+        st.active_readers.clear();
       }
     }
   }
@@ -305,101 +693,198 @@ std::string ExecutionGraph::ToString() const {
   return out;
 }
 
-namespace {
-
-// A state of a DFS traversal for transitive reduction.
-class TransitiveReductionDfsState {
- public:
-  void PushToStack(ExecutionGraph::NodeEdge edge) {
-    if (!visited_[edge.id]) {
-      stack_.push_back(edge);
-      visited_[edge.id] = true;
-    }
-  }
-
-  void PushToStack(absl::Span<const ExecutionGraph::NodeEdge> edges) {
-    for (const ExecutionGraph::NodeEdge& edge : edges) {
-      PushToStack(edge);
-    }
-  }
-
-  ExecutionGraph::NodeEdge PopFromStack() {
-    ExecutionGraph::NodeEdge edge = stack_.back();
-    stack_.pop_back();
-    return edge;
-  }
-
-  bool Empty() const { return stack_.empty(); }
-
-  void Visited(ExecutionGraph::NodeId id) { visited_[id] = true; }
-  size_t NumVisited() const { return absl::c_count(visited_, true); }
-
-  void Clear(size_t num_nodes) {
-    stack_.clear();
-    visited_.assign(num_nodes, false);
-  }
-
- private:
-  std::vector<ExecutionGraph::NodeEdge> stack_;
-  std::vector<bool> visited_;
-};
-
-}  // namespace
-
 int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
     absl::Span<NodeDefBuilder> builders) {
-  int64_t num_erased_edges = 0;
+  const size_t num_nodes = builders.size();
+  if (num_nodes <= 1) {
+    return 0;
+  }
 
-  // Keep workspace for DFS traversal between iterations.
-  TransitiveReductionDfsState state;
+  // Runs exact transitive reduction and computes exact reachability priorities
+  // using chunked fixed-width bitsets. Processes target nodes in chunks
+  // [c0, c1) of `kWords * 64` bits in ascending order, propagating strict
+  // reachability backwards from `c1 - 1` down to `0` in O(E * T / 64) word ops
+  // with O(T * kWords) memory.
+  //
+  // Semantics preserved identically to the two-pass DFS:
+  // - `exec_reach2(u)` = union of strict reachability sets R(v) over all
+  //   kExecution out-edges (u -> v).
+  // - `all_reach2(u)` = exec_reach2(u) union union of R(v) over all kScheduling
+  //   out-edges (u -> v).
+  // - A kExecution out-edge (u -> w) is redundant iff w in exec_reach2(u).
+  // - A kScheduling out-edge (u -> w) is redundant iff w in all_reach2(u).
+  // - `priority(u)` = |R(u)| = sum over chunks of popcount(R_chunk(u)).
+  auto run_chunked = [&]<size_t kWords>() -> int64_t {
+    static constexpr size_t kChunkBits = kWords * 64;
+    int64_t num_erased_edges = 0;
 
-  // For each node we do a DFS traversal and delete redundant edges that
-  // connect source node with the node reachable via DFS. We do traversal in
-  // reverse order as we end up traversing fewer edges this way.
-  for (int64_t i = builders.size() - 1; i >= 0; --i) {
-    NodeDefBuilder& source_node = builders[i];
+    using ChunkBits = std::array<uint64_t, kWords>;
+    std::vector<ChunkBits> reach(num_nodes);
 
-    // Clear DFS state from previous iteration.
-    state.Clear(builders.size());
+    // Because chunks [c0, c1) are processed in ascending order and a node's
+    // smallest out-edge (out_edges.front()) can never be transitively reduced
+    // (all edges go strictly forward), any node with out_edges.empty() or
+    // out_edges.front().id >= c1 has never been written in any earlier chunk
+    // and its `reach[u]` entry is guaranteed to still be all zeros.
+    for (size_t c0 = 0; c0 < num_nodes; c0 += kChunkBits) {
+      const size_t c1 = std::min(num_nodes, c0 + kChunkBits);
 
-    // We do two passes over out-edges, kExecution edges then kScheduling edges:
-    // 1) Every node reachable via a kExecution edge gets its direct edge
-    //    source_node->node removed (whether it's kExecution or kScheduling).
-    // 2) Every previously unvisited node reachable via a kScheduling edge gets
-    //    its direct kScheduling edge source_node->node removed.
-    for (NodeEdge::Kind pass_kind : {kExecution, kScheduling}) {
-      DCHECK(state.Empty()) << "Stack must be empty at the start of the DFS";
-      // Make a copy of out edges to avoid invalidating iterators.
-      for (NodeEdge out_edge : std::vector<NodeEdge>(source_node.out_edges)) {
-        if (out_edge.kind != pass_kind) {
+      for (int64_t u = static_cast<int64_t>(c1) - 1; u >= 0; --u) {
+        auto& out_edges = builders[u].out_edges;
+        if (out_edges.empty() ||
+            static_cast<size_t>(out_edges.front().id) >= c1) {
           continue;
         }
 
-        // Initialize state with nodes reachable via `out_edge`. We mark
-        // immediate out nodes as visited to correctly compute node priority
-        // below.
-        NodeDefBuilder& out_node = builders[out_edge.id];
-        state.Visited(out_edge.id);
-        state.PushToStack(out_node.out_edges);
+        // Fast path: a node with a single outgoing edge cannot have any
+        // redundant out-edge.
+        if (out_edges.size() == 1) {
+          const size_t v = static_cast<size_t>(out_edges[0].id);
+          ChunkBits bits = reach[v];
+          if (v >= c0) {
+            const size_t bit = v - c0;
+            bits[bit >> 6] |= (uint64_t{1} << (bit & 63));
+          }
+          reach[u] = bits;
+          int64_t pop = 0;
+          for (size_t w = 0; w < kWords; ++w) {
+            pop += std::popcount(bits[w]);
+          }
+          builders[u].priority += pop;
+          continue;
+        }
 
-        // Do a round of DFS traversal and delete redundant edges from the
-        // `source_node` to the nodes reachable via DFS.
-        while (!state.Empty()) {
-          NodeEdge node_edge = state.PopFromStack();
-          NodeDefBuilder& node = builders[node_edge.id];
-          num_erased_edges += EraseEdge(source_node, node, pass_kind);
+        bool has_sched = false;
+        for (const NodeEdge& edge : out_edges) {
+          if (static_cast<size_t>(edge.id) >= c1) {
+            break;
+          }
+          if (edge.kind == kScheduling) {
+            has_sched = true;
+            break;
+          }
+        }
 
-          // Keep following nodes reachable via `node` out edges.
-          state.PushToStack(node.out_edges);
+        ChunkBits exec_reach2{};
+        if (!has_sched) {
+          for (const NodeEdge& edge : out_edges) {
+            const size_t v = static_cast<size_t>(edge.id);
+            if (v >= c1) {
+              break;
+            }
+            const ChunkBits& rv = reach[v];
+            for (size_t w = 0; w < kWords; ++w) {
+              exec_reach2[w] |= rv[w];
+            }
+          }
+
+          ChunkBits all_reach = exec_reach2;
+          if (static_cast<size_t>(out_edges.back().id) >= c0) {
+            size_t write_idx = 0;
+            for (size_t idx = 0; idx < out_edges.size(); ++idx) {
+              const NodeEdge edge = out_edges[idx];
+              const size_t v = static_cast<size_t>(edge.id);
+              if (v >= c0 && v < c1) {
+                const size_t bit = v - c0;
+                const uint64_t mask = uint64_t{1} << (bit & 63);
+                if (exec_reach2[bit >> 6] & mask) {
+                  ++num_erased_edges;
+                  continue;
+                }
+                all_reach[bit >> 6] |= mask;
+              }
+              out_edges[write_idx++] = edge;
+            }
+            if (write_idx < out_edges.size()) {
+              out_edges.erase(out_edges.begin() + write_idx, out_edges.end());
+            }
+          }
+
+          reach[u] = all_reach;
+          int64_t pop = 0;
+          for (size_t w = 0; w < kWords; ++w) {
+            pop += std::popcount(all_reach[w]);
+          }
+          builders[u].priority += pop;
+        } else {
+          ChunkBits all_reach2{};
+          for (const NodeEdge& edge : out_edges) {
+            const size_t v = static_cast<size_t>(edge.id);
+            if (v >= c1) {
+              break;
+            }
+            const ChunkBits& rv = reach[v];
+            if (edge.kind == kExecution) {
+              for (size_t w = 0; w < kWords; ++w) {
+                exec_reach2[w] |= rv[w];
+              }
+            } else {
+              for (size_t w = 0; w < kWords; ++w) {
+                all_reach2[w] |= rv[w];
+              }
+            }
+          }
+          for (size_t w = 0; w < kWords; ++w) {
+            all_reach2[w] |= exec_reach2[w];
+          }
+
+          ChunkBits all_reach = all_reach2;
+          if (static_cast<size_t>(out_edges.back().id) >= c0) {
+            size_t write_idx = 0;
+            for (size_t idx = 0; idx < out_edges.size(); ++idx) {
+              const NodeEdge edge = out_edges[idx];
+              const size_t v = static_cast<size_t>(edge.id);
+              if (v >= c0 && v < c1) {
+                const size_t bit = v - c0;
+                const uint64_t mask = uint64_t{1} << (bit & 63);
+                const ChunkBits& prune_mask =
+                    (edge.kind == kExecution) ? exec_reach2 : all_reach2;
+                if (prune_mask[bit >> 6] & mask) {
+                  ++num_erased_edges;
+                  continue;
+                }
+                all_reach[bit >> 6] |= mask;
+              }
+              out_edges[write_idx++] = edge;
+            }
+            if (write_idx < out_edges.size()) {
+              out_edges.erase(out_edges.begin() + write_idx, out_edges.end());
+            }
+          }
+
+          reach[u] = all_reach;
+          int64_t pop = 0;
+          for (size_t w = 0; w < kWords; ++w) {
+            pop += std::popcount(all_reach[w]);
+          }
+          builders[u].priority += pop;
         }
       }
     }
 
-    // Set node priority to the number of visited nodes in the DFS traversal.
-    source_node.priority = state.NumVisited();
-  }
+    // Rebuild `in_edges` in ascending NodeId order in O(V + E) if any edges
+    // were removed.
+    if (num_erased_edges > 0) {
+      for (NodeDefBuilder& b : builders) {
+        b.in_edges.clear();
+      }
+      for (NodeId u = 0; u < static_cast<NodeId>(num_nodes); ++u) {
+        for (const NodeEdge& edge : builders[u].out_edges) {
+          builders[edge.id].in_edges.push_back(NodeEdge{edge.kind, u});
+        }
+      }
+    }
 
-  return num_erased_edges;
+    return num_erased_edges;
+  };
+
+  if (num_nodes <= 64) {
+    return run_chunked.operator()<1>();
+  }
+  if (num_nodes <= 256) {
+    return run_chunked.operator()<4>();
+  }
+  return run_chunked.operator()<16>();
 }
 
 // Execution graph renderer registration logic

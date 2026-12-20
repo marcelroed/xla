@@ -86,6 +86,26 @@ xla_cc_binary(
 )
 
 xla_cc_binary(
+    name = "hlo-preprocess",
+    testonly = True,
+    srcs = ["hlo_preprocess_main.cc"],
+    deps = [
+        ":hlo_module_loader",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms:hlo_preprocess_passes",
+        "//xla/hlo/transforms/simplifiers:hlo_dce",
+        "//xla/service:hlo_proto_cc",
+        "//xla/service:hlo_verifier",
+        "//xla/tsl/platform:env",
+        "//xla/tsl/util:command_line_flags",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@tsl//tsl/platform:platform_port",
+    ],
+)
+
+xla_cc_binary(
     name = "hlo-opt",
     testonly = True,
     linkopts = ["-Wl,-rpath,$$ORIGIN/../lit_lib"],

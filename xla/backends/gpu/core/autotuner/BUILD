@@ -965,6 +965,7 @@ cc_library(
         ":gpu_default_backend_policy",
         "//xla:shape_util",
         "//xla:status_macros",
+        "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/hlo/analysis/cost_model:combined_gpu_performance_model",
         "//xla/backends/gpu/hlo/analysis/cost_model:fusion_analysis_cache",

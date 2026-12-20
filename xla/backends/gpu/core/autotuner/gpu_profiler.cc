@@ -20,10 +20,12 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -79,6 +81,89 @@ namespace xla {
 namespace gpu {
 
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
+
+// Wraps a synchronous `DeviceAddressAllocator` (such as
+// `StreamExecutorAddressAllocator`) during priming launches so that
+// `GpuExecutable::ExecuteThunks` does not force a per-launch host sync and
+// temp/output `Deallocate()` calls do not trigger synchronous `cuMemFree`
+// barriers between priming launches and the timed launch. All deferred frees
+// are released after the timed launch completes (or on destruction).
+class DeferredDeallocationAllocator : public se::DeviceAddressAllocator {
+ public:
+  using se::DeviceAddressAllocator::Allocate;
+
+  DeferredDeallocationAllocator(se::DeviceAddressAllocator* base,
+                                se::Stream* stream)
+      : se::DeviceAddressAllocator(base->platform()),
+        base_(base),
+        stream_(stream) {}
+
+  ~DeferredDeallocationAllocator() override {
+    absl::Status status = ReleaseDeferredFrees();
+    if (!status.ok()) {
+      LOG(ERROR) << "Failed to release deferred priming buffers: " << status;
+    }
+  }
+
+  absl::StatusOr<se::ScopedDeviceAddress<uint8_t>> Allocate(
+      int device_ordinal, uint64_t size, bool retry_on_failure,
+      int64_t memory_space) override {
+    ABSL_ASSIGN_OR_RETURN(
+        se::ScopedDeviceAddress<uint8_t> mem,
+        base_->Allocate(device_ordinal, size, /*retry_on_failure=*/false,
+                        memory_space));
+    if (mem.is_null()) {
+      return se::ScopedDeviceAddress<uint8_t>();
+    }
+    return se::ScopedDeviceAddress<uint8_t>(mem.Release(), device_ordinal,
+                                            this);
+  }
+
+  absl::Status Deallocate(int device_ordinal,
+                          se::DeviceAddressBase mem) override {
+    if (!mem.is_null()) {
+      deferred_frees_.emplace_back(device_ordinal, mem);
+    }
+    return absl::OkStatus();
+  }
+
+  bool AllowsAsynchronousDeallocation() const override { return true; }
+
+  absl::StatusOr<se::Stream*> GetStream(int device_ordinal) override {
+    return base_->GetStream(device_ordinal);
+  }
+
+  bool HasDeferredFrees() const { return !deferred_frees_.empty(); }
+
+  absl::Status ReleaseDeferredFrees() {
+    if (deferred_frees_.empty()) {
+      return absl::OkStatus();
+    }
+    absl::Status sync_status = stream_->BlockHostUntilDone();
+    absl::Status free_status = absl::OkStatus();
+    for (const auto& [device_ordinal, mem] : deferred_frees_) {
+      absl::Status s = base_->Deallocate(device_ordinal, mem);
+      if (free_status.ok() && !s.ok()) {
+        free_status = s;
+      }
+    }
+    deferred_frees_.clear();
+    return sync_status.ok() ? free_status : sync_status;
+  }
+
+ private:
+  se::DeviceAddressAllocator* base_;
+  se::Stream* stream_;
+  std::vector<std::pair<int, se::DeviceAddressBase>> deferred_frees_;
+};
 
 // Minimum size of the buffer used to flush the caches, in case the device does
 // not report its L2 cache size.
@@ -504,8 +589,8 @@ absl::StatusOr<ProfileResult> GpuProfiler::Profile(
   const RedzoneBuffers& rz_buffers = gpu_buffers.redzone_buffers;
 
   ProfileResult result;
-  if (auto* gpu_executable = dynamic_cast<const GpuExecutable*>(executable);
-      gpu_executable != nullptr) {
+  const auto* gpu_executable = dynamic_cast<const GpuExecutable*>(executable);
+  if (gpu_executable != nullptr) {
     result.scratch_bytes = GetScratchBytes(*gpu_executable);
   }
   {
@@ -547,39 +632,125 @@ absl::StatusOr<ProfileResult> GpuProfiler::Profile(
   // jitter and first-run post-host-sync transients do not flip selection among
   // close tiles, while stopping after `run == 0` when `ShouldStopAfterFirstRun`
   // determines extra passes cannot plausibly change the winner.
-  int num_timed_runs = std::max(1, options_.num_timed_runs);
+  //
+  // Under fast autotuning on real GPU executables with cache flushing disabled,
+  // `warmup_run_executed` is false to avoid 75ms DelayKernel timeouts. To avoid
+  // cold-queue host launch jitter between the start CUDA event and kernel
+  // dispatch, prime the stream with un-timed async launch(es) directly ahead of
+  // each timed launch and take the hardware minimum over 2 timed runs (1 run
+  // for kernels >= 500 us where a single priming launch already hides host
+  // launch latency completely).
+  const bool fast_gpu_timing =
+      FastAutotuneEnabled() && gpu_executable != nullptr;
+  const bool fast_gpu_min_timing =
+      fast_gpu_timing && !options_.flush_caches && options_.num_timed_runs <= 1;
+  int num_timed_runs =
+      fast_gpu_min_timing ? 2 : std::max(1, options_.num_timed_runs);
   absl::Duration total_duration = absl::ZeroDuration();
+  absl::Duration min_duration = absl::InfiniteDuration();
+  int64_t prev_duration_ns = 0;
   ExecutionProfile profile;
   for (int run = 0; run < num_timed_runs; ++run) {
     ABSL_RETURN_IF_ERROR(FlushCaches());
+    // Declare `deferred_prime_allocator` before `prime_outputs` so that on any
+    // early return `prime_outputs` destructs first (deferring frees) and
+    // `deferred_prime_allocator` then syncs and frees them.
+    std::optional<DeferredDeallocationAllocator> deferred_prime_allocator;
+    std::vector<ExecutionOutput> prime_outputs;
+    if (fast_gpu_timing && !options_.flush_caches) {
+      se::DeviceAddressAllocator* prime_allocator = allocator_;
+      if (!allocator_->AllowsAsynchronousDeallocation()) {
+        deferred_prime_allocator.emplace(allocator_, stream_);
+        prime_allocator = &deferred_prime_allocator.value();
+      }
+      int num_prime_runs = 2;
+      if (run > 0 && prev_duration_ns > 0 && prev_duration_ns < 20'000) {
+        num_prime_runs = 4;
+      }
+      prime_outputs.reserve(num_prime_runs);
+      for (int p = 0; p < num_prime_runs; ++p) {
+        std::vector<ExecutionInput> prime_inputs =
+            CreateExecutionInputsFromBuffers(rz_buffers.input_buffers(),
+                                             rz_buffers.input_shapes());
+        absl::StatusOr<ExecutionOutput> prime_output =
+            Execute(executable, std::move(prime_inputs),
+                    /*profile=*/nullptr, prime_allocator);
+        if (!prime_output.ok()) {
+          if (absl::IsResourceExhausted(prime_output.status())) {
+            VLOG(2) << "Stopping fast-autotune priming runs due to OOM: "
+                    << prime_output.status();
+            break;
+          }
+          return prime_output.status();
+        }
+        prime_outputs.push_back(*std::move(prime_output));
+      }
+    }
     profile.Clear();
-    profile.set_warmup_run_executed(true);
+    // Warm-up already executed and synchronized above; disable the GPU delay
+    // kernel under fast autotuning to eliminate 75ms delay-kernel timeouts
+    // while retaining hardware CUDA event timing.
+    profile.set_warmup_run_executed(!FastAutotuneEnabled());
     std::vector<ExecutionInput> execution_inputs =
         CreateExecutionInputsFromBuffers(rz_buffers.input_buffers(),
                                          rz_buffers.input_shapes());
 
-    ABSL_ASSIGN_OR_RETURN(
-        ExecutionOutput execution_output,
-        Execute(executable, std::move(execution_inputs), &profile, allocator_));
+    absl::StatusOr<ExecutionOutput> execution_output_or =
+        Execute(executable, std::move(execution_inputs), &profile, allocator_);
+    const bool had_priming_buffers =
+        !prime_outputs.empty() ||
+        (deferred_prime_allocator.has_value() &&
+         deferred_prime_allocator->HasDeferredFrees());
+    prime_outputs.clear();
+    if (deferred_prime_allocator.has_value()) {
+      ABSL_RETURN_IF_ERROR(deferred_prime_allocator->ReleaseDeferredFrees());
+    }
+    if (!execution_output_or.ok() &&
+        absl::IsResourceExhausted(execution_output_or.status()) &&
+        had_priming_buffers) {
+      VLOG(2) << "Retrying timed autotune execution without held priming "
+                 "buffers after OOM: "
+              << execution_output_or.status();
+      profile.Clear();
+      profile.set_warmup_run_executed(!FastAutotuneEnabled());
+      std::vector<ExecutionInput> retry_inputs =
+          CreateExecutionInputsFromBuffers(rz_buffers.input_buffers(),
+                                           rz_buffers.input_shapes());
+      execution_output_or =
+          Execute(executable, std::move(retry_inputs), &profile, allocator_);
+    }
+    ABSL_ASSIGN_OR_RETURN(ExecutionOutput execution_output,
+                          std::move(execution_output_or));
 
     const int64_t duration_ns = profile.compute_time_ns();
+    prev_duration_ns = duration_ns;
     total_duration += absl::Nanoseconds(duration_ns);
-    // Evaluated after `FlushCaches()` so allocation failures on `run == 0`
-    // are reflected.
-    const bool l2_flush_active =
-        cache_flush_bytes_ > 0 && !cache_flush_alloc_failed_;
-    if (run == 0 && options_.adaptive_early_stopping &&
-        ShouldStopAfterFirstRun(
-            duration_ns,
-            gpu_buffers.best_duration_ns.load(std::memory_order_relaxed),
-            num_timed_runs, l2_flush_active)) {
-      num_timed_runs = 1;
+    min_duration = std::min(min_duration, absl::Nanoseconds(duration_ns));
+
+    if (fast_gpu_min_timing) {
+      if (run == 0 &&
+          (duration_ns <= 0 || duration_ns >= kMaxMultiRunDurationNs)) {
+        num_timed_runs = 1;
+      }
+    } else {
+      // Evaluated after `FlushCaches()` so allocation failures on `run == 0`
+      // are reflected.
+      const bool l2_flush_active =
+          cache_flush_bytes_ > 0 && !cache_flush_alloc_failed_;
+      if (run == 0 && options_.adaptive_early_stopping &&
+          ShouldStopAfterFirstRun(
+              duration_ns,
+              gpu_buffers.best_duration_ns.load(std::memory_order_relaxed),
+              num_timed_runs, l2_flush_active)) {
+        num_timed_runs = 1;
+      }
     }
     if (run == num_timed_runs - 1) {
       result.output_buffer = execution_output.Commit().ConsumeResult();
     }
   }
-  result.duration = total_duration / num_timed_runs;
+  result.duration =
+      fast_gpu_min_timing ? min_duration : (total_duration / num_timed_runs);
   return result;
 }
 

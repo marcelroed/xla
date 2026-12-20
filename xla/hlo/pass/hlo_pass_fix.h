@@ -82,14 +82,27 @@ class HloPassFix : public Pass {
 
     absl::flat_hash_set<size_t> hashes;
     while (!run_state->changed_last_iteration.empty()) {
-      if (module->config().debug_options().xla_hlo_pass_fix_detect_cycles()) {
+      const DebugOptions& debug_options = module->config().debug_options();
+      const bool detect_cycles_flag =
+          debug_options.xla_hlo_pass_fix_detect_cycles();
+      if (detect_cycles_flag || run_state->iteration >= 6) {
         size_t hash = absl::HashOf(*module);
         VLOG(3) << "Module hash for " << Pass::name() << " at iteration "
                 << run_state->iteration << ": " << hash;
         if (hashes.contains(hash)) {
-          LOG(WARNING) << "Cycle detected when running " << Pass::name()
-                       << " on iteration " << run_state->iteration
-                       << "; hash: " << hash;
+          if (detect_cycles_flag) {
+            LOG(WARNING) << "Cycle detected when running " << Pass::name()
+                         << " on iteration " << run_state->iteration
+                         << "; hash: " << hash;
+          } else {
+            VLOG(1) << "Cycle detected when running " << Pass::name()
+                    << " on iteration " << run_state->iteration
+                    << "; hash: " << hash << ". Exiting fixed point loop.";
+          }
+          if (!debug_options
+                   .xla_unsupported_crash_on_hlo_pass_fix_max_iterations()) {
+            break;
+          }
         } else {
           hashes.insert(hash);
         }

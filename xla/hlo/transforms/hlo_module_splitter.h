@@ -29,12 +29,36 @@ namespace xla {
 
 class HloInstruction;
 
+// Replaces inline copies of repeated kCall bodies in parent computations with
+// the existing kCall outputs (e.g., unrolled forward recomputation inside
+// higher-order VJP that duplicates earlier repeated layer kCalls).
+absl::StatusOr<bool> DeduplicateInlineCallBodies(HloModule* module);
+
+// Collapses pure kCalls whose entire output is already produced and returned
+// by another kCall in the same parent computation with matching operands
+// (e.g., a dx-only layer backward call subsumed by a full layer backward call).
+absl::StatusOr<bool> EliminateSubsumedCalls(HloModule* module);
+
+// Identifies repeated kCall pairs (call_A, call_B) that share inputs across a
+// module (e.g., forward and backward layer calls), structurally matches shared
+// pure subgraphs between their callees, hoists the shared cut frontier out of
+// call_B's callee as extra tuple outputs of call_A's callee, and wires
+// GTE(call_A) -> call_B at each paired call site.
+absl::StatusOr<bool> HoistSharedCallSubgraphs(HloModule* module);
+
 // A pass that identifies non-inlineable computations, extracts them into
 // separate modules, and replaces calls in the main module with kCustomCall
 // instructions.
 class HloModuleSplitter : public HloModulePass {
  public:
-  HloModuleSplitter() = default;
+  explicit HloModuleSplitter(int min_call_count = 1,
+                             int min_instruction_count = 0,
+                             bool skip_collectives = false,
+                             bool constrain_layouts = false)
+      : min_call_count_(min_call_count),
+        min_instruction_count_(min_instruction_count),
+        skip_collectives_(skip_collectives),
+        constrain_layouts_(constrain_layouts) {}
   ~HloModuleSplitter() override = default;
 
   absl::string_view name() const override { return "hlo-module-splitter"; }
@@ -51,6 +75,10 @@ class HloModuleSplitter : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  int min_call_count_ = 1;
+  int min_instruction_count_ = 0;
+  bool skip_collectives_ = false;
+  bool constrain_layouts_ = false;
   std::vector<std::unique_ptr<HloModule>> submodules_;
 };
 

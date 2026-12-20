@@ -44,6 +44,17 @@ namespace xla {
 // tuned.
 class ConfigAssigner {
  public:
+  struct SimilarityInfo {
+    // Tier A: exact-shape/exact-semantics key (ignoring scalar constant
+    // values). Siblings with identical `exact_key` reuse the exact winning
+    // config.
+    std::string exact_key;
+    // Tier B: tile-regime bucket key. Siblings in the same bucket share the
+    // winning backend preference / Triton tile regime without copying
+    // shape-specific GemmKeys across different shapes.
+    std::string bucket_key;
+  };
+
   // TODO(b/519057668): Consolidate cache fallback options for better
   // readability.
   struct Options {
@@ -74,6 +85,11 @@ class ConfigAssigner {
     // autotuning picks the config.
     std::function<std::optional<autotuner::Backend>(const HloInstruction&)>
         default_backend_fn;
+    // Optional callback returning Tier A (`exact_key`) and Tier B
+    // (`bucket_key`) keys for cross-kernel autotuning config sharing. Returns
+    // std::nullopt if the instruction should not participate in sharing.
+    std::function<std::optional<SimilarityInfo>(const HloInstruction&)>
+        similarity_key_fn;
 
     std::string ToString() const;
   };
@@ -173,6 +189,12 @@ class ConfigAssigner {
   // Inserts the given config into the cache for the given HLO instruction.
   // No-op if there is no cache.
   absl::Status Insert(const HloInstruction* instr, const Config& config);
+
+  // Prepares candidate configs for a Tier B sibling from the bucket
+  // representative's winning config. Must be called on the main thread because
+  // some backends' GetSupportedConfigs are not thread-safe.
+  std::vector<Config> PrepareTierBCandidates(const HloInstruction* instr,
+                                             const Config& bucket_winner) const;
 
   // Dumps HLO before and after applying the config.
   absl::Status DumpHlo(const HloInstruction& instr, const Config& config);

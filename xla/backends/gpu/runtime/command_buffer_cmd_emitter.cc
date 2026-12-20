@@ -20,6 +20,9 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -167,6 +170,7 @@ std::vector<ThunkWithRegionId> FlattenThunks(
   }
 
   std::vector<ThunkWithRegionId> thunks;
+  thunks.reserve(sequence.size());
   FlattenThunksImpl(sequence, locality_async_ids, inherited_region_id, thunks);
   return thunks;
 }
@@ -348,6 +352,293 @@ static absl::Status AppendCommands(ConversionContext& ctx,
 
 namespace {
 
+// Tracks per-allocation read/write history for ConcurrentRegionScheduler using
+// an inline fast path for single-slice allocations and disjoint half-open byte
+// intervals [start, end) (plus zero-sized slices) otherwise. Avoids the O(T^2)
+// pairwise BufferUse::ReadWriteSet::HasConflicts scan while preserving exact
+// conflict dependencies in ascending successor index order.
+struct SliceAccessState {
+  static constexpr size_t kInvalidIndex = std::numeric_limits<size_t>::max();
+  size_t last_writer = kInvalidIndex;
+  std::vector<size_t> active_readers;
+};
+
+struct SliceIntervalEntry {
+  int64_t end = 0;
+  SliceAccessState state;
+};
+
+struct SliceAllocationTracker {
+  bool has_single = false;
+  bool use_map = false;
+  int64_t single_start = 0;
+  int64_t single_end = 0;
+  SliceAccessState single_state;
+
+  std::map<int64_t, SliceIntervalEntry> intervals;
+  std::map<int64_t, SliceAccessState> zero_slices;
+
+  void PromoteToMap() {
+    if (use_map) {
+      return;
+    }
+    use_map = true;
+    if (has_single) {
+      intervals.emplace(
+          single_start,
+          SliceIntervalEntry{single_end, std::move(single_state)});
+      has_single = false;
+    }
+  }
+
+  void QueryConflicts(int64_t offset, int64_t size, bool is_write,
+                      size_t current_idx,
+                      std::vector<size_t>& out_preds) const {
+    auto add_state_conflicts = [&](const SliceAccessState& st) {
+      if (is_write) {
+        if (!st.active_readers.empty()) {
+          for (size_t r : st.active_readers) {
+            if (r != current_idx) {
+              out_preds.push_back(r);
+            }
+          }
+        } else if (st.last_writer != SliceAccessState::kInvalidIndex &&
+                   st.last_writer != current_idx) {
+          out_preds.push_back(st.last_writer);
+        }
+      } else if (st.last_writer != SliceAccessState::kInvalidIndex &&
+                 st.last_writer != current_idx) {
+        out_preds.push_back(st.last_writer);
+      }
+    };
+
+    if (!use_map) {
+      if (!has_single) {
+        return;
+      }
+      const bool overlaps =
+          (size == 0) ? (single_start < offset && offset < single_end)
+                      : (offset < single_end && offset + size > single_start);
+      if (overlaps) {
+        add_state_conflicts(single_state);
+      }
+      return;
+    }
+
+    if (size == 0) {
+      if (auto zit = zero_slices.find(offset); zit != zero_slices.end()) {
+        add_state_conflicts(zit->second);
+      }
+      auto it = intervals.lower_bound(offset);
+      if (it != intervals.begin()) {
+        --it;
+        if (it->first < offset && offset < it->second.end) {
+          add_state_conflicts(it->second.state);
+        }
+      }
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    while (it != intervals.end() && it->first < end) {
+      add_state_conflicts(it->second.state);
+      ++it;
+    }
+
+    if (!zero_slices.empty()) {
+      for (auto zit = zero_slices.upper_bound(start);
+           zit != zero_slices.end() && zit->first < end; ++zit) {
+        add_state_conflicts(zit->second);
+      }
+    }
+  }
+
+  void RecordRead(int64_t offset, int64_t size, size_t idx) {
+    auto append_reader = [idx](SliceAccessState& st) {
+      if (st.active_readers.empty() || st.active_readers.back() != idx) {
+        st.active_readers.push_back(idx);
+      }
+    };
+
+    if (!use_map) {
+      if (size > 0) {
+        const int64_t end = offset + size;
+        if (!has_single) {
+          has_single = true;
+          single_start = offset;
+          single_end = end;
+          single_state.last_writer = SliceAccessState::kInvalidIndex;
+          single_state.active_readers.clear();
+          single_state.active_readers.push_back(idx);
+          return;
+        }
+        if (single_start == offset && single_end == end) {
+          append_reader(single_state);
+          return;
+        }
+      }
+      PromoteToMap();
+    }
+
+    if (size == 0) {
+      append_reader(zero_slices[offset]);
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.end() && it->first == start && it->second.end == end) {
+      append_reader(it->second.state);
+      return;
+    }
+
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    int64_t cursor = start;
+    while (it != intervals.end() && it->first < end) {
+      const int64_t seg_start = it->first;
+      const int64_t seg_end = it->second.end;
+      if (seg_start > cursor) {
+        SliceAccessState gap_state;
+        gap_state.active_readers.push_back(idx);
+        it = intervals.emplace_hint(
+            it, cursor,
+            SliceIntervalEntry{std::min(seg_start, end), std::move(gap_state)});
+        ++it;
+      }
+      const int64_t overlap_start = std::max(seg_start, start);
+      const int64_t overlap_end = std::min(seg_end, end);
+      if (seg_start == overlap_start && seg_end == overlap_end) {
+        append_reader(it->second.state);
+        cursor = overlap_end;
+        ++it;
+      } else {
+        SliceAccessState orig_state = std::move(it->second.state);
+        auto next_it = intervals.erase(it);
+        if (seg_start < overlap_start) {
+          next_it = intervals.emplace_hint(
+              next_it, seg_start, SliceIntervalEntry{overlap_start, orig_state});
+          ++next_it;
+        }
+        SliceAccessState mid_state = orig_state;
+        append_reader(mid_state);
+        next_it = intervals.emplace_hint(
+            next_it, overlap_start,
+            SliceIntervalEntry{overlap_end, std::move(mid_state)});
+        ++next_it;
+        if (overlap_end < seg_end) {
+          next_it = intervals.emplace_hint(
+              next_it, overlap_end,
+              SliceIntervalEntry{seg_end, std::move(orig_state)});
+          ++next_it;
+        }
+        cursor = overlap_end;
+        it = next_it;
+      }
+    }
+    if (cursor < end) {
+      SliceAccessState gap_state;
+      gap_state.active_readers.push_back(idx);
+      intervals.emplace_hint(it, cursor,
+                             SliceIntervalEntry{end, std::move(gap_state)});
+    }
+  }
+
+  void RecordWrite(int64_t offset, int64_t size, size_t idx) {
+    if (!use_map) {
+      if (size > 0) {
+        const int64_t end = offset + size;
+        if (!has_single) {
+          has_single = true;
+          single_start = offset;
+          single_end = end;
+          single_state.last_writer = idx;
+          single_state.active_readers.clear();
+          return;
+        }
+        if (single_start == offset && single_end == end) {
+          single_state.last_writer = idx;
+          single_state.active_readers.clear();
+          return;
+        }
+      }
+      PromoteToMap();
+    }
+
+    if (size == 0) {
+      SliceAccessState& st = zero_slices[offset];
+      st.last_writer = idx;
+      st.active_readers.clear();
+      return;
+    }
+
+    const int64_t start = offset;
+    const int64_t end = offset + size;
+    if (!zero_slices.empty()) {
+      auto zit = zero_slices.upper_bound(start);
+      while (zit != zero_slices.end() && zit->first < end) {
+        zit = zero_slices.erase(zit);
+      }
+    }
+
+    auto it = intervals.lower_bound(start);
+    if (it != intervals.end() && it->first == start && it->second.end == end) {
+      it->second.state.last_writer = idx;
+      it->second.state.active_readers.clear();
+      return;
+    }
+
+    if (it != intervals.begin()) {
+      auto prev = std::prev(it);
+      if (prev->second.end > start) {
+        it = prev;
+      }
+    }
+    std::optional<std::pair<int64_t, SliceIntervalEntry>> left_piece;
+    std::optional<std::pair<int64_t, SliceIntervalEntry>> right_piece;
+    while (it != intervals.end() && it->first < end) {
+      const int64_t seg_start = it->first;
+      const int64_t seg_end = it->second.end;
+      if (seg_start < start) {
+        left_piece.emplace(seg_start,
+                           SliceIntervalEntry{start, it->second.state});
+      }
+      if (seg_end > end) {
+        right_piece.emplace(
+            end, SliceIntervalEntry{seg_end, std::move(it->second.state)});
+      }
+      it = intervals.erase(it);
+    }
+    if (left_piece.has_value()) {
+      it = intervals.emplace_hint(it, left_piece->first,
+                                  std::move(left_piece->second));
+      ++it;
+    }
+    SliceAccessState write_state;
+    write_state.last_writer = idx;
+    it = intervals.emplace_hint(
+        it, start, SliceIntervalEntry{end, std::move(write_state)});
+    ++it;
+    if (right_piece.has_value()) {
+      intervals.emplace_hint(it, right_piece->first,
+                             std::move(right_piece->second));
+    }
+  }
+};
+
 // Simple list scheduler for thunks in a concurrent region. Generates a schedule
 // with two concurrent lanes (kMaxConcurrentOps). That is, at most two thunks
 // are executed concurrently. The schedule may execute thunks out of order to
@@ -355,6 +646,8 @@ namespace {
 class ConcurrentRegionScheduler {
  public:
   explicit ConcurrentRegionScheduler(absl::Span<Thunk*> thunks) {
+    thunks_.reserve(thunks.size());
+    scheduled_thunks_.reserve(thunks.size());
     InitializeSuccessors(thunks);
     InitializeInDegrees(thunks);
     Schedule(thunks);
@@ -383,16 +676,58 @@ class ConcurrentRegionScheduler {
  private:
   // Build map of successors from buffer conflicts among thunks.
   void InitializeSuccessors(absl::Span<Thunk*> thunks) {
-    // Pre-compute buffer read-write sets for all thunks in this sequence.
-    std::vector<BufferUse::ReadWriteSet> rw_sets(thunks.size());
-    for (size_t i = 0; i < thunks.size(); ++i) {
-      thunks[i]->Walk(
-          [&](auto* thunk) { rw_sets[i].AddAll(thunk->buffer_uses()); });
+    if (thunks.size() <= 1) {
+      return;
     }
-    for (size_t i = 0; i < thunks.size(); ++i) {
-      for (size_t j = i + 1; j < rw_sets.size(); ++j) {
-        if (rw_sets[j].HasConflicts(rw_sets[i])) {
-          AddSuccessor(thunks[i], thunks[j]);
+
+    absl::flat_hash_map<int64_t, SliceAllocationTracker> buffer_trackers;
+    std::vector<BufferUse> thunk_buffer_uses;
+    std::vector<size_t> candidate_preds;
+
+    for (size_t j = 0; j < thunks.size(); ++j) {
+      thunk_buffer_uses.clear();
+      candidate_preds.clear();
+      thunks[j]->Walk([&](const Thunk* thunk) {
+        auto uses = thunk->buffer_uses();
+        thunk_buffer_uses.insert(thunk_buffer_uses.end(), uses.begin(),
+                                 uses.end());
+      });
+
+      for (const BufferUse& use : thunk_buffer_uses) {
+        auto it = buffer_trackers.find(use.slice().index());
+        if (it == buffer_trackers.end()) {
+          continue;
+        }
+        it->second.QueryConflicts(
+            use.slice().offset(), use.slice().size(),
+            use.access() == BufferUse::MemoryAccess::kWrite, j,
+            candidate_preds);
+      }
+
+      if (candidate_preds.size() == 1) {
+        thunks_[thunks[candidate_preds[0]]].successors.push_back(thunks[j]);
+      } else if (!candidate_preds.empty()) {
+        absl::c_sort(candidate_preds);
+        size_t last = SliceAccessState::kInvalidIndex;
+        for (size_t pred : candidate_preds) {
+          if (pred == last) {
+            continue;
+          }
+          last = pred;
+          thunks_[thunks[pred]].successors.push_back(thunks[j]);
+        }
+      }
+
+      for (const BufferUse& use : thunk_buffer_uses) {
+        if (use.access() == BufferUse::MemoryAccess::kRead) {
+          buffer_trackers[use.slice().index()].RecordRead(
+              use.slice().offset(), use.slice().size(), j);
+        }
+      }
+      for (const BufferUse& use : thunk_buffer_uses) {
+        if (use.access() == BufferUse::MemoryAccess::kWrite) {
+          buffer_trackers[use.slice().index()].RecordWrite(
+              use.slice().offset(), use.slice().size(), j);
         }
       }
     }
@@ -408,6 +743,9 @@ class ConcurrentRegionScheduler {
       if (start->execution_stream_id().is_locality_domain()) {
         locality_starts[start->async_execution_id().value()] = start;
       }
+    }
+    if (locality_starts.empty()) {
+      return;
     }
 
     // Preserve locality-domain structured concurrency while scheduling a
@@ -802,14 +1140,33 @@ void AddLocalityDomainDependencies(
   const Command* latest_done = nullptr;
   absl::flat_hash_map<LocalityDomainStreamId, const Command*>
       latest_start_by_domain;
+  std::vector<const Command*> dependencies;
+  absl::flat_hash_set<const Command*> seen_dependencies;
 
   const size_t count =
       program_order.empty() ? commands.size() : program_order.size();
   for (size_t step = 0; step < count; ++step) {
     const size_t i = program_order.empty() ? step : program_order[step];
     Command* command = commands[i];
-    std::vector<const Command*> dependencies;
-    absl::flat_hash_set<const Command*> seen_dependencies;
+
+    const bool is_locality_start =
+        command->kind() == Thunk::Kind::kAsyncStart &&
+        static_cast<const AsyncStartThunk*>(command)
+            ->execution_stream_id()
+            .is_locality_domain();
+    auto done_it = is_locality_start ? done_to_start.end()
+                                     : done_to_start.find(command);
+
+    if (!is_locality_start && done_it == done_to_start.end()) {
+      if (latest_done != nullptr && latest_done != command) {
+        extra_resources[i].push_back(ResourceUse::Read(latest_done->token()));
+      }
+      parent_commands.push_back(command);
+      continue;
+    }
+
+    dependencies.clear();
+    seen_dependencies.clear();
     auto add_dependency = [&](const Command* dependency) {
       if (dependency != nullptr && dependency != command &&
           seen_dependencies.insert(dependency).second) {
@@ -817,10 +1174,7 @@ void AddLocalityDomainDependencies(
       }
     };
 
-    if (command->kind() == Thunk::Kind::kAsyncStart &&
-        static_cast<const AsyncStartThunk*>(command)
-            ->execution_stream_id()
-            .is_locality_domain()) {
+    if (is_locality_start) {
       const auto* start = static_cast<const AsyncStartThunk*>(command);
       LocalityDomainStreamId domain_id =
           start->execution_stream_id().locality_domain_id();
@@ -833,8 +1187,7 @@ void AddLocalityDomainDependencies(
         add_dependency(it->second);
       }
       latest_start_by_domain[domain_id] = start;
-    } else if (auto done_it = done_to_start.find(command);
-               done_it != done_to_start.end()) {
+    } else {
       add_dependency(done_it->second);
       for (const Command* parent : parent_commands) {
         add_dependency(parent);
@@ -842,9 +1195,6 @@ void AddLocalityDomainDependencies(
       add_dependency(latest_done);
       parent_commands.push_back(command);
       latest_done = command;
-    } else {
-      add_dependency(latest_done);
-      parent_commands.push_back(command);
     }
 
     for (const Command* dependency : dependencies) {
@@ -862,7 +1212,8 @@ absl::StatusOr<CommandExecutor> ConvertToCommands(
   CommandSequence cmd_sequence;
   ABSL_RETURN_IF_ERROR(AppendCommands(ctx, cmd_sequence, sequence, options));
   if (options.synchronization_mode !=
-      CommandExecutor::SynchronizationMode::kLHS) {
+          CommandExecutor::SynchronizationMode::kLHS &&
+      !ctx.locality_starts.empty()) {
     AddLocalityDomainDependencies(cmd_sequence, ctx.locality_done_to_start,
                                   ctx.program_order, ctx.extra_resources);
   }

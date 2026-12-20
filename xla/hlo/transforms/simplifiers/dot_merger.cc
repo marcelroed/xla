@@ -703,24 +703,177 @@ absl::Status SliceAndReplaceOutput(
   return absl::OkStatus();
 }
 
-void UpdateGraphForMergedDot(
-    HloInstruction* new_dot, const std::vector<DotOperandUsage>& dots_to_merge,
-    GraphCycles& graph,
-    const std::function<int32_t(const HloInstruction*)>& graph_id) {
-  int32_t new_dot_id = graph_id(new_dot);
-  for (const auto& usage : dots_to_merge) {
-    int32_t dot_id = graph_id(usage.dot);
-    graph.InsertEdge(dot_id, new_dot_id);
-    for (int32_t succ : graph.SuccessorsCopy(dot_id)) {
-      graph.InsertEdge(new_dot_id, succ);
+struct LazyDependencyGraph {
+  using EquivalenceMap =
+      absl::btree_map<EquivalenceKey, std::vector<DotOperandUsage>>;
+
+  LazyDependencyGraph(HloComputation* comp,
+                      const EquivalenceMap& equivalence_classes)
+      : comp_(comp), equivalence_classes_(equivalence_classes) {}
+
+  absl::Status EnsureBuilt() {
+    if (built_) {
+      return absl::OkStatus();
+    }
+    for (const auto& [key, usages] : equivalence_classes_) {
+      for (const DotOperandUsage& usage : usages) {
+        dot_to_id_.try_emplace(usage.dot,
+                               static_cast<int32_t>(dot_to_id_.size()));
+      }
+    }
+    num_candidates_ = static_cast<int32_t>(dot_to_id_.size());
+    num_words_ = (static_cast<size_t>(num_candidates_) + 63) / 64;
+    ancestors_.assign(static_cast<size_t>(num_candidates_) * num_words_, 0);
+    is_merged_.assign(static_cast<size_t>(num_candidates_), 0);
+
+    if (num_candidates_ > 0) {
+      std::vector<HloInstruction*> post_order = comp_->MakeInstructionPostOrder();
+      int32_t max_local_id = -1;
+      for (const HloInstruction* instr : post_order) {
+        max_local_id = std::max(max_local_id, instr->local_id());
+      }
+      std::vector<int32_t> local_id_to_pos(
+          max_local_id >= 0 ? static_cast<size_t>(max_local_id) + 1 : 0, -1);
+      std::vector<int32_t> pos_to_cand(post_order.size(), -1);
+      for (size_t p = 0; p < post_order.size(); ++p) {
+        const HloInstruction* instr = post_order[p];
+        if (instr->local_id() >= 0) {
+          local_id_to_pos[instr->local_id()] = static_cast<int32_t>(p);
+        }
+        auto it = dot_to_id_.find(instr);
+        if (it != dot_to_id_.end()) {
+          pos_to_cand[p] = it->second;
+        }
+      }
+
+      // Compute exact candidate-projected reachability bitsets in a single
+      // post-order pass: bit c is set in ancestors_[v] iff candidate dot c
+      // reaches candidate dot v in the computation DAG.
+      std::vector<uint64_t> all_bits(post_order.size() * num_words_, 0);
+      std::vector<uint8_t> has_bits(post_order.size(), 0);
+      for (size_t p = 0; p < post_order.size(); ++p) {
+        const HloInstruction* instr = post_order[p];
+        uint64_t* dst = &all_bits[p * num_words_];
+        bool any = false;
+        auto merge_from = [&](const HloInstruction* pred) {
+          const int32_t lid = pred->local_id();
+          if (lid < 0 || static_cast<size_t>(lid) >= local_id_to_pos.size()) {
+            return;
+          }
+          const int32_t pred_pos = local_id_to_pos[lid];
+          if (pred_pos < 0 || !has_bits[pred_pos]) {
+            return;
+          }
+          const uint64_t* src =
+              &all_bits[static_cast<size_t>(pred_pos) * num_words_];
+          for (size_t w = 0; w < num_words_; ++w) {
+            dst[w] |= src[w];
+          }
+          any = true;
+        };
+        for (const HloInstruction* operand : instr->operands()) {
+          merge_from(operand);
+        }
+        for (const HloInstruction* control_pred :
+             instr->control_predecessors()) {
+          merge_from(control_pred);
+        }
+        const int32_t cand_id = pos_to_cand[p];
+        if (cand_id >= 0) {
+          dst[static_cast<size_t>(cand_id) / 64] |=
+              uint64_t{1} << (static_cast<size_t>(cand_id) % 64);
+          any = true;
+          std::copy_n(dst, num_words_,
+                      &ancestors_[static_cast<size_t>(cand_id) * num_words_]);
+        }
+        has_bits[p] = any ? 1 : 0;
+      }
+    }
+
+    built_ = true;
+    return absl::OkStatus();
+  }
+
+  int32_t DotId(const HloInstruction* dot) const {
+    auto it = dot_to_id_.find(dot);
+    CHECK(it != dot_to_id_.end());
+    return it->second;
+  }
+
+  bool IsConnected(int32_t id_a, int32_t id_b) const {
+    const uint64_t* anc_a =
+        &ancestors_[static_cast<size_t>(id_a) * num_words_];
+    const uint64_t* anc_b =
+        &ancestors_[static_cast<size_t>(id_b) * num_words_];
+    return ((anc_a[static_cast<size_t>(id_b) / 64] &
+             (uint64_t{1} << (static_cast<size_t>(id_b) % 64))) != 0) ||
+           ((anc_b[static_cast<size_t>(id_a) / 64] &
+             (uint64_t{1} << (static_cast<size_t>(id_a) % 64))) != 0);
+  }
+
+  void UpdateForMergedDot(absl::Span<const DotOperandUsage> dots_to_merge) {
+    if (!built_ || dots_to_merge.empty()) {
+      return;
+    }
+    merged_ids_.clear();
+    merged_ids_.reserve(dots_to_merge.size());
+    merged_ancestors_.assign(num_words_, 0);
+    for (const auto& usage : dots_to_merge) {
+      const int32_t id = DotId(usage.dot);
+      merged_ids_.push_back(id);
+      is_merged_[id] = 1;
+      const uint64_t* anc = &ancestors_[static_cast<size_t>(id) * num_words_];
+      for (size_t w = 0; w < num_words_; ++w) {
+        merged_ancestors_[w] |= anc[w];
+      }
+    }
+    // Contracting `dots_to_merge` into `new_dot` adds paths from every ancestor
+    // of any merged dot to every remaining candidate dot reachable from any
+    // merged dot.
+    for (int32_t v = 0; v < num_candidates_; ++v) {
+      if (is_merged_[v]) {
+        continue;
+      }
+      uint64_t* anc_v = &ancestors_[static_cast<size_t>(v) * num_words_];
+      bool reachable_from_merged = false;
+      for (int32_t m : merged_ids_) {
+        if ((anc_v[static_cast<size_t>(m) / 64] &
+             (uint64_t{1} << (static_cast<size_t>(m) % 64))) != 0) {
+          reachable_from_merged = true;
+          break;
+        }
+      }
+      if (reachable_from_merged) {
+        for (size_t w = 0; w < num_words_; ++w) {
+          anc_v[w] |= merged_ancestors_[w];
+        }
+      }
     }
   }
+
+ private:
+  HloComputation* comp_;
+  const EquivalenceMap& equivalence_classes_;
+  absl::flat_hash_map<const HloInstruction*, int32_t> dot_to_id_;
+  std::vector<uint64_t> ancestors_;
+  std::vector<uint8_t> is_merged_;
+  std::vector<int32_t> merged_ids_;
+  std::vector<uint64_t> merged_ancestors_;
+  int32_t num_candidates_ = 0;
+  size_t num_words_ = 0;
+  bool built_ = false;
+};
+
+void UpdateGraphForMergedDot(
+    HloInstruction* /*new_dot*/,
+    const std::vector<DotOperandUsage>& dots_to_merge,
+    LazyDependencyGraph& dep_graph) {
+  dep_graph.UpdateForMergedDot(dots_to_merge);
 }
 
 absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
-    absl::Span<const DotOperandUsage> compatible_dots, GraphCycles& graph,
-    const std::function<int32_t(const HloInstruction*)>& graph_id,
-    int64_t max_size_to_merge) {
+    absl::Span<const DotOperandUsage> compatible_dots,
+    LazyDependencyGraph& dep_graph, int64_t max_size_to_merge) {
   // Number of flops that take the same time as a write of a single byte to HBM.
   // This depends on the GPU a lot, but 290 is what we on a typical modern
   // GPU (as of 2026).
@@ -768,19 +921,29 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
       (2.0 * batch * shared_nc * contracting / kFlopsPerByte) +
       concat_and_out_bytes_per_nc;
 
-  auto is_connected = [&](const HloInstruction* a, const HloInstruction* b) {
-    int32_t id1 = graph_id(a), id2 = graph_id(b);
-    return graph.IsReachableNonConst(id1, id2) ||
-           graph.IsReachableNonConst(id2, id1);
+  std::vector<int32_t> cand_ids;
+  auto ensure_ids = [&]() -> absl::Status {
+    if (!cand_ids.empty()) {
+      return absl::OkStatus();
+    }
+    ABSL_RETURN_IF_ERROR(dep_graph.EnsureBuilt());
+    cand_ids.reserve(compatible_dots.size());
+    for (const DotOperandUsage& usage : compatible_dots) {
+      cand_ids.push_back(dep_graph.DotId(usage.dot));
+    }
+    return absl::OkStatus();
   };
 
   // Try all dots as seeds, and append dots of increasing size (as they come
   // sorted by non-contracting dimension size), skipping those that are
   // connected to already chosen dots. Stop when the next dot would exceed the
   // max size. Return as soon as we find a group of 2 or more.
+  std::vector<size_t> group_indices;
   for (size_t i = 0; i < compatible_dots.size(); ++i) {
     const DotOperandUsage& first_dot = compatible_dots[i];
     std::vector<DotOperandUsage> group = {first_dot};
+    group_indices.clear();
+    group_indices.push_back(i);
     int64_t sum_nc = first_dot.concat_nc_size;
     const int64_t max_allowed_nc = sum_nc * kMaxNonContractingRatio;
 
@@ -794,12 +957,6 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
         break;  // Subsequent elements violate the kMaxNonContractingRatio.
       }
 
-      if (absl::c_any_of(group, [&](const DotOperandUsage& member) {
-            return is_connected(member.dot, cand_dot.dot);
-          })) {
-        continue;
-      }
-
       const int64_t next_sum = sum_nc + cand_dot.concat_nc_size;
       const double sum_runtime =
           cost_per_nc * next_sum + (group.size() + 1) * shared_op_bytes;
@@ -807,7 +964,21 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
         continue;
       }
 
+      ABSL_RETURN_IF_ERROR(ensure_ids());
+      const int32_t cand_id = cand_ids[j];
+      bool connected = false;
+      for (size_t member_idx : group_indices) {
+        if (dep_graph.IsConnected(cand_ids[member_idx], cand_id)) {
+          connected = true;
+          break;
+        }
+      }
+      if (connected) {
+        continue;
+      }
+
       group.push_back(cand_dot);
+      group_indices.push_back(j);
       sum_nc = next_sum;
     }
 
@@ -832,9 +1003,8 @@ absl::StatusOr<std::vector<DotOperandUsage>> FindDotsToMerge(
 
 absl::StatusOr<HloInstruction*> MergeCluster(
     const EquivalenceKey& key, absl::Span<const DotOperandUsage> dots,
-    GraphCycles& graph,
-    const std::function<int32_t(const HloInstruction*)>& graph_id,
-    ReplacementMap& replacements, int64_t max_size_to_merge) {
+    LazyDependencyGraph& dep_graph, ReplacementMap& replacements,
+    int64_t max_size_to_merge) {
   std::vector<DotOperandUsage> compatible_dots =
       GetUnmergedDots(dots, replacements);
   if (compatible_dots.size() < 2) {
@@ -843,7 +1013,7 @@ absl::StatusOr<HloInstruction*> MergeCluster(
 
   ABSL_ASSIGN_OR_RETURN(
       std::vector<DotOperandUsage> dots_to_merge,
-      FindDotsToMerge(compatible_dots, graph, graph_id, max_size_to_merge));
+      FindDotsToMerge(compatible_dots, dep_graph, max_size_to_merge));
 
   if (dots_to_merge.size() < 2) {
     return nullptr;
@@ -916,7 +1086,7 @@ absl::StatusOr<HloInstruction*> MergeCluster(
                    target_concat_infos[0].dims, dots_to_merge));
   VLOG(3) << "Created new merged dot: " << new_dot->name() << " with shape "
           << new_dot->shape().ToString();
-  UpdateGraphForMergedDot(new_dot, dots_to_merge, graph, graph_id);
+  UpdateGraphForMergedDot(new_dot, dots_to_merge, dep_graph);
 
   // Restore the original output shapes from the new dot, through slice,
   // transposes and reshapes.
@@ -929,25 +1099,6 @@ absl::StatusOr<HloInstruction*> MergeCluster(
   }
 
   return new_dot;
-}
-
-absl::Status BuildDependencyGraph(
-    HloComputation* comp, GraphCycles& graph,
-    const std::function<int32_t(const HloInstruction*)>& graph_id) {
-  for (HloInstruction* instr : comp->MakeInstructionPostOrder()) {
-    int32_t id = graph_id(instr);
-    for (const HloInstruction* operand : instr->operands()) {
-      if (!graph.InsertEdge(graph_id(operand), id)) {
-        return absl::InternalError("Failed to insert edge in dependency graph");
-      }
-    }
-    for (const HloInstruction* control_pred : instr->control_predecessors()) {
-      if (!graph.InsertEdge(graph_id(control_pred), id)) {
-        return absl::InternalError("Failed to insert edge in dependency graph");
-      }
-    }
-  }
-  return absl::OkStatus();
 }
 
 absl::Status SimplifyConsumerChain(HloInstruction* chain_start) {
@@ -998,6 +1149,21 @@ absl::Status SimplifyConsumerChain(HloInstruction* chain_start) {
 absl::StatusOr<bool> MergeDots(
     HloComputation* comp, int64_t max_size_to_merge,
     std::function<int64_t(const HloInstruction* dot)> queue_id) {
+  // Fast exit if the computation has fewer than 2 merge-eligible kDot ops.
+  int eligible_dots = 0;
+  for (const HloInstruction* instr : comp->instructions()) {
+    if (instr->opcode() == HloOpcode::kDot &&
+        instr->control_predecessors().empty() &&
+        instr->control_successors().empty()) {
+      if (++eligible_dots >= 2) {
+        break;
+      }
+    }
+  }
+  if (eligible_dots < 2) {
+    return false;
+  }
+
   // Collect equivalence classes.  Specifically, create the map
   //
   //   instruction, dimension_categories_at_source, queue_id ->
@@ -1053,23 +1219,9 @@ absl::StatusOr<bool> MergeDots(
                              })
           << " dots in total.";
 
-  // Build a dependency graph representing the whole computation.
-  GraphCycles graph;
-
-  absl::flat_hash_map<const HloInstruction*, int32_t> graph_ids_map;
-  auto graph_id = [&](const HloInstruction* instr) {
-    auto it_and_inserted = graph_ids_map.emplace(instr, -1);
-    auto it = it_and_inserted.first;
-    auto inserted = it_and_inserted.second;
-    if (inserted) {
-      it->second = graph.NewNode();
-    }
-    return it->second;
-  };
-
-  // Iteration order doesn't matter for correctness, but graph.InsertEdge() is
-  // *much* faster if we iterate in topological order.
-  ABSL_RETURN_IF_ERROR(BuildDependencyGraph(comp, graph, graph_id));
+  // Lazily build the dependency graph only when a pair of compatible dots
+  // actually passes the size, ratio, and savings checks.
+  LazyDependencyGraph dep_graph(comp, equivalence_classes);
 
   // Merge within equivalence classes.  We keep a map of all dot->new root
   // replacements. We'll apply all replacements at the end of the pass.
@@ -1082,8 +1234,8 @@ absl::StatusOr<bool> MergeDots(
     // cluster may have dependencies on each other so cannot be merged together.
     while (true) {
       ABSL_ASSIGN_OR_RETURN(HloInstruction * new_dot,
-                            MergeCluster(key, values, graph, graph_id,
-                                         replacements, max_size_to_merge));
+                            MergeCluster(key, values, dep_graph, replacements,
+                                         max_size_to_merge));
       if (!new_dot) {
         if (VLOG_IS_ON(3)) {
           std::vector<DotOperandUsage> unmerged =

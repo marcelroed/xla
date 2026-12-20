@@ -2302,9 +2302,11 @@ absl::StatusOr<PjRtDevicesAndTopology> BuildDistributedDevices(
         attributes["numa_node"] =
             static_cast<int64_t>(device_proto.numa_node());
       }
-      if (device_proto.has_dma_buf_supported()) {
-        attributes["dma_buf_supported"] = device_proto.dma_buf_supported();
-      }
+      // Note: omit bool attribute "dma_buf_supported" for PJRT C API
+      // compatibility with jaxlib 0.12.1 (which lacks PJRT_NamedValue_kBool).
+      // if (device_proto.has_dma_buf_supported()) {
+      //   attributes["dma_buf_supported"] = device_proto.dma_buf_supported();
+      // }
       device->SetAttributes(std::move(attributes));
       devices.push_back(std::move(device));
     }

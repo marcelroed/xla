@@ -16,10 +16,13 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/triton.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -63,20 +66,148 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/float_normalization.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/primitive_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace gpu {
 
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
+
+bool ExtractDotMNK(const Shape& lhs_shape, const Shape& rhs_shape,
+                   const DotDimensionNumbers& dnums, int64_t& batch_size,
+                   int64_t& m, int64_t& n, int64_t& k) {
+  if (!lhs_shape.IsArray() || !rhs_shape.IsArray() || lhs_shape.is_dynamic() ||
+      rhs_shape.is_dynamic()) {
+    return false;
+  }
+  const int64_t lhs_rank = static_cast<int64_t>(lhs_shape.dimensions().size());
+  const int64_t rhs_rank = static_cast<int64_t>(rhs_shape.dimensions().size());
+  batch_size = 1;
+  for (int64_t dim : dnums.lhs_batch_dimensions()) {
+    if (dim < 0 || dim >= lhs_rank) {
+      return false;
+    }
+    batch_size *= lhs_shape.dimensions(dim);
+  }
+  k = 1;
+  for (int64_t dim : dnums.lhs_contracting_dimensions()) {
+    if (dim < 0 || dim >= lhs_rank) {
+      return false;
+    }
+    k *= lhs_shape.dimensions(dim);
+  }
+  if (batch_size <= 0 || k <= 0) {
+    return false;
+  }
+  m = 1;
+  for (int64_t dim = 0; dim < lhs_rank; ++dim) {
+    if (absl::c_linear_search(dnums.lhs_batch_dimensions(), dim) ||
+        absl::c_linear_search(dnums.lhs_contracting_dimensions(), dim)) {
+      continue;
+    }
+    m *= lhs_shape.dimensions(dim);
+  }
+  n = 1;
+  for (int64_t dim = 0; dim < rhs_rank; ++dim) {
+    if (absl::c_linear_search(dnums.rhs_batch_dimensions(), dim) ||
+        absl::c_linear_search(dnums.rhs_contracting_dimensions(), dim)) {
+      continue;
+    }
+    n *= rhs_shape.dimensions(dim);
+  }
+  return m > 0 && n > 0;
+}
+
+bool IsStandardGemmForTop1(const HloDotInstruction* dot) {
+  auto is_standard_fp = [](PrimitiveType t) {
+    return t == PrimitiveType::F16 || t == PrimitiveType::BF16 ||
+           t == PrimitiveType::F32;
+  };
+  if (!is_standard_fp(dot->operand(0)->shape().element_type()) ||
+      !is_standard_fp(dot->operand(1)->shape().element_type()) ||
+      !is_standard_fp(dot->shape().element_type())) {
+    return false;
+  }
+  const HloComputation* fused_comp = dot->parent();
+  if (fused_comp == nullptr) {
+    return false;
+  }
+  for (const HloInstruction* inst : fused_comp->instructions()) {
+    if (inst == dot) {
+      continue;
+    }
+    const HloOpcode op = inst->opcode();
+    if (op != HloOpcode::kParameter && op != HloOpcode::kBitcast &&
+        op != HloOpcode::kReshape) {
+      return false;
+    }
+  }
+  int64_t batch_size = 0, m = 0, n = 0, k = 0;
+  if (!ExtractDotMNK(dot->operand(0)->shape(), dot->operand(1)->shape(),
+                     dot->dot_dimension_numbers(), batch_size, m, n, k)) {
+    return false;
+  }
+  return batch_size == 1 && m >= 256 && n >= 256 && k >= 256;
+}
+
+bool IsNarrowingFloatConvertGemm(const HloDotInstruction* dot) {
+  auto is_standard_fp = [](PrimitiveType t) {
+    return t == PrimitiveType::F16 || t == PrimitiveType::BF16 ||
+           t == PrimitiveType::F32;
+  };
+  if (!is_standard_fp(dot->operand(0)->shape().element_type()) ||
+      !is_standard_fp(dot->operand(1)->shape().element_type()) ||
+      !is_standard_fp(dot->shape().element_type())) {
+    return false;
+  }
+  const HloComputation* fused_comp = dot->parent();
+  if (fused_comp == nullptr) {
+    return false;
+  }
+  bool has_narrowing_float_convert = false;
+  for (const HloInstruction* inst : fused_comp->instructions()) {
+    if (inst == dot) {
+      continue;
+    }
+    const HloOpcode op = inst->opcode();
+    if (op == HloOpcode::kParameter || op == HloOpcode::kBitcast ||
+        op == HloOpcode::kReshape || op == HloOpcode::kTranspose) {
+      continue;
+    }
+    if (op == HloOpcode::kConvert && inst->operand_count() > 0) {
+      const PrimitiveType src_type = inst->operand(0)->shape().element_type();
+      const PrimitiveType dst_type = inst->shape().element_type();
+      if (primitive_util::IsFloatingPointType(src_type) &&
+          primitive_util::IsFloatingPointType(dst_type) &&
+          primitive_util::BitWidth(src_type) >
+              primitive_util::BitWidth(dst_type)) {
+        has_narrowing_float_convert = true;
+        continue;
+      }
+    }
+    return false;
+  }
+  return has_narrowing_float_convert;
+}
 
 bool IsWarpSpecializationAvailable(
     se::GpuComputeCapability compute_capability) {
@@ -516,8 +647,101 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
   }
 
   VLOG(1) << "Restricting configs to the default set.";
-  return search_space.GenerateAndOptimizeConfigs(default_configs,
-                                                 autotune_warp_specialization);
+  std::vector<TritonGemmConfig> configs =
+      search_space.GenerateAndOptimizeConfigs(default_configs,
+                                              autotune_warp_specialization);
+
+  if (!FastAutotuneEnabled() || configs.empty()) {
+    return configs;
+  }
+
+  // Pre-filter configs whose estimated shared memory exceeds the device opt-in
+  // shared memory per block (keeping at least 1 config if all exceed).
+  const int64_t max_smem_bytes =
+      target_config().device_description.shared_memory_per_block_optin();
+  if (max_smem_bytes > 0) {
+    const int64_t lhs_elem_bytes =
+        primitive_util::ByteWidth(dot->operand(0)->shape().element_type());
+    const int64_t rhs_elem_bytes =
+        primitive_util::ByteWidth(dot->operand(1)->shape().element_type());
+    std::vector<TritonGemmConfig> smem_filtered;
+    smem_filtered.reserve(configs.size());
+    for (const TritonGemmConfig& config : configs) {
+      const int64_t est_smem_bytes =
+          static_cast<int64_t>(config.num_stages) *
+          (static_cast<int64_t>(config.block_m) * config.block_k *
+               lhs_elem_bytes +
+           static_cast<int64_t>(config.block_n) * config.block_k *
+               rhs_elem_bytes);
+      if (est_smem_bytes <= max_smem_bytes) {
+        smem_filtered.push_back(config);
+      }
+    }
+    if (!smem_filtered.empty()) {
+      configs = std::move(smem_filtered);
+    }
+  }
+
+  // Smart Triton candidate budget using the cost model when the user did not
+  // explicitly configure cost-model GEMM tiling options:
+  // - Large unbatched standard f16/bf16/f32 GEMMs (batch == 1, min(M,N,K) >=
+  //   256) with no fused prologue/epilogue (where cuBLASLt competes): top = 1.
+  // - Narrowing float-convert GEMMs (e.g. f32 -> bf16 master-weight casts):
+  //   top = 2 (keeps Triton compile budget tight while picking a near-optimal
+  //   tile config alongside cuBLASLt fallback).
+  // - Small/skinny GEMMs (min(M,N,K) <= 128, e.g. bs=1 M=128 or attention
+  //   QK^T/AV with head_dim=64) where tile shape sensitivity is high: top = 3.
+  // - Other fused-prologue/epilogue, batched, or exotic-dtype GEMMs: top = 2.
+  const bool cublas_competes =
+      debug_options().xla_gpu_cublas_fallback() &&
+      !debug_options().xla_gpu_experimental_disable_binary_libraries();
+  int64_t batch_size = 0, m = 0, n = 0, k = 0;
+  const bool has_mnk =
+      ExtractDotMNK(dot->operand(0)->shape(), dot->operand(1)->shape(),
+                    dot->dot_dimension_numbers(), batch_size, m, n, k);
+  const bool is_small_or_skinny =
+      has_mnk && (m <= 128 || n <= 128 || k <= 128);
+  size_t target_top = 2;
+  if (cublas_competes && IsStandardGemmForTop1(dot)) {
+    target_top = 1;
+  } else if (IsNarrowingFloatConvertGemm(dot)) {
+    target_top = 2;
+  } else if (is_small_or_skinny) {
+    target_top = 3;
+  }
+  if (configs.size() > target_top) {
+    bool pruned_by_cost_model = false;
+    absl::StatusOr<MlirContextPool::BorrowedObject> mlir_context =
+        mlir_context_pool_->GetOrCreate();
+    if (mlir_context.ok()) {
+      DebugOptions cm_options = debug_options();
+      auto* cm_map =
+          cm_options
+              .mutable_xla_gpu_experimental_cost_model_gemm_tiling_options();
+      (*cm_map)["top"] = absl::StrCat(target_top);
+      (*cm_map)["top_from_default"] = "1";
+      (*cm_map)["max_same_mnk"] = "1";
+      absl::StatusOr<std::vector<TritonGemmConfig>> pruned =
+          OptimizeConfigsWithCostModel(dot, configs, configs,
+                                       target_config().device_description,
+                                       cm_options, (*mlir_context)->get());
+      if (pruned.ok() && !pruned->empty()) {
+        VLOG(1) << "Fast autotune pruned Triton dot configs from "
+                << configs.size() << " to " << pruned->size()
+                << " (top=" << target_top << ", max_same_mnk=1).";
+        configs = std::move(*pruned);
+        pruned_by_cost_model = true;
+      }
+    }
+    const size_t fallback_cap = std::max<size_t>(target_top, 2);
+    if (!pruned_by_cost_model && configs.size() > fallback_cap) {
+      VLOG(1) << "Fast autotune fallback capping Triton dot configs from "
+              << configs.size() << " to " << fallback_cap << ".";
+      configs.resize(fallback_cap);
+    }
+  }
+
+  return configs;
 }
 
 absl::StatusOr<std::vector<TritonGemmConfig>>

@@ -325,6 +325,7 @@ cc_library(
         "//xla/hlo/analysis:hlo_ordering",
         "//xla/hlo/ir:hlo",
         "//xla/service:buffer_assignment",
+        "//xla/service:buffer_assignment_proto_cc",
         "//xla/service:buffer_value",
         "//xla/service:collective_ops_utils",
         "//xla/service:decision",

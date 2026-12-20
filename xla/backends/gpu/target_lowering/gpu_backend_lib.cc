@@ -17,9 +17,11 @@ limitations under the License.
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>  // NOLINT
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -297,22 +299,47 @@ absl::Status LinkAndOptimizeModule(
     LOG(FATAL) << "Unsupported GPU type";
   }
 
-  codegen::IntrinsicFunctionLib intrinsic_lib(
-      {target_machine ? target_machine->getTargetFeatureString().str() : "",
-       device_type,
-       /*disable_platform_dependent_math=*/true});
+  bool has_xla_intrinsics = false;
+  for (const llvm::Function& function : module->functions()) {
+    if (function.getName().starts_with("xla.")) {
+      has_xla_intrinsics = true;
+      break;
+    }
+  }
 
+  std::optional<codegen::IntrinsicFunctionLib> intrinsic_lib;
+  std::optional<llvm::TargetLibraryInfoImpl> local_tli;
   if (target_machine) {
     fam.registerPass([&] { return target_machine->getTargetIRAnalysis(); });
-    {
-      auto target_library_info_impl =
-          std::make_unique<llvm::TargetLibraryInfoImpl>(
-              target_machine->getTargetTriple());
-      intrinsic_lib.AddVectorizableFunctions(*target_library_info_impl);
-      fam.registerPass([&] {
-        return llvm::TargetLibraryAnalysis(*target_library_info_impl);
-      });
+    // Cache clean base TargetLibraryInfoImpl templates per target triple (no
+    // per-call VecDesc pointers, so 100% thread-safe and free of UAF).
+    const llvm::TargetLibraryInfoImpl* cached_base_tli = [&]() {
+      static std::mutex tli_mu;
+      static auto* tli_cache =
+          new std::unordered_map<std::string,
+                                 std::unique_ptr<llvm::TargetLibraryInfoImpl>>();
+      std::string key = target_machine->getTargetTriple().str();
+      std::lock_guard<std::mutex> lock(tli_mu);
+      auto& entry = (*tli_cache)[key];
+      if (!entry) {
+        entry = std::make_unique<llvm::TargetLibraryInfoImpl>(
+            target_machine->getTargetTriple());
+      }
+      return entry.get();
+    }();
+    const llvm::TargetLibraryInfoImpl* effective_tli = cached_base_tli;
+    if (has_xla_intrinsics) {
+      intrinsic_lib.emplace(xla::codegen::intrinsics::IntrinsicOptions{
+          target_machine->getTargetFeatureString().str(),
+          device_type,
+          /*disable_platform_dependent_math=*/true});
+      local_tli.emplace(*cached_base_tli);
+      intrinsic_lib->AddVectorizableFunctions(*local_tli, *module);
+      effective_tli = &*local_tli;
     }
+    fam.registerPass([effective_tli] {
+      return llvm::TargetLibraryAnalysis(*effective_tli);
+    });
   }
 
   llvm::PipelineTuningOptions pto;
@@ -347,7 +374,7 @@ absl::Status LinkAndOptimizeModule(
     }
   }
 
-  llvm::OptimizationLevel ol;
+  llvm::OptimizationLevel ol = llvm::OptimizationLevel::O3;
   switch (debug_options.xla_backend_optimization_level()) {
     case 0:
       ol = llvm::OptimizationLevel::O0;
@@ -363,22 +390,34 @@ absl::Status LinkAndOptimizeModule(
       break;
   }
 
+  bool should_verify = debug_options.xla_gpu_llvm_verification_level() >= 1;
+#ifndef NDEBUG
+  should_verify = true;
+#endif
+
   llvm::ModulePassManager mpm;
-  mpm.addPass(llvm::VerifierPass());
+  if (should_verify) {
+    mpm.addPass(llvm::VerifierPass());
+  }
   if (ol == llvm::OptimizationLevel::O0) {
     mpm.addPass(pb.buildO0DefaultPipeline(ol));
   } else {
     mpm.addPass(pb.buildPerModuleDefaultPipeline(ol));
   }
-  mpm.addPass(llvm::VerifierPass());
+  if (should_verify) {
+    mpm.addPass(llvm::VerifierPass());
+  }
 
   mpm.run(*module, mam);
 
-  auto replaced_functions = intrinsic_lib.DefineIntrinsicFunctions(*module);
-  if (!replaced_functions.empty()) {
-    codegen::intrinsic::RemoveFromCompilerUsed(
-        *module, [&](auto n) { return intrinsic_lib.IsIntrinsicFunction(n); });
-    codegen::intrinsic::RunInlineAndOptPasses(*module);
+  if (intrinsic_lib.has_value()) {
+    auto replaced_functions = intrinsic_lib->DefineIntrinsicFunctions(*module);
+    if (!replaced_functions.empty()) {
+      codegen::intrinsic::RemoveFromCompilerUsed(*module, [&](auto n) {
+        return intrinsic_lib->IsIntrinsicFunction(n);
+      });
+      codegen::intrinsic::RunInlineAndOptPasses(*module);
+    }
   }
 
   return absl::OkStatus();

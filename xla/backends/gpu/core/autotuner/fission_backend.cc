@@ -16,8 +16,11 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -58,17 +61,84 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tools/hlo_decomposer.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 
 namespace gpu {
 
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
+
+bool ExtractDotMNK(const Shape& lhs_shape, const Shape& rhs_shape,
+                   const DotDimensionNumbers& dnums, int64_t& m, int64_t& n,
+                   int64_t& k) {
+  if (!lhs_shape.IsArray() || !rhs_shape.IsArray()) {
+    return false;
+  }
+  int64_t b = 1;
+  for (int64_t dim : dnums.lhs_batch_dimensions()) {
+    if (dim < 0 || dim >= static_cast<int64_t>(lhs_shape.dimensions().size())) {
+      return false;
+    }
+    b *= lhs_shape.dimensions(dim);
+  }
+  k = 1;
+  for (int64_t dim : dnums.lhs_contracting_dimensions()) {
+    if (dim < 0 || dim >= static_cast<int64_t>(lhs_shape.dimensions().size())) {
+      return false;
+    }
+    k *= lhs_shape.dimensions(dim);
+  }
+  const int64_t denom = b * k;
+  if (denom <= 0) {
+    return false;
+  }
+  m = ShapeUtil::ElementsIn(lhs_shape) / denom;
+  n = ShapeUtil::ElementsIn(rhs_shape) / denom;
+  return m > 0 && n > 0;
+}
+
+bool IsSmallOrSkinnyGemmFusion(const HloInstruction& instr) {
+  if (instr.opcode() != HloOpcode::kFusion) {
+    return true;
+  }
+  const HloComputation* fused_comp = instr.fused_instructions_computation();
+  const HloInstruction* dot_instr = hlo_query::GetFirstInstructionWithOpcode(
+      *fused_comp, {HloOpcode::kDot, HloOpcode::kScaledDot});
+  if (dot_instr == nullptr) {
+    return true;
+  }
+  const DotDimensionNumbers* dnums = nullptr;
+  if (const auto* dot = DynCast<HloDotInstruction>(dot_instr)) {
+    dnums = &dot->dot_dimension_numbers();
+  } else if (const auto* scaled_dot =
+                 DynCast<HloScaledDotInstruction>(dot_instr)) {
+    dnums = &scaled_dot->dot_dimension_numbers();
+  }
+  if (dnums == nullptr) {
+    return true;
+  }
+  int64_t m = 0, n = 0, k = 0;
+  if (!ExtractDotMNK(dot_instr->operand(0)->shape(),
+                     dot_instr->operand(1)->shape(), *dnums, m, n, k)) {
+    return true;
+  }
+  return m < 64 || n < 64 || k < 64;
+}
 
 // Replaces the fusion instruction with the instructions from the fissioned
 // computation.
@@ -165,8 +235,22 @@ FissionBackend::GetSupportedConfigs(const HloInstruction& instr) {
   if (fissioned_instrs.instructions.empty()) {
     return std::vector<std::unique_ptr<BackendConfig>>();
   }
-  return codegen_backend_->GetSupportedConfigs(
-      *fissioned_instrs.instructions[0]);
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<std::unique_ptr<BackendConfig>> configs,
+      codegen_backend_->GetSupportedConfigs(*fissioned_instrs.instructions[0]));
+  if (FastAutotuneEnabled()) {
+    if (backend() == autotuner::Backend::CUBLASLT_FISSION &&
+        debug_options().xla_gpu_blas_max_algorithms() == 0) {
+      const size_t cap = IsSmallOrSkinnyGemmFusion(instr) ? 2 : 1;
+      if (configs.size() > cap) {
+        configs.resize(cap);
+      }
+    } else if (backend() == autotuner::Backend::CUDNN_FISSION &&
+               configs.size() > 1) {
+      configs.resize(1);
+    }
+  }
+  return configs;
 }
 
 absl::StatusOr<std::vector<std::optional<absl::Duration>>>

@@ -16,9 +16,11 @@ limitations under the License.
 #include "xla/hlo/transforms/copy_insertion.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -68,6 +70,14 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
 
 bool IsReadonlyEntryParameterValue(const HloValue& value) {
   const HloComputation* computation = value.defining_instruction()->parent();
@@ -262,34 +272,59 @@ bool IsImplicitNonCopyable(const HloInstruction* instruction) {
          opcode == HloOpcode::kCopyStart;
 }
 
-// Returns whether the instruction produces explicit buffer values or uses
-// explicit buffer values.
-bool IsExplicitNonCopyable(const HloInstruction* instruction) {
-  auto has_buffer = [](const Shape& shape) {
-    bool has_buffer = false;
-    ShapeUtil::ForEachSubshape(
-        shape, [&](const Shape& subshape, const ShapeIndex& index) {
-          if (subshape.IsBuffer()) {
-            has_buffer = true;
-          }
-        });
-    return has_buffer;
-  };
-  if (has_buffer(instruction->shape())) {
-    return true;
+bool ShapeHasBuffer(const Shape& shape) {
+  if (!shape.IsTuple()) {
+    return shape.IsBuffer();
   }
-  for (auto* operand : instruction->operands()) {
-    if (has_buffer(operand->shape())) {
+  for (const Shape& subshape : shape.tuple_shapes()) {
+    if (ShapeHasBuffer(subshape)) {
       return true;
     }
   }
   return false;
 }
 
-// Returns true if the instruction produces non-copyable results.
-bool IsNonCopyable(const HloInstruction* instruction) {
-  return IsImplicitNonCopyable(instruction) ||
-         IsExplicitNonCopyable(instruction);
+// Returns whether the instruction produces explicit buffer values or uses
+// explicit buffer values.
+bool IsExplicitNonCopyable(const HloInstruction* instruction) {
+  if (ShapeHasBuffer(instruction->shape())) {
+    return true;
+  }
+  for (const HloInstruction* operand : instruction->operands()) {
+    if (ShapeHasBuffer(operand->shape())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Memoized variant of IsNonCopyable for scanning all instructions in a
+// computation without repeatedly traversing large tuple operand shapes.
+bool IsNonCopyable(
+    const HloInstruction* instruction,
+    absl::flat_hash_map<const HloInstruction*, bool>& shape_has_buffer_cache) {
+  if (IsImplicitNonCopyable(instruction)) {
+    return true;
+  }
+  auto has_buffer_cached = [&](const HloInstruction* inst) -> bool {
+    if (!inst->shape().IsTuple()) {
+      return inst->shape().IsBuffer();
+    }
+    auto [it, inserted] = shape_has_buffer_cache.try_emplace(inst, false);
+    if (inserted) {
+      it->second = ShapeHasBuffer(inst->shape());
+    }
+    return it->second;
+  };
+  if (has_buffer_cached(instruction)) {
+    return true;
+  }
+  for (const HloInstruction* operand : instruction->operands()) {
+    if (has_buffer_cached(operand)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Returns true if the value at the given index in the while init is a
@@ -351,6 +386,95 @@ bool IndicesToCopyForWhile(const HloDataflowAnalysis& dataflow,
       should_copy = dataflow.GetUniqueValueAt(xla_while, index) !=
                     dataflow.GetUniqueValueAt(init, index);
     }
+    any_copies |= should_copy;
+  }
+  return any_copies;
+}
+
+// Traces `root` at `index` backward through pure kTuple / kGetTupleElement /
+// kBitcast ops. Returns the underlying (instruction, shape_index).
+std::pair<const HloInstruction*, ShapeIndex> TraceThroughTupleAndBitcast(
+    const HloInstruction* root, ShapeIndex index) {
+  const HloInstruction* curr = root;
+  while (true) {
+    if (curr->opcode() == HloOpcode::kTuple && !index.empty()) {
+      const int64_t elem_idx = index.front();
+      index.pop_front();
+      curr = curr->operand(elem_idx);
+      continue;
+    }
+    if (curr->opcode() == HloOpcode::kGetTupleElement) {
+      index.push_front(curr->tuple_index());
+      curr = curr->operand(0);
+      continue;
+    }
+    if (curr->opcode() == HloOpcode::kBitcast) {
+      curr = curr->operand(0);
+      continue;
+    }
+    return {curr, std::move(index)};
+  }
+}
+
+// Fast local passthrough check for kWhile loop bodies used during Step 1
+// (conservative copy insertion): returns true iff `body->root_instruction()` at
+// `index` traces purely through kTuple / kGetTupleElement / kBitcast ops back
+// to `body->parameter_instruction(0)` at the exact same `index` (or a pure
+// swizzle cycle whose slots all share the exact same underlying `init` value).
+// Any leaf where this returns false is conservatively copied (and elided in
+// Step 2 if safe), avoiding a full-module HloDataflowAnalysis pass in Step 1.
+bool WhileBodyPassesThrough(const HloInstruction* init,
+                            const HloComputation* body,
+                            const ShapeIndex& index) {
+  const HloInstruction* param = body->parameter_instruction(0);
+  auto [def, src_index] =
+      TraceThroughTupleAndBitcast(body->root_instruction(), index);
+  if (def != param) {
+    return false;
+  }
+  if (src_index == index) {
+    return true;
+  }
+  // Pure swizzle: check if every slot in the swizzle cycle traces to the exact
+  // same underlying instruction/subindex in `init` (so the HloValueSet has
+  // cardinality 1 across all iterations).
+  auto init_target = TraceThroughTupleAndBitcast(init, index);
+  ShapeIndex cur = std::move(src_index);
+  constexpr int kMaxSwizzleHops = 64;
+  for (int hop = 0; hop < kMaxSwizzleHops; ++hop) {
+    if (TraceThroughTupleAndBitcast(init, cur) != init_target) {
+      return false;
+    }
+    if (cur == index) {
+      return true;
+    }
+    auto [next_def, next_idx] =
+        TraceThroughTupleAndBitcast(body->root_instruction(), cur);
+    if (next_def != param) {
+      return false;
+    }
+    cur = std::move(next_idx);
+  }
+  return false;
+}
+
+bool IndicesToCopyForWhileFast(const HloInstruction* xla_while,
+                               ShapeTree<bool>* indices_to_copy) {
+  DCHECK(ShapeUtil::Compatible(indices_to_copy->shape(), xla_while->shape()));
+
+  bool any_copies = false;
+  const HloInstruction* init = xla_while->operand(0);
+  const HloComputation* body = xla_while->while_body();
+  for (auto& pair : *indices_to_copy) {
+    const ShapeIndex& index = pair.first;
+    bool& should_copy = pair.second;
+    const Shape& subshape = ShapeUtil::GetSubshape(xla_while->shape(), index);
+    if (subshape.IsTuple() || subshape.IsToken() ||
+        IsNonCopyableInWhileInit(init, index)) {
+      should_copy = false;
+      continue;
+    }
+    should_copy = !WhileBodyPassesThrough(init, body, index);
     any_copies |= should_copy;
   }
   return any_copies;
@@ -630,31 +754,55 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
   return curr == single_reader || curr == param_gte;
 }
 
-// Only such a while makes AddCopiesForWhile read HloBuffers.
+// Prescans non-fusion, non-async computations to determine whether
+// AddCopiesToResolveInterference needs HloDataflowAnalysis or HloAliasAnalysis.
+// Only kWhile and kConditional read the dataflow analysis, and only a kWhile
+// annotated with xla_disable_while_loop_copies reads HloBuffers.
 // LINT.IfChange(disabled_copies_prescan)
-bool HasWhileWithDisabledCopies(const HloModule& module) {
-  for (const HloComputation* computation : module.computations()) {
+struct ControlFlowPrescan {
+  bool has_while = false;
+  bool has_conditional = false;
+  bool has_while_with_disabled_copies = false;
+};
+
+ControlFlowPrescan PrescanControlFlowOps(
+    const std::vector<HloComputation*>& nonfusion_computations) {
+  ControlFlowPrescan result;
+  for (const HloComputation* computation : nonfusion_computations) {
+    if (computation->IsAsyncComputation()) {
+      continue;
+    }
     for (const HloInstruction* instruction : computation->instructions()) {
-      if (instruction->opcode() == HloOpcode::kWhile &&
-          frontend::HasDisableWhileLoopCopiesAttr(instruction)) {
-        return true;
+      if (instruction->opcode() == HloOpcode::kWhile) {
+        result.has_while = true;
+        if (frontend::HasDisableWhileLoopCopiesAttr(instruction)) {
+          result.has_while_with_disabled_copies = true;
+          return result;
+        }
+      } else if (instruction->opcode() == HloOpcode::kConditional) {
+        result.has_conditional = true;
       }
     }
   }
-  return false;
+  return result;
 }
 // LINT.ThenChange(:disabled_copies_buffer_reads)
 
 // `alias_analysis` is only consulted for a while annotated with
-// xla_disable_while_loop_copies and may be null otherwise.
-absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
+// xla_disable_while_loop_copies and may be null otherwise. `dataflow` may be
+// null under FastAutotuneEnabled() when using local passthrough analysis.
+absl::Status AddCopiesForWhile(const HloDataflowAnalysis* dataflow,
                                const HloAliasAnalysis* alias_analysis,
                                HloInstruction* xla_while) {
   VLOG(2) << "Adding copies for kWhile instruction " << xla_while->name();
   TF_RET_CHECK(xla_while->opcode() == HloOpcode::kWhile);
 
   ShapeTree<bool> indices_to_copy(xla_while->shape());
-  IndicesToCopyForWhile(dataflow, xla_while, &indices_to_copy);
+  if (dataflow != nullptr) {
+    IndicesToCopyForWhile(*dataflow, xla_while, &indices_to_copy);
+  } else {
+    IndicesToCopyForWhileFast(xla_while, &indices_to_copy);
+  }
 
   // LINT.IfChange(disabled_copies_buffer_reads)
   if (frontend::HasDisableWhileLoopCopiesAttr(xla_while)) {
@@ -786,29 +934,40 @@ absl::Status AddCopiesForAliasedInputOutputs(
                                         execution_threads)) {
     return absl::OkStatus();
   }
-  HloInstruction* root = entry->root_instruction();
 
+  // Group aliases by parameter in a single pass so we exit immediately when
+  // there are no aliases and avoid O(num_parameters * num_aliases) scans.
+  struct ParamAliasEntry {
+    ShapeIndex output_index;
+    ShapeIndex param_index;
+  };
+  absl::flat_hash_map<int64_t, std::vector<ParamAliasEntry>> aliases_by_param;
+  module->input_output_alias_config().ForEachAlias(
+      [&](const ShapeIndex& output_index,
+          const HloInputOutputAliasConfig::Alias& alias) {
+        aliases_by_param[alias.parameter_number].push_back(
+            {output_index, alias.parameter_index});
+      });
+  if (aliases_by_param.empty()) {
+    return absl::OkStatus();
+  }
+
+  HloInstruction* root = entry->root_instruction();
   ShapeTree<bool> output_indices_to_copy(root->shape());
   std::vector<std::optional<ShapeTree<HloInstruction*>>> copied_parameters(
       entry->num_parameters());
   bool has_alias = false;
   for (auto* param : entry->parameter_instructions()) {
-    bool param_has_alias = false;
-    ShapeTree<bool> param_indices_to_copy(param->shape());
-
-    module->input_output_alias_config().ForEachAlias(
-        [&](const ShapeIndex& output_index,
-            const HloInputOutputAliasConfig::Alias& alias) {
-          if (alias.parameter_number == param->parameter_number()) {
-            param_has_alias = true;
-            *(param_indices_to_copy.mutable_element(alias.parameter_index)) =
-                true;
-            *(output_indices_to_copy.mutable_element(output_index)) = true;
-          }
-        });
-
-    if (!param_has_alias) {
+    auto alias_it = aliases_by_param.find(param->parameter_number());
+    if (alias_it == aliases_by_param.end()) {
       continue;
+    }
+
+    ShapeTree<bool> param_indices_to_copy(param->shape());
+    for (const ParamAliasEntry& entry_alias : alias_it->second) {
+      *(param_indices_to_copy.mutable_element(entry_alias.param_index)) = true;
+      *(output_indices_to_copy.mutable_element(entry_alias.output_index)) =
+          true;
     }
 
     TF_RET_CHECK(param->parameter_number() < entry->num_parameters());
@@ -1482,48 +1641,67 @@ absl::Status CopyInsertion::AddCopiesForNonCopyableTransitions(
 absl::Status CopyInsertion::AddCopiesToResolveInterference(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Only the xla_disable_while_loop_copies branch of AddCopiesForWhile reads
-  // HloBuffers; everything else reads the dataflow analysis.
+  std::vector<HloComputation*> nonfusion_computations =
+      module->MakeNonfusionComputations(execution_threads);
+  // Only kWhile and kConditional read the dataflow analysis, and only the
+  // xla_disable_while_loop_copies branch of AddCopiesForWhile reads HloBuffers.
   // HloAliasAnalysis::Run calls HloDataflowAnalysis::Run(*module,
   // /*ssa_form=*/true, /*bitcast_defines_value=*/false) and passes alias_info_
   // only to CreateBuffers, so the same two booleans below yield the identical
   // dataflow analysis. The analysis is built before the walk on purpose: copies
   // inserted by earlier iterations would change the buffers a later build
   // would see.
+  ControlFlowPrescan prescan = PrescanControlFlowOps(nonfusion_computations);
   std::unique_ptr<HloAliasAnalysis> alias_analysis;
   std::unique_ptr<HloDataflowAnalysis> owned_dataflow;
   const HloDataflowAnalysis* dataflow = nullptr;
-  if (HasWhileWithDisabledCopies(*module)) {
-    ABSL_ASSIGN_OR_RETURN(alias_analysis,
-                          HloAliasAnalysis::Run(module, alias_info_));
+  if (prescan.has_while_with_disabled_copies) {
+    ABSL_ASSIGN_OR_RETURN(
+        alias_analysis,
+        HloAliasAnalysis::Run(module, alias_info_, /*is_passthrough=*/nullptr,
+                              /*skip_fusion_computations=*/true));
     dataflow = &alias_analysis->dataflow_analysis();
-  } else {
-    ABSL_ASSIGN_OR_RETURN(owned_dataflow, HloDataflowAnalysis::Run(
-                                              *module, /*ssa_form=*/true,
-                                              /*bitcast_defines_value=*/false));
+  } else if (prescan.has_conditional ||
+             (prescan.has_while && !FastAutotuneEnabled())) {
+    ABSL_ASSIGN_OR_RETURN(
+        owned_dataflow,
+        HloDataflowAnalysis::Run(
+            *module, /*ssa_form=*/true,
+            /*bitcast_defines_value=*/false,
+            /*execution_threads=*/{},
+            /*propagate_through_calls=*/true,
+            /*precompute_uses=*/std::nullopt,
+            /*propagate_through_control_flow=*/true,
+            /*is_passthrough=*/nullptr,
+            /*skip_fusion_computations=*/true));
     dataflow = owned_dataflow.get();
   }
-  for (HloComputation* computation :
-       module->MakeNonfusionComputations(execution_threads)) {
+  absl::flat_hash_map<const HloInstruction*, bool> shape_has_buffer_cache;
+  for (HloComputation* computation : nonfusion_computations) {
     if (computation->IsAsyncComputation()) {
       continue;
     }
-    for (HloInstruction* instruction :
-         computation->MakeInstructionPostOrder()) {
+    bool comp_has_disjoint_loop = false;
+    for (const HloInstruction* caller :
+         computation->caller_instructions(HloOpcode::kWhile)) {
+      if (frontend::HasDisjointReadWriteRegionsAttr(caller)) {
+        comp_has_disjoint_loop = true;
+        break;
+      }
+    }
+    std::vector<HloInstruction*> instructions(
+        computation->instructions().begin(), computation->instructions().end());
+    for (HloInstruction* instruction : instructions) {
       if (instruction->opcode() == HloOpcode::kWhile) {
         ABSL_RETURN_IF_ERROR(
-            AddCopiesForWhile(*dataflow, alias_analysis.get(), instruction));
+            AddCopiesForWhile(dataflow, alias_analysis.get(), instruction));
       } else if (instruction->opcode() == HloOpcode::kConditional) {
         ABSL_RETURN_IF_ERROR(AddCopiesForConditional(*dataflow, instruction));
-      } else if (IsNonCopyable(instruction)) {
+      } else if (IsNonCopyable(instruction, shape_has_buffer_cache)) {
         // We currently assume that we don't have a custom-call with
         // output-to-operand aliases for both buffers and non-buffers.
         ABSL_RETURN_IF_ERROR(AddCopiesForNonCopyableTransitions(instruction));
       } else {
-        // When an operand is a tuple, we avoid copying the operand multiple
-        // times by recording and checking the operand number of operands that
-        // have been copied.
-        absl::flat_hash_set<int64_t> copied_operands;
         HloOpcode op_code = instruction->opcode();
         int64_t nr_previous_bound_operands = 0;
         const HloInstruction* instr_to_get_aliases = instruction;
@@ -1551,8 +1729,16 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
           }
         }
 
-        for (const auto& operand_and_output_index :
-             alias_info_->GetInPlaceInputOutputPairs(instr_to_get_aliases)) {
+        auto in_place_pairs =
+            alias_info_->GetInPlaceInputOutputPairs(instr_to_get_aliases);
+        if (in_place_pairs.empty()) {
+          continue;
+        }
+        // When an operand is a tuple, we avoid copying the operand multiple
+        // times by recording and checking the operand number of operands that
+        // have been copied.
+        absl::flat_hash_set<int64_t> copied_operands;
+        for (const auto& operand_and_output_index : in_place_pairs) {
           const HloOperandIndex& operand_index = operand_and_output_index.first;
           int64_t logical_operand_number = operand_index.operand_number;
           int64_t operand_index_in_this_intr = logical_operand_number;
@@ -1589,18 +1775,7 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
           // xla_disjoint_read_write_regions, as fusion may wrap companion
           // dynamic-slice readers into fusions without preserving the
           // attribute on every user.
-          bool has_disjoint_loop = false;
-          if (instruction->parent() != nullptr) {
-            for (const HloInstruction* caller :
-                 instruction->parent()->caller_instructions(
-                     HloOpcode::kWhile)) {
-              if (frontend::HasDisjointReadWriteRegionsAttr(caller)) {
-                has_disjoint_loop = true;
-                break;
-              }
-            }
-          }
-          if (has_disjoint_loop ||
+          if (comp_has_disjoint_loop ||
               (frontend::HasDisjointReadWriteRegionsAttr(instruction) &&
                absl::c_all_of(
                    instruction->operand(operand_index_in_this_intr)->users(),
@@ -1641,8 +1816,10 @@ absl::Status CopyInsertion::AddSpecialCaseCopies(
     const CallGraph& call_graph,
     const absl::flat_hash_set<absl::string_view>& execution_threads,
     HloModule* module, CustomBufferAnalysisFn custom_buffer_analysis) {
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                        HloAliasAnalysis::Run(module, alias_info_));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloAliasAnalysis> alias_analysis,
+      HloAliasAnalysis::Run(module, alias_info_, /*is_passthrough=*/nullptr,
+                            /*skip_fusion_computations=*/true));
   ABSL_ASSIGN_OR_RETURN(
       HloInstructionMap<ShapeTree<bool>> instructions_to_copy,
       ComputeSpecialCaseCopies(call_graph, execution_threads, module,
@@ -1659,11 +1836,20 @@ CopyInsertion::ComputeSpecialCaseCopies(
   // Identify which shape indices of which instructions need to be copied. Store
   // these results in 'instructions_to_copy'.
   HloInstructionMap<ShapeTree<bool>> instructions_to_copy;
-  auto add_index_to_copy = [&instructions_to_copy, &call_graph](
+  absl::flat_hash_map<const HloComputation*, bool> while_loop_copy_disabled;
+  auto add_index_to_copy = [&instructions_to_copy, &call_graph,
+                            &while_loop_copy_disabled](
                                HloInstruction* instruction,
                                const ShapeIndex& index) {
-    if (IsWhileLoopCopyDisabled(instruction, call_graph)) {
-      return;
+    if (instruction->parent() != nullptr) {
+      auto [disabled_it, inserted] =
+          while_loop_copy_disabled.try_emplace(instruction->parent(), false);
+      if (inserted) {
+        disabled_it->second = IsWhileLoopCopyDisabled(instruction, call_graph);
+      }
+      if (disabled_it->second) {
+        return;
+      }
     }
     // Buffers are non-copyable and needed copies are added to transition
     // in and out non-copyable values.
@@ -1693,56 +1879,94 @@ CopyInsertion::ComputeSpecialCaseCopies(
     *it->second.mutable_element(index) = true;
   };
 
-  // Iterate through values of all constants and entry parameters. These values
-  // are special because they are held in read-only buffers. If any of these
-  // values share a buffer with other values (for example, the init value of a
-  // while is a constant) then copy the value at its definition and replace all
-  // its uses with the copy.
-  // Also, locate all input-output aliasing violations for operations that
-  // cannot be done in place. Such aliasing can be created when some copies are
-  // removed too aggressively by CopyRemoval.
-  for (const HloValue* value : alias_analysis.dataflow_analysis().values()) {
-    const HloBuffer& buffer = alias_analysis.GetBufferContainingValue(*value);
-    if (buffer.values().size() > 1 && ValueIsReadOnly(*value)) {
-      VLOG(2) << "Value " << value->ToShortString()
-              << " is read only, but its buffer contains more than one value. "
-                 "Copying.";
-      add_index_to_copy(value->defining_instruction(), value->defining_index());
+  // Iterate through buffers containing more than one HloValue. Single-value
+  // buffers cannot trigger read-only buffer sharing or same-instruction
+  // aliasing violations, so iterating buffers directly skips hash lookups and
+  // inner loops for the vast majority of values.
+  for (const HloBuffer& buffer : alias_analysis.buffers()) {
+    if (buffer.values().size() <= 1) {
+      continue;
     }
 
-    for (const HloValue* value2 : buffer.values()) {
-      // Find HloValues that share a position and use, which would cause the use
-      // and operand to share buffers. Check if this is allowed and insert a
-      // copy if it isn't.
-      if (value2 == value) {
+    absl::flat_hash_map<const HloInstruction*,
+                        absl::InlinedVector<const HloValue*, 2>>
+        defining_values_by_instr;
+    const bool use_instr_map = buffer.values().size() > 4;
+    if (use_instr_map) {
+      defining_values_by_instr.reserve(buffer.values().size());
+      for (const HloValue* v : buffer.values()) {
+        defining_values_by_instr[v->defining_instruction()].push_back(v);
+      }
+    }
+
+    auto check_use_against_value2 = [&](const HloUse& use,
+                                        const HloValue* value2) {
+      HloPosition position = value2->defining_position();
+      VLOG(3) << "Same instruction: " << position.instruction->ToString();
+      if ((use.instruction->opcode() == HloOpcode::kAsyncUpdate ||
+           use.instruction->opcode() == HloOpcode::kAsyncDone) &&
+          use.operand_number == 0) {
+        return;
+      }
+      if (!alias_analysis.dataflow_analysis().CanShareOperandBufferWithUser(
+              /*operand=*/use.instruction->mutable_operand(use.operand_number),
+              /*operand_index=*/use.operand_index,
+              /*user=*/position.instruction,
+              /*user_index=*/position.index, alias_info_)) {
+        VLOG(2) << "Adding back copy: "
+                << use.instruction->operand(use.operand_number)->ToString()
+                << "@" << use.operand_index.ToString()
+                << " instr: " << position.instruction->ToString() << "@"
+                << position.index;
+        add_index_to_copy(use.instruction->mutable_operand(use.operand_number),
+                          use.operand_index);
+      }
+    };
+
+    for (const HloValue* value : buffer.values()) {
+      // Values defined inside fusion computations are never copied directly
+      // (all their uses stay inside the same fusion computation and
+      // add_index_to_copy skips fusion computations).
+      if (value->defining_instruction()->parent()->IsFusionComputation()) {
         continue;
       }
-      HloPosition position = value2->defining_position();
-      for (const HloUse& use : value->GetUses()) {
-        // We already handle the copy of pin custom-call operands and shouldn't
-        // add another copy here.
-        if (!use.instruction->IsCustomCall(kPinCustomCallTarget) &&
-            use.instruction == position.instruction) {
-          VLOG(3) << "Same instruction: " << position.instruction->ToString();
-          if ((use.instruction->opcode() == HloOpcode::kAsyncUpdate ||
-               use.instruction->opcode() == HloOpcode::kAsyncDone) &&
-              use.operand_number == 0) {
+      if (ValueIsReadOnly(*value)) {
+        VLOG(2) << "Value " << value->ToShortString()
+                << " is read only, but its buffer contains more than one "
+                   "value. Copying.";
+        add_index_to_copy(value->defining_instruction(),
+                          value->defining_index());
+      }
+
+      if (use_instr_map) {
+        for (const HloUse& use : value->GetUses()) {
+          // We already handle the copy of pin custom-call operands and
+          // shouldn't add another copy here.
+          if (use.instruction->IsCustomCall(kPinCustomCallTarget)) {
             continue;
           }
-          if (!alias_analysis.dataflow_analysis().CanShareOperandBufferWithUser(
-                  /*operand=*/use.instruction->mutable_operand(
-                      use.operand_number),
-                  /*operand_index=*/use.operand_index,
-                  /*user=*/position.instruction,
-                  /*user_index=*/position.index, alias_info_)) {
-            VLOG(2) << "Adding back copy: "
-                    << use.instruction->operand(use.operand_number)->ToString()
-                    << "@" << use.operand_index.ToString()
-                    << " instr: " << position.instruction->ToString() << "@"
-                    << position.index;
-            add_index_to_copy(
-                use.instruction->mutable_operand(use.operand_number),
-                use.operand_index);
+          auto it = defining_values_by_instr.find(use.instruction);
+          if (it == defining_values_by_instr.end()) {
+            continue;
+          }
+          for (const HloValue* value2 : it->second) {
+            if (value2 == value) {
+              continue;
+            }
+            check_use_against_value2(use, value2);
+          }
+        }
+      } else {
+        for (const HloValue* value2 : buffer.values()) {
+          if (value2 == value) {
+            continue;
+          }
+          const HloInstruction* def_inst = value2->defining_instruction();
+          for (const HloUse& use : value->GetUses()) {
+            if (!use.instruction->IsCustomCall(kPinCustomCallTarget) &&
+                use.instruction == def_inst) {
+              check_use_against_value2(use, value2);
+            }
           }
         }
       }
@@ -1756,6 +1980,9 @@ CopyInsertion::ComputeSpecialCaseCopies(
 
   // Identify copies which must be added at root instructions
   for (HloComputation* computation : module->computations(execution_threads)) {
+    if (computation->IsFusionComputation()) {
+      continue;
+    }
     const CallGraphNode& node = call_graph.GetNode(computation);
     if (node.context() == CallContext::kEmbedded) {
       continue;
@@ -1765,58 +1992,86 @@ CopyInsertion::ComputeSpecialCaseCopies(
         GetSpecialCaseCopyPolicy(node, module, computation);
     HloInstruction* root = computation->root_instruction();
 
+    const bool has_conditional_caller = absl::c_any_of(
+        node.caller_callsites(), [](const CallSite& callsite) {
+          return callsite.instruction()->opcode() == HloOpcode::kConditional;
+        });
+    const bool may_copy_replicated =
+        policy.copy_root_replicated_buffers || has_conditional_caller;
+
     // Mark nondistinct/ambiguous indices.
-    absl::flat_hash_map<const HloBuffer*, ShapeIndex> seen;
-    ShapeUtil::ForEachSubshape(
-        root->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
-          bool copy_replicated =
-              policy.copy_root_replicated_buffers ||
-              ShouldCopyConditionalRootAt(node, alias_analysis, index);
-          std::vector<const HloBuffer*> buffers_at_index =
-              alias_analysis.ComputeBuffersAt(root, index);
-          bool buffer_seen_before = false;
-          for (const HloBuffer* buffer : buffers_at_index) {
-            buffer_seen_before |= !seen.emplace(buffer, index).second;
-          }
+    if (!may_copy_replicated) {
+      for (const auto& [index, value_set] :
+           alias_analysis.dataflow_analysis().GetInstructionValueSet(root)) {
+        if (value_set.values().size() <= 1) {
+          continue;
+        }
+        std::vector<const HloBuffer*> buffers_at_index =
+            alias_analysis.ComputeBuffersAt(root, index);
+        if (buffers_at_index.size() > 1) {
+          VLOG(2) << "Index " << index << " of computation "
+                  << computation->name() << " (" << root->name()
+                  << ") has ambiguous or non-distinct buffer. Copying.";
+          add_index_to_copy(root, index);
+        }
+      }
+    } else {
+      absl::flat_hash_map<const HloBuffer*, ShapeIndex> seen;
+      ShapeUtil::ForEachSubshape(
+          root->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+            bool copy_replicated =
+                policy.copy_root_replicated_buffers ||
+                (has_conditional_caller &&
+                 ShouldCopyConditionalRootAt(node, alias_analysis, index));
+            std::vector<const HloBuffer*> buffers_at_index =
+                alias_analysis.ComputeBuffersAt(root, index);
+            bool buffer_seen_before = false;
+            for (const HloBuffer* buffer : buffers_at_index) {
+              buffer_seen_before |= !seen.emplace(buffer, index).second;
+            }
 
-          if (buffer_seen_before && copy_replicated &&
-              computation == module->entry_computation() &&
-              module->input_output_alias_config().OutputHasAlias(index) &&
-              buffers_at_index.size() == 1) {
-            std::optional<HloInputOutputAliasConfig::Alias> alias =
-                module->input_output_alias_config().GetAliasedParameter(index);
-            CHECK(alias) << "Alias does not exist";
-            const ShapeIndex& other_index = seen[buffers_at_index[0]];
-            VLOG(2) << "Output indices " << index.ToString() << " and "
-                    << other_index.ToString() << " are both aliased to "
-                    << alias->parameter_number << " copying " << other_index;
-            add_index_to_copy(root, other_index);
-            // `index` now owns the buffer, so a later repeat of the buffer must
-            // copy `index` rather than `other_index` again.
-            seen[buffers_at_index[0]] = index;
-            return;
-          }
+            if (buffer_seen_before && copy_replicated &&
+                computation == module->entry_computation() &&
+                module->input_output_alias_config().OutputHasAlias(index) &&
+                buffers_at_index.size() == 1) {
+              std::optional<HloInputOutputAliasConfig::Alias> alias =
+                  module->input_output_alias_config().GetAliasedParameter(
+                      index);
+              CHECK(alias) << "Alias does not exist";
+              const ShapeIndex& other_index = seen[buffers_at_index[0]];
+              VLOG(2) << "Output indices " << index.ToString() << " and "
+                      << other_index.ToString() << " are both aliased to "
+                      << alias->parameter_number << " copying " << other_index;
+              add_index_to_copy(root, other_index);
+              // `index` now owns the buffer, so a later repeat of the buffer
+              // must copy `index` rather than `other_index` again.
+              seen[buffers_at_index[0]] = index;
+              return;
+            }
 
-          if (buffers_at_index.size() > 1 ||
-              (buffer_seen_before && copy_replicated)) {
-            VLOG(2) << "Index " << index << " of computation "
-                    << computation->name() << " (" << root->name()
-                    << ") has ambiguous or non-distinct buffer. Copying.";
+            if (buffers_at_index.size() > 1 ||
+                (buffer_seen_before && copy_replicated)) {
+              VLOG(2) << "Index " << index << " of computation "
+                      << computation->name() << " (" << root->name()
+                      << ") has ambiguous or non-distinct buffer. Copying.";
+              add_index_to_copy(root, index);
+            }
+          });
+    }
+
+    if (policy.copy_parameters_and_constants) {
+      for (const auto& pair :
+           alias_analysis.dataflow_analysis().GetInstructionValueSet(root)) {
+        const ShapeIndex& index = pair.first;
+        const HloValueSet& value_set = pair.second;
+        for (const HloValue* value : value_set.values()) {
+          if (ShouldCopyRootValue(*value, policy)) {
+            VLOG(2) << "Root of (" << root->name() << ") of computation("
+                    << computation->name()
+                    << ") has constant or parameter value at index " << index
+                    << ". Copying.";
             add_index_to_copy(root, index);
           }
-        });
-
-    for (const auto& pair :
-         alias_analysis.dataflow_analysis().GetInstructionValueSet(root)) {
-      const ShapeIndex& index = pair.first;
-      const HloValueSet& value_set = pair.second;
-      for (const HloValue* value : value_set.values()) {
-        if (ShouldCopyRootValue(*value, policy)) {
-          VLOG(2) << "Root of (" << root->name() << ") of computation("
-                  << computation->name()
-                  << ") has constant or parameter value at index " << index
-                  << ". Copying.";
-          add_index_to_copy(root, index);
         }
       }
     }
@@ -1855,10 +2110,527 @@ static int64_t GetNumExistingCopies(
   return num_existing_copies;
 }
 
-absl::Status CopyInsertion::RemoveUnnecessaryCopies(
+namespace {
+
+absl::StatusOr<HloInstruction*> RemoveWholeTupleLocal(HloInstruction* tuple) {
+  if (tuple->get_frontend_attribute(kDisableTupleSimplifierAttribute) ==
+      "true") {
+    return nullptr;
+  }
+  HloInstruction* top_tuple = nullptr;
+  for (int64_t operand_number = 0; operand_number < tuple->operand_count();
+       ++operand_number) {
+    HloInstruction* operand = tuple->mutable_operand(operand_number);
+    if (operand->opcode() != HloOpcode::kGetTupleElement ||
+        operand->tuple_index() != operand_number) {
+      return nullptr;
+    }
+    if (top_tuple == nullptr) {
+      top_tuple = operand->mutable_operand(0);
+      if (!ShapeUtil::Compatible(top_tuple->shape(), tuple->shape())) {
+        return nullptr;
+      }
+    } else if (top_tuple != operand->operand(0)) {
+      return nullptr;
+    }
+  }
+  if (top_tuple == nullptr) {
+    return nullptr;
+  }
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                        tuple->parent()->ReplaceInstruction(
+                            tuple, top_tuple, /*preserve_sharding=*/true));
+  return changed ? top_tuple : nullptr;
+}
+
+absl::StatusOr<bool> SimplifyTuplesOnComputation(HloComputation* computation) {
+  bool changed = false;
+  for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
+    if (instruction->opcode() == HloOpcode::kTuple) {
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * instr,
+                            RemoveWholeTupleLocal(instruction));
+      if (instr != nullptr) {
+        changed = true;
+      }
+    } else if (instruction->opcode() == HloOpcode::kGetTupleElement) {
+      auto [ancestor, index] = instruction->LatestNonGteAncestorAndIndex();
+      if (ancestor == instruction) {
+        continue;
+      }
+      HloInstruction* replacement = ancestor;
+      for (int i = 0; i < index.size(); ++i) {
+        if (replacement->opcode() != HloOpcode::kTuple) {
+          replacement = nullptr;
+          break;
+        }
+        replacement = replacement->mutable_operand(index[i]);
+      }
+      if (replacement != nullptr) {
+        ABSL_ASSIGN_OR_RETURN(bool replaced,
+                              computation->ReplaceInstruction(
+                                  instruction, replacement,
+                                  /*preserve_sharding=*/true,
+                                  /*relay_control_dependency=*/true));
+        changed |= replaced;
+      }
+    }
+  }
+  return changed;
+}
+
+// Runs tuple simplification and dead-instruction elimination only on the
+// non-fusion computations actually mutated by CopyInsertion, avoiding full
+// module scans over thousands of untouched fusion computations.
+absl::Status SimplifyTuplesAndDceOnComputations(
+    HloModule* module,
+    const absl::flat_hash_set<HloComputation*>& modified_computations,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  if (modified_computations.empty()) {
+    return absl::OkStatus();
+  }
+  bool changed = false;
+  for (HloComputation* computation : modified_computations) {
+    if (!HloInstruction::IsThreadIncluded(computation->execution_thread(),
+                                          execution_threads)) {
+      continue;
+    }
+    ABSL_ASSIGN_OR_RETURN(bool tuples_changed,
+                          SimplifyTuplesOnComputation(computation));
+    ABSL_ASSIGN_OR_RETURN(bool dce_changed,
+                          HloDCE::RunOnComputation(computation));
+    changed |= (tuples_changed || dce_changed);
+  }
+  if (changed && module->has_schedule()) {
+    ABSL_RETURN_IF_ERROR(module->schedule().Update(execution_threads));
+  }
+  return absl::OkStatus();
+}
+
+struct ElidedCopyRecord {
+  const HloInstruction* copy;
+  const HloValue* copy_value;
+  absl::InlinedVector<const HloValue*, 2> orig_operand_values;
+};
+
+// Computes special-case copies directly from Step 2's pre-elision
+// HloAliasAnalysis plus the recorded elided copies, avoiding a redundant
+// second full-module HloAliasAnalysis::Run in Step 3. Returns std::nullopt if
+// an unexpected cycle or non-array copy prevents exact incremental resolution,
+// in which case the caller falls back to a fresh HloAliasAnalysis::Run.
+absl::StatusOr<std::optional<HloInstructionMap<ShapeTree<bool>>>>
+ComputeSpecialCaseCopiesWithMergedBuffers(
+    const CallGraph& call_graph,
+    const absl::flat_hash_set<absl::string_view>& execution_threads,
+    HloModule* module, const HloAliasAnalysis& alias_analysis,
+    const AliasInfo* alias_info,
+    const std::vector<ElidedCopyRecord>& elided_copy_records) {
+  const HloDataflowAnalysis& dataflow = alias_analysis.dataflow_analysis();
+  const auto& buffers = alias_analysis.buffers();
+  const int64_t num_buffers = static_cast<int64_t>(buffers.size());
+  const HloBuffer* const buffers_base = buffers.data();
+  auto buf_index = [buffers_base](const HloBuffer& buf) -> int64_t {
+    return &buf - buffers_base;
+  };
+
+  absl::flat_hash_set<const HloInstruction*> elided_copy_set;
+  elided_copy_set.reserve(elided_copy_records.size());
+  absl::flat_hash_map<const HloValue*, const ElidedCopyRecord*>
+      elided_value_to_record;
+  elided_value_to_record.reserve(elided_copy_records.size());
+  for (const ElidedCopyRecord& rec : elided_copy_records) {
+    elided_copy_set.insert(rec.copy);
+    elided_value_to_record.emplace(rec.copy_value, &rec);
+  }
+
+  // Transitively resolve any elided copy HloValue to its surviving operand
+  // HloValues.
+  absl::flat_hash_map<const HloValue*, absl::InlinedVector<const HloValue*, 2>>
+      resolved_cache;
+  resolved_cache.reserve(elided_copy_records.size());
+  bool cycle_detected = false;
+  auto resolve_elided =
+      [&](const HloValue* start) -> const absl::InlinedVector<const HloValue*, 2>& {
+    if (auto it = resolved_cache.find(start); it != resolved_cache.end()) {
+      return it->second;
+    }
+    absl::InlinedVector<const HloValue*, 2> result;
+    absl::InlinedVector<const HloValue*, 8> worklist = {start};
+    absl::flat_hash_set<const HloValue*> visited;
+    while (!worklist.empty()) {
+      const HloValue* curr = worklist.back();
+      worklist.pop_back();
+      if (!visited.insert(curr).second) {
+        continue;
+      }
+      auto rec_it = elided_value_to_record.find(curr);
+      if (rec_it == elided_value_to_record.end()) {
+        result.push_back(curr);
+        continue;
+      }
+      if (rec_it->second->orig_operand_values.empty()) {
+        cycle_detected = true;
+        break;
+      }
+      for (const HloValue* op_val : rec_it->second->orig_operand_values) {
+        if (op_val == start) {
+          cycle_detected = true;
+          break;
+        }
+        worklist.push_back(op_val);
+      }
+      if (cycle_detected) {
+        break;
+      }
+    }
+    return resolved_cache.emplace(start, std::move(result)).first->second;
+  };
+
+  std::vector<int64_t> parent(num_buffers);
+  for (int64_t i = 0; i < num_buffers; ++i) {
+    parent[i] = i;
+  }
+  auto find_root = [&](int64_t x) {
+    int64_t root = x;
+    while (parent[root] != root) {
+      root = parent[root];
+    }
+    while (parent[x] != root) {
+      int64_t next = parent[x];
+      parent[x] = root;
+      x = next;
+    }
+    return root;
+  };
+  auto unite = [&](int64_t a, int64_t b) {
+    a = find_root(a);
+    b = find_root(b);
+    if (a != b) {
+      parent[a] = b;
+    }
+  };
+
+  for (const ElidedCopyRecord& rec : elided_copy_records) {
+    const auto& resolved = resolve_elided(rec.copy_value);
+    if (cycle_detected || resolved.empty()) {
+      return std::nullopt;
+    }
+    const int64_t b_copy =
+        buf_index(alias_analysis.GetBufferContainingValue(*rec.copy_value));
+    for (const HloValue* u : resolved) {
+      unite(b_copy, buf_index(alias_analysis.GetBufferContainingValue(*u)));
+    }
+  }
+
+  HloInstructionMap<ShapeTree<bool>> instructions_to_copy;
+  absl::flat_hash_map<const HloComputation*, bool> while_loop_copy_disabled;
+  auto add_index_to_copy = [&instructions_to_copy, &call_graph,
+                            &while_loop_copy_disabled](
+                               HloInstruction* instruction,
+                               const ShapeIndex& index) {
+    if (instruction->parent() != nullptr) {
+      auto [disabled_it, inserted] =
+          while_loop_copy_disabled.try_emplace(instruction->parent(), false);
+      if (inserted) {
+        disabled_it->second = IsWhileLoopCopyDisabled(instruction, call_graph);
+      }
+      if (disabled_it->second) {
+        return;
+      }
+    }
+    if (ShapeUtil::GetSubshape(instruction->shape(), index).IsBuffer()) {
+      return;
+    }
+    if (instruction->parent()->IsAsyncComputation()) {
+      return;
+    }
+    if (instruction->parent()->IsFusionComputation()) {
+      return;
+    }
+    VLOG(2) << "Adding index to copy: " << instruction->ToString() << "@"
+            << index.ToString();
+    auto it = instructions_to_copy.find(instruction);
+    if (it == instructions_to_copy.end()) {
+      auto it_added = instructions_to_copy.emplace(
+          std::piecewise_construct, std::forward_as_tuple(instruction),
+          std::forward_as_tuple(instruction->shape(), /*init_value=*/false));
+      it = it_added.first;
+    }
+    *it->second.mutable_element(index) = true;
+  };
+
+  // Count surviving (non-elided) values per merged buffer component so we only
+  // materialize components with >= 2 surviving values.
+  std::vector<int32_t> surviving_count(num_buffers, 0);
+  for (int64_t i = 0; i < num_buffers; ++i) {
+    const int64_t root = find_root(i);
+    for (const HloValue* v : buffers[i].values()) {
+      if (!elided_value_to_record.contains(v)) {
+        ++surviving_count[root];
+      }
+    }
+  }
+
+  struct MergedComponent {
+    absl::InlinedVector<const HloValue*, 4> surviving_values;
+    absl::InlinedVector<const HloValue*, 4> all_values;
+  };
+  absl::flat_hash_map<int64_t, MergedComponent> multi_value_components;
+  for (int64_t i = 0; i < num_buffers; ++i) {
+    const int64_t root = find_root(i);
+    if (surviving_count[root] <= 1) {
+      continue;
+    }
+    MergedComponent& comp = multi_value_components[root];
+    for (const HloValue* v : buffers[i].values()) {
+      comp.all_values.push_back(v);
+      if (!elided_value_to_record.contains(v)) {
+        comp.surviving_values.push_back(v);
+      }
+    }
+  }
+
+  auto check_use_against_value2 = [&](const HloUse& use,
+                                      const HloValue* value2) {
+    HloPosition position = value2->defining_position();
+    VLOG(3) << "Same instruction: " << position.instruction->ToString();
+    if ((use.instruction->opcode() == HloOpcode::kAsyncUpdate ||
+         use.instruction->opcode() == HloOpcode::kAsyncDone) &&
+        use.operand_number == 0) {
+      return;
+    }
+    if (!dataflow.CanShareOperandBufferWithUser(
+            /*operand=*/use.instruction->mutable_operand(use.operand_number),
+            /*operand_index=*/use.operand_index,
+            /*user=*/position.instruction,
+            /*user_index=*/position.index, alias_info)) {
+      VLOG(2) << "Adding back copy: "
+              << use.instruction->operand(use.operand_number)->ToString() << "@"
+              << use.operand_index.ToString()
+              << " instr: " << position.instruction->ToString() << "@"
+              << position.index;
+      add_index_to_copy(use.instruction->mutable_operand(use.operand_number),
+                        use.operand_index);
+    }
+  };
+
+  for (const auto& entry : multi_value_components) {
+    const MergedComponent& comp = entry.second;
+    absl::flat_hash_map<const HloInstruction*,
+                        absl::InlinedVector<const HloValue*, 2>>
+        defining_values_by_instr;
+    const bool use_instr_map = comp.surviving_values.size() > 4;
+    if (use_instr_map) {
+      defining_values_by_instr.reserve(comp.surviving_values.size());
+      for (const HloValue* v : comp.surviving_values) {
+        defining_values_by_instr[v->defining_instruction()].push_back(v);
+      }
+    }
+
+    for (const HloValue* value : comp.surviving_values) {
+      if (value->defining_instruction()->parent()->IsFusionComputation()) {
+        continue;
+      }
+      if (ValueIsReadOnly(*value)) {
+        VLOG(2) << "Value " << value->ToShortString()
+                << " is read only, but its buffer contains more than one "
+                   "value. Copying.";
+        add_index_to_copy(value->defining_instruction(),
+                          value->defining_index());
+      }
+    }
+
+    for (const HloValue* value : comp.all_values) {
+      const bool is_elided = elided_value_to_record.contains(value);
+      if (!is_elided &&
+          value->defining_instruction()->parent()->IsFusionComputation()) {
+        continue;
+      }
+      if (use_instr_map) {
+        for (const HloUse& use : value->GetUses()) {
+          if (elided_copy_set.contains(use.instruction) ||
+              use.instruction->IsCustomCall(kPinCustomCallTarget)) {
+            continue;
+          }
+          auto it = defining_values_by_instr.find(use.instruction);
+          if (it == defining_values_by_instr.end()) {
+            continue;
+          }
+          for (const HloValue* value2 : it->second) {
+            if (value2 == value) {
+              continue;
+            }
+            check_use_against_value2(use, value2);
+          }
+        }
+      } else {
+        for (const HloValue* value2 : comp.surviving_values) {
+          if (value2 == value) {
+            continue;
+          }
+          const HloInstruction* def_inst = value2->defining_instruction();
+          for (const HloUse& use : value->GetUses()) {
+            if (!elided_copy_set.contains(use.instruction) &&
+                !use.instruction->IsCustomCall(kPinCustomCallTarget) &&
+                use.instruction == def_inst) {
+              check_use_against_value2(use, value2);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  auto compute_merged_buffers_at =
+      [&](const HloInstruction* inst,
+          const ShapeIndex& index) -> absl::InlinedVector<int64_t, 2> {
+    absl::InlinedVector<int64_t, 2> result;
+    const HloValueSet& value_set = dataflow.GetValueSet(inst, index);
+    auto add_buf = [&](int64_t b) {
+      if (!absl::c_linear_search(result, b)) {
+        result.push_back(b);
+      }
+    };
+    for (const HloValue* v : value_set.values()) {
+      if (elided_value_to_record.contains(v)) {
+        for (const HloValue* u : resolve_elided(v)) {
+          add_buf(
+              find_root(buf_index(alias_analysis.GetBufferContainingValue(*u))));
+        }
+      } else {
+        add_buf(
+            find_root(buf_index(alias_analysis.GetBufferContainingValue(*v))));
+      }
+    }
+    return result;
+  };
+
+  // Identify copies which must be added at root instructions.
+  for (HloComputation* computation : module->computations(execution_threads)) {
+    if (computation->IsFusionComputation()) {
+      continue;
+    }
+    const CallGraphNode& node = call_graph.GetNode(computation);
+    if (node.context() == CallContext::kEmbedded) {
+      continue;
+    }
+    TF_RET_CHECK(node.context() == CallContext::kControlFlow);
+    SpecialCaseCopyPolicy policy =
+        GetSpecialCaseCopyPolicy(node, module, computation);
+    HloInstruction* root = computation->root_instruction();
+
+    const bool has_conditional_caller = absl::c_any_of(
+        node.caller_callsites(), [](const CallSite& callsite) {
+          return callsite.instruction()->opcode() == HloOpcode::kConditional;
+        });
+    const bool may_copy_replicated =
+        policy.copy_root_replicated_buffers || has_conditional_caller;
+
+    if (!may_copy_replicated) {
+      for (const auto& [index, value_set] :
+           dataflow.GetInstructionValueSet(root)) {
+        bool maybe_multi = value_set.values().size() > 1;
+        if (!maybe_multi && value_set.values().size() == 1 &&
+            elided_value_to_record.contains(value_set.values()[0])) {
+          maybe_multi = resolve_elided(value_set.values()[0]).size() > 1;
+        }
+        if (!maybe_multi) {
+          continue;
+        }
+        if (compute_merged_buffers_at(root, index).size() > 1) {
+          add_index_to_copy(root, index);
+        }
+      }
+    } else {
+      absl::flat_hash_map<int64_t, ShapeIndex> seen;
+      ShapeUtil::ForEachSubshape(
+          root->shape(), [&](const Shape& subshape, const ShapeIndex& index) {
+            bool copy_replicated =
+                policy.copy_root_replicated_buffers ||
+                (has_conditional_caller &&
+                 ShouldCopyConditionalRootAt(node, alias_analysis, index));
+            absl::InlinedVector<int64_t, 2> buffers_at_index =
+                compute_merged_buffers_at(root, index);
+            bool buffer_seen_before = false;
+            for (int64_t buffer_root : buffers_at_index) {
+              buffer_seen_before |= !seen.emplace(buffer_root, index).second;
+            }
+
+            if (buffer_seen_before && copy_replicated &&
+                computation == module->entry_computation() &&
+                module->input_output_alias_config().OutputHasAlias(index) &&
+                buffers_at_index.size() == 1) {
+              std::optional<HloInputOutputAliasConfig::Alias> alias =
+                  module->input_output_alias_config().GetAliasedParameter(
+                      index);
+              CHECK(alias) << "Alias does not exist";
+              const ShapeIndex& other_index = seen[buffers_at_index[0]];
+              add_index_to_copy(root, other_index);
+              seen[buffers_at_index[0]] = index;
+              return;
+            }
+
+            if (buffers_at_index.size() > 1 ||
+                (buffer_seen_before && copy_replicated)) {
+              add_index_to_copy(root, index);
+            }
+          });
+    }
+
+    if (policy.copy_parameters_and_constants) {
+      for (const auto& [index, value_set] :
+           dataflow.GetInstructionValueSet(root)) {
+        for (const HloValue* v : value_set.values()) {
+          if (elided_value_to_record.contains(v)) {
+            for (const HloValue* u : resolve_elided(v)) {
+              if (ShouldCopyRootValue(*u, policy)) {
+                add_index_to_copy(root, index);
+              }
+            }
+          } else if (ShouldCopyRootValue(*v, policy)) {
+            add_index_to_copy(root, index);
+          }
+        }
+      }
+    }
+  }
+  return instructions_to_copy;
+}
+
+absl::Status RemoveUnnecessaryCopiesImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads,
-    bool insert_post_scheduling_control_dependencies) {
+    const AliasInfo* alias_info, std::optional<int64_t> view_color,
+    const std::function<bool(const HloInstruction*)>& should_skip_removal,
+    bool insert_post_scheduling_control_dependencies, bool* removed_any_copy,
+    std::unique_ptr<HloAliasAnalysis>* reusable_alias_analysis,
+    absl::flat_hash_set<HloComputation*>* modified_computations,
+    std::vector<ElidedCopyRecord>* elided_copy_records = nullptr) {
+  if (removed_any_copy != nullptr) {
+    *removed_any_copy = false;
+  }
+  // CopyRemover only tracks copies in non-fusion computations whose operand
+  // shape and layout match the copy's shape and layout.
+  std::vector<HloInstruction*> candidate_copies;
+  for (HloComputation* computation :
+       module->MakeNonfusionComputations(execution_threads)) {
+    for (HloInstruction* instruction : computation->instructions()) {
+      if (instruction->opcode() != HloOpcode::kCopy) {
+        continue;
+      }
+      if (should_skip_removal != nullptr && should_skip_removal(instruction)) {
+        continue;
+      }
+      if (!ShapeUtil::Equal(instruction->shape(),
+                            instruction->operand(0)->shape())) {
+        continue;
+      }
+      candidate_copies.push_back(instruction);
+    }
+  }
+  if (candidate_copies.empty()) {
+    return absl::OkStatus();
+  }
+
   XLA_VLOG_LINES(
       4, module->ToString(HloPrintOptions().set_syntax_sugar_async_ops(false)));
 
@@ -1872,50 +2644,107 @@ absl::Status CopyInsertion::RemoveUnnecessaryCopies(
     ordering = std::make_unique<DependencyHloOrdering>(module);
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloAliasAnalysis> alias_analysis,
-                        HloAliasAnalysis::Run(module, alias_info_));
-  CopyRemover copy_remover(*module, *alias_analysis, alias_info_,
-                           ordering.get(), execution_threads, view_color_);
-  if (VLOG_IS_ON(3)) {
-    LOG(INFO) << "Removing unnecessary copies in " << module->name();
-    LOG(INFO) << "Buffer values, in dependency order: ";
-    for (const HloBuffer& buffer : alias_analysis->buffers()) {
-      LOG(INFO) << "    HloBuffer " << buffer.id();
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<HloAliasAnalysis> alias_analysis,
+      HloAliasAnalysis::Run(module, alias_info, /*is_passthrough=*/nullptr,
+                            /*skip_fusion_computations=*/true));
+  bool any_removed = false;
+  bool can_reuse_alias_analysis = true;
+  std::vector<HloInstruction*> elided_copies;
+  {
+    CopyRemover copy_remover(*module, *alias_analysis, alias_info,
+                             ordering.get(), execution_threads, view_color);
+    if (VLOG_IS_ON(3)) {
+      LOG(INFO) << "Removing unnecessary copies in " << module->name();
+      LOG(INFO) << "Buffer values, in dependency order: ";
+      for (const HloBuffer& buffer : alias_analysis->buffers()) {
+        LOG(INFO) << "    HloBuffer " << buffer.id();
+      }
     }
-  }
 
-  int64_t num_existing_copies = GetNumExistingCopies(module, execution_threads);
-  bool changed = true;
-  int64_t num_iterations = -1;
-  VLOG(6) << "Copy removal analyzing module (" << module->name()
-          << ") with instruction count = " << module->instruction_count();
-  while (changed) {
-    CHECK_LE(++num_iterations, num_existing_copies);
-    changed = false;
-    VLOG(2) << "RemoveUnnecessaryCopies running fixpoint iteration "
-            << num_iterations << " of copy elision";
-    for (HloComputation* computation :
-         module->computations(execution_threads)) {
-      VLOG(2) << "computation:" << computation->name();
-      for (HloInstruction* instruction : computation->instructions()) {
-        if (instruction->opcode() != HloOpcode::kCopy) {
+    bool changed = true;
+    int64_t num_iterations = -1;
+    const int64_t num_candidate_copies = candidate_copies.size();
+    VLOG(6) << "Copy removal analyzing module (" << module->name()
+            << ") with instruction count = " << module->instruction_count();
+    while (changed) {
+      CHECK_LE(++num_iterations, num_candidate_copies);
+      changed = false;
+      VLOG(2) << "RemoveUnnecessaryCopies running fixpoint iteration "
+              << num_iterations << " of copy elision";
+      for (HloInstruction*& instruction : candidate_copies) {
+        if (instruction == nullptr) {
           continue;
         }
         if (copy_remover.TryElideCopy(
                 instruction, insert_post_scheduling_control_dependencies,
-                should_skip_removal_)) {
+                should_skip_removal)) {
           changed = true;
+          any_removed = true;
+          if (elided_copy_records != nullptr && can_reuse_alias_analysis) {
+            const HloDataflowAnalysis& df = alias_analysis->dataflow_analysis();
+            if (instruction->shape().IsArray() &&
+                df.ValueIsDefinedAt(instruction, {})) {
+              ElidedCopyRecord rec;
+              rec.copy = instruction;
+              rec.copy_value = &df.GetValueDefinedAt(instruction, {});
+              const HloValueSet& op_vs =
+                  df.GetValueSet(instruction->operand(0), {});
+              rec.orig_operand_values.assign(op_vs.values().begin(),
+                                             op_vs.values().end());
+              elided_copy_records->push_back(std::move(rec));
+            } else {
+              can_reuse_alias_analysis = false;
+            }
+          }
           ABSL_RETURN_IF_ERROR(StripControlDependenciesFrom(instruction));
           ABSL_RETURN_IF_ERROR(
               instruction->ReplaceAllUsesWith(instruction->mutable_operand(0)));
+          if (modified_computations != nullptr) {
+            modified_computations->insert(instruction->parent());
+          }
+          elided_copies.push_back(instruction);
           VLOG(3) << "Copy removed successfully: " << instruction->ToString();
           XLA_VLOG_LINES(
               6, absl::StrCat("   Resulting Module: ", module->ToString()));
+          instruction = nullptr;
         }
       }
     }
   }
+  // Remove dead elided copies immediately when unscheduled so downstream
+  // passes do not see dead copy instructions as users of their operands.
+  if (!elided_copies.empty() && !module->has_schedule() &&
+      FastAutotuneEnabled()) {
+    for (HloInstruction* copy : elided_copies) {
+      if (copy->IsDead() && copy->parent() != nullptr) {
+        ABSL_RETURN_IF_ERROR(copy->parent()->RemoveInstruction(copy));
+      }
+    }
+  }
+  if (removed_any_copy != nullptr) {
+    *removed_any_copy = any_removed;
+  }
+  if (reusable_alias_analysis != nullptr &&
+      (!any_removed ||
+       (elided_copy_records != nullptr && can_reuse_alias_analysis))) {
+    *reusable_alias_analysis = std::move(alias_analysis);
+  }
   return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status CopyInsertion::RemoveUnnecessaryCopies(
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads,
+    bool insert_post_scheduling_control_dependencies) {
+  return RemoveUnnecessaryCopiesImpl(
+      module, execution_threads, alias_info_, view_color_, should_skip_removal_,
+      insert_post_scheduling_control_dependencies,
+      /*removed_any_copy=*/nullptr,
+      /*reusable_alias_analysis=*/nullptr,
+      /*modified_computations=*/nullptr);
 }
 
 absl::StatusOr<bool> CopyInsertion::RunImpl(
@@ -1951,7 +2780,22 @@ absl::StatusOr<bool> CopyInsertion::RunImpl(
         "Call graph must be flattened before copy insertion.");
   }
 
-  int64_t num_copies_before = GetNumExistingCopies(module, execution_threads);
+  int64_t num_copies_before =
+      VLOG_IS_ON(1) ? GetNumExistingCopies(module, execution_threads) : 0;
+
+  absl::flat_hash_map<HloComputation*, std::pair<int64_t, HloInstruction*>>
+      pre_step1_state;
+  const bool fast_cleanup = FastAutotuneEnabled();
+  if (fast_cleanup) {
+    for (HloComputation* comp : module->computations(execution_threads)) {
+      if (comp->IsFusionComputation()) {
+        continue;
+      }
+      pre_step1_state.emplace(
+          comp, std::make_pair(comp->instruction_count(),
+                               comp->root_instruction()));
+    }
+  }
 
   ABSL_RETURN_IF_ERROR(
       AddCopiesToResolveInterference(module, execution_threads));
@@ -1963,28 +2807,93 @@ absl::StatusOr<bool> CopyInsertion::RunImpl(
   // instructions introduced by tuple simplification.
   TupleSimplifier tuple_simplifier;
   HloDCE dce;
-  ABSL_RETURN_IF_ERROR(
-      tuple_simplifier.Run(module, execution_threads).status());
-  ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
+  if (fast_cleanup) {
+    absl::flat_hash_set<HloComputation*> step1_modified;
+    for (const auto& [comp, state] : pre_step1_state) {
+      if (comp->instruction_count() != state.first ||
+          comp->root_instruction() != state.second) {
+        step1_modified.insert(comp);
+      }
+    }
+    ABSL_RETURN_IF_ERROR(SimplifyTuplesAndDceOnComputations(
+        module, step1_modified, execution_threads));
+  } else {
+    ABSL_RETURN_IF_ERROR(
+        tuple_simplifier.Run(module, execution_threads).status());
+    ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
+  }
   DumpHloModuleDuringPassIfEnabled(
       name(), "after adding copies to resolve interference", *module);
 
-  ABSL_RETURN_IF_ERROR(RemoveUnnecessaryCopies(module, execution_threads));
+  bool removed_any_copy = false;
+  std::unique_ptr<HloAliasAnalysis> reusable_alias_analysis;
+  absl::flat_hash_set<HloComputation*> step23_modified;
+  std::vector<ElidedCopyRecord> elided_copy_records;
+  ABSL_RETURN_IF_ERROR(RemoveUnnecessaryCopiesImpl(
+      module, execution_threads, alias_info_, view_color_, should_skip_removal_,
+      /*insert_post_scheduling_control_dependencies=*/false, &removed_any_copy,
+      &reusable_alias_analysis, fast_cleanup ? &step23_modified : nullptr,
+      fast_cleanup ? &elided_copy_records : nullptr));
   DumpHloModuleDuringPassIfEnabled(name(), "after removing unnecessary copies",
                                    *module);
-  ABSL_RETURN_IF_ERROR(
-      AddSpecialCaseCopies(*call_graph, execution_threads, module,
-                           /*custom_buffer_analysis=*/nullptr));
+
+  HloInstructionMap<ShapeTree<bool>> instructions_to_copy;
+  bool computed_special_case_copies = false;
+  if (fast_cleanup && reusable_alias_analysis != nullptr &&
+      !elided_copy_records.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        std::optional<HloInstructionMap<ShapeTree<bool>>> incremental_result,
+        ComputeSpecialCaseCopiesWithMergedBuffers(
+            *call_graph, execution_threads, module, *reusable_alias_analysis,
+            alias_info_, elided_copy_records));
+    if (incremental_result.has_value()) {
+      instructions_to_copy = std::move(*incremental_result);
+      computed_special_case_copies = true;
+    } else {
+      reusable_alias_analysis.reset();
+    }
+  }
+  if (!computed_special_case_copies) {
+    if (reusable_alias_analysis == nullptr) {
+      ABSL_ASSIGN_OR_RETURN(
+          reusable_alias_analysis,
+          HloAliasAnalysis::Run(module, alias_info_, /*is_passthrough=*/nullptr,
+                                /*skip_fusion_computations=*/true));
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        instructions_to_copy,
+        ComputeSpecialCaseCopies(*call_graph, execution_threads, module,
+                                 *reusable_alias_analysis,
+                                 /*custom_buffer_analysis=*/nullptr));
+  }
+  const bool inserted_special_case_copies = !instructions_to_copy.empty();
+  if (inserted_special_case_copies) {
+    if (fast_cleanup) {
+      for (const auto& pair : instructions_to_copy) {
+        step23_modified.insert(pair.first->parent());
+      }
+    }
+    ABSL_RETURN_IF_ERROR(InsertSpecialCaseCopies(instructions_to_copy));
+  }
   DumpHloModuleDuringPassIfEnabled(name(), "after adding special-case copies",
                                    *module);
 
-  ABSL_RETURN_IF_ERROR(
-      tuple_simplifier.Run(module, execution_threads).status());
-  ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
+  if (removed_any_copy || inserted_special_case_copies) {
+    if (fast_cleanup) {
+      ABSL_RETURN_IF_ERROR(SimplifyTuplesAndDceOnComputations(
+          module, step23_modified, execution_threads));
+    } else {
+      ABSL_RETURN_IF_ERROR(
+          tuple_simplifier.Run(module, execution_threads).status());
+      ABSL_RETURN_IF_ERROR(dce.Run(module, execution_threads).status());
+    }
+  }
 
-  VLOG(1) << "Num copies before copy-insertion: " << num_copies_before;
-  VLOG(1) << "Num copies after copy-insertion: "
-          << GetNumExistingCopies(module, execution_threads);
+  if (VLOG_IS_ON(1)) {
+    VLOG(1) << "Num copies before copy-insertion: " << num_copies_before;
+    VLOG(1) << "Num copies after copy-insertion: "
+            << GetNumExistingCopies(module, execution_threads);
+  }
 
   return true;
 }

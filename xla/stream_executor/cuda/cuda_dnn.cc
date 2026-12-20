@@ -19,6 +19,7 @@ limitations under the License.
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -269,6 +270,14 @@ bool IsSourceCompatibleWithCudnnLibrary(const SemanticVersion& source_version,
          loaded_version.minor_version() >= source_version.minor_version();
 }
 
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || absl::string_view(v) != "1";
+  }();
+  return enabled;
+}
+
 }  // namespace
 
 // Manages a pool of per-stream cuDNN handles and provides access to them
@@ -282,6 +291,11 @@ bool IsSourceCompatibleWithCudnnLibrary(const SemanticVersion& source_version,
 // Note: CudnnSupport::cudnn_ should be the only instantiation of this class.
 class CudnnAccess {
  public:
+  struct CachedExecutionPlan {
+    std::shared_ptr<const cudnn_frontend::ExecutionPlan> plan;
+    std::vector<int64_t> data_uids;
+  };
+
   // Takes ownership of handle and seeds the handle pool with it.
   explicit CudnnAccess(cudnnHandle_t handle) {
     if (handle != nullptr) {
@@ -299,6 +313,12 @@ class CudnnAccess {
   }
 
   ~CudnnAccess() {
+    // Destroy cached cuDNN ExecutionPlan backend descriptors before destroying
+    // the cuDNN handles.
+    {
+      absl::MutexLock lock(plan_cache_mutex_);
+      execution_plan_cache_.clear();
+    }
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto& [stream, handle] : stream_handles_) {
       cudnnDestroy(handle);
@@ -383,6 +403,43 @@ class CudnnAccess {
     return cudnn;
   }
 
+  CudnnHandle GetHandleForPlanCreation(StreamExecutor* executor,
+                                       Stream* stream) {
+    if (FastAutotuneEnabled()) {
+      auto comp_handle = GetCompilationHandle(executor);
+      if (comp_handle.ok()) {
+        return *std::move(comp_handle);
+      }
+    }
+    return GetHandle(executor, stream);
+  }
+
+  std::optional<CachedExecutionPlan> LookupExecutionPlan(
+      absl::string_view key) {
+    absl::MutexLock lock(plan_cache_mutex_);
+    auto it = execution_plan_cache_.find(key);
+    if (it == execution_plan_cache_.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  void InsertExecutionPlan(
+      std::string key,
+      std::shared_ptr<const cudnn_frontend::ExecutionPlan> plan,
+      absl::Span<const int64_t> data_uids) {
+    constexpr size_t kMaxCachedExecutionPlans = 4096;
+    absl::MutexLock lock(plan_cache_mutex_);
+    if (execution_plan_cache_.size() >= kMaxCachedExecutionPlans) {
+      return;
+    }
+    execution_plan_cache_.try_emplace(
+        std::move(key),
+        CachedExecutionPlan{
+            std::move(plan),
+            std::vector<int64_t>(data_uids.begin(), data_uids.end())});
+  }
+
   void NotifyStreamDestroyed(Stream* stream) {
     if (stream == nullptr) {
       return;
@@ -420,6 +477,12 @@ class CudnnAccess {
   // Private stream bound to compilation_handle_, see GetCompilationHandle().
   CUstream private_stream_ ABSL_GUARDED_BY(compilation_mutex_) =
       nullptr;  // Owned.
+
+  // Guards execution_plan_cache_ (independent of mutex_ and compilation_mutex_
+  // so plan cache hits never contend with execution or plan building).
+  absl::Mutex plan_cache_mutex_;
+  absl::flat_hash_map<std::string, CachedExecutionPlan> execution_plan_cache_
+      ABSL_GUARDED_BY(plan_cache_mutex_);
 };
 
 namespace {
@@ -5296,12 +5359,17 @@ template <typename... Args>
 class CudnnExecutionPlanRunner<void(Args...)>
     : public dnn::OpRunner<void(Args...)> {
  public:
-  std::string ToString() const override { return plan_.getTag(); }
+  std::string ToString() const override { return plan_->getTag(); }
 
   size_t GetWorkspaceSize() const override { return workspace_size_; }
 
+  const std::shared_ptr<const cudnn_frontend::ExecutionPlan>& shared_plan()
+      const {
+    return plan_;
+  }
+
   absl::StatusOr<dnn::AlgorithmDesc> ToAlgorithmDesc() const override {
-    return ExecutionPlanToAlgorithmDesc(plan_, workspace_size_);
+    return ExecutionPlanToAlgorithmDesc(*plan_, workspace_size_);
   }
 
   absl::Status operator()(Stream* stream, dnn::ProfileResult* profile_result,
@@ -5314,9 +5382,9 @@ class CudnnExecutionPlanRunner<void(Args...)>
 
     auto cudnn = cudnn_->GetHandle(parent_, stream);
 
-    size_t workspace_size = plan_.getWorkspaceSize();
+    size_t workspace_size = plan_->getWorkspaceSize();
 
-    RETURN_MSG_IF_CUDNN_ERROR(plan_);
+    RETURN_MSG_IF_CUDNN_ERROR(*plan_);
     bool should_add_scalars =
         !scalar_input_uids_.empty() && !scalar_input_values_.empty();
 
@@ -5360,7 +5428,7 @@ class CudnnExecutionPlanRunner<void(Args...)>
             .setUids(data_uids_vec.size(), data_uids_vec.data())
             .build();
     RETURN_MSG_IF_CUDNN_ERROR(variantPack);
-    VLOG(4) << "\nDo cudnn execution plan with plan tag: " << plan_.getTag()
+    VLOG(4) << "\nDo cudnn execution plan with plan tag: " << plan_->getTag()
             << "\nWorkspace size in bytes: " << workspace_size
             << "\nVariantPack: " << variantPack.describe();
 
@@ -5371,7 +5439,7 @@ class CudnnExecutionPlanRunner<void(Args...)>
     }
 
     cudnnStatus_t status = cudnnBackendExecute(
-        cudnn.handle(), plan_.get_raw_desc(), variantPack.get_raw_desc());
+        cudnn.handle(), plan_->get_raw_desc(), variantPack.get_raw_desc());
     RETURN_IF_CUDNN_ERROR(status);
 
     if (timer != nullptr) {
@@ -5379,7 +5447,7 @@ class CudnnExecutionPlanRunner<void(Args...)>
       ABSL_RETURN_IF_ERROR(PopulateProfileFromTimer(
           timer.get(), desc, profile_result, scratch_memory.size()));
 
-      VLOG(4) << "cudnn op with plan " << plan_.getTag()
+      VLOG(4) << "cudnn op with plan " << plan_->getTag()
               << ", workspace_size=" << workspace_size << " -> "
               << CudnnStatusToString(status) << " in "
               << profile_result->elapsed_time_in_ms() << "ms";
@@ -5390,10 +5458,10 @@ class CudnnExecutionPlanRunner<void(Args...)>
 
   static absl::StatusOr<CudnnExecutionPlanRunner> Create(
       StreamExecutor* parent, CudnnAccess* cudnn,
-      cudnn_frontend::ExecutionPlan plan, absl::Span<const int64_t> uids,
-      bool need_side_input) {
-    auto workspace_size = static_cast<uint64_t>(plan.getWorkspaceSize());
-    RETURN_MSG_IF_CUDNN_ERROR(plan);
+      std::shared_ptr<const cudnn_frontend::ExecutionPlan> plan,
+      absl::Span<const int64_t> uids, bool need_side_input) {
+    auto workspace_size = static_cast<uint64_t>(plan->getWorkspaceSize());
+    RETURN_MSG_IF_CUDNN_ERROR(*plan);
     return {{parent,
              cudnn,
              std::move(plan),
@@ -5407,21 +5475,33 @@ class CudnnExecutionPlanRunner<void(Args...)>
   static absl::StatusOr<CudnnExecutionPlanRunner> Create(
       StreamExecutor* parent, CudnnAccess* cudnn,
       cudnn_frontend::ExecutionPlan plan, absl::Span<const int64_t> uids,
+      bool need_side_input) {
+    return Create(
+        parent, cudnn,
+        std::make_shared<const cudnn_frontend::ExecutionPlan>(std::move(plan)),
+        uids, need_side_input);
+  }
+
+  static absl::StatusOr<CudnnExecutionPlanRunner> Create(
+      StreamExecutor* parent, CudnnAccess* cudnn,
+      cudnn_frontend::ExecutionPlan plan, absl::Span<const int64_t> uids,
       bool need_side_input, std::vector<int64_t> scalar_input_uids,
       std::vector<ScalingParam> scalar_input_values) {
-    auto workspace_size = static_cast<uint64_t>(plan.getWorkspaceSize());
-    RETURN_MSG_IF_CUDNN_ERROR(plan);
-    return {{parent, cudnn, std::move(plan), workspace_size, uids,
+    auto shared =
+        std::make_shared<const cudnn_frontend::ExecutionPlan>(std::move(plan));
+    auto workspace_size = static_cast<uint64_t>(shared->getWorkspaceSize());
+    RETURN_MSG_IF_CUDNN_ERROR(*shared);
+    return {{parent, cudnn, std::move(shared), workspace_size, uids,
              need_side_input, scalar_input_uids, scalar_input_values}};
   }
 
  private:
-  CudnnExecutionPlanRunner(StreamExecutor* parent, CudnnAccess* cudnn,
-                           cudnn_frontend::ExecutionPlan plan,
-                           size_t workspace_size,
-                           absl::Span<const int64_t> uids, bool need_side_input,
-                           std::vector<int64_t> scalar_input_uids,
-                           std::vector<ScalingParam> scalar_input_values)
+  CudnnExecutionPlanRunner(
+      StreamExecutor* parent, CudnnAccess* cudnn,
+      std::shared_ptr<const cudnn_frontend::ExecutionPlan> plan,
+      size_t workspace_size, absl::Span<const int64_t> uids,
+      bool need_side_input, std::vector<int64_t> scalar_input_uids,
+      std::vector<ScalingParam> scalar_input_values)
       : parent_(parent),
         cudnn_(cudnn),
         plan_(std::move(plan)),
@@ -5432,7 +5512,7 @@ class CudnnExecutionPlanRunner<void(Args...)>
         scalar_input_values_(scalar_input_values) {}
   StreamExecutor* parent_;
   CudnnAccess* cudnn_;
-  cudnn_frontend::ExecutionPlan plan_;
+  std::shared_ptr<const cudnn_frontend::ExecutionPlan> plan_;
   size_t workspace_size_;
   absl::InlinedVector<int64_t, sizeof...(Args)> data_uids_;
   bool need_side_input_;
@@ -5442,6 +5522,96 @@ class CudnnExecutionPlanRunner<void(Args...)>
 
 namespace {
 
+std::string FormatAlgorithmDescCacheKey(const dnn::AlgorithmDesc& desc) {
+  std::vector<std::pair<int64_t, int64_t>> knobs = desc.TuningKnobs();
+  absl::c_sort(knobs);
+  std::string key = absl::StrCat("a=", desc.algo_id());
+  for (const auto& [k, v] : knobs) {
+    absl::StrAppend(&key, ",", k, "=", v);
+  }
+  return key;
+}
+
+std::string BuildUnfusedConvPlanKeyPrefix(
+    dnn::ConvolutionKind kind, dnn::DataType input_type,
+    dnn::DataType output_type, const dnn::BatchDescriptor& input_descriptor,
+    const dnn::FilterDescriptor& filter_descriptor,
+    const dnn::BatchDescriptor& output_descriptor,
+    const dnn::ConvolutionDescriptor& convolution_descriptor) {
+  return absl::StrCat(
+      "u|k=", static_cast<int>(kind), "|it=", static_cast<int>(input_type),
+      "|ot=", static_cast<int>(output_type), "|in=", input_descriptor.ToString(),
+      ":q=", static_cast<int>(input_descriptor.quantized_activation_mode()),
+      "|f=", filter_descriptor.ToString(), "|out=", output_descriptor.ToString(),
+      ":q=", static_cast<int>(output_descriptor.quantized_activation_mode()),
+      "|cd=", convolution_descriptor.ToString(),
+      ":g=", convolution_descriptor.group_count(),
+      ":cc=", convolution_descriptor.convolution_not_crosscorr() ? 1 : 0);
+}
+
+std::string BuildFusedConvPlanKeyPrefix(
+    dnn::ConvolutionKind kind, dnn::DataType input_type,
+    dnn::DataType bias_type, dnn::DataType output_type, double conv_scale,
+    double side_input_scale, double leakyrelu_alpha,
+    const dnn::BatchDescriptor& input_descriptor,
+    const dnn::FilterDescriptor& filter_descriptor,
+    const dnn::BatchDescriptor& bias_descriptor,
+    const dnn::BatchDescriptor& output_descriptor,
+    const dnn::ConvolutionDescriptor& convolution_descriptor,
+    dnn::ActivationMode activation_mode) {
+  return absl::StrCat(
+      "f|k=", static_cast<int>(kind), "|it=", static_cast<int>(input_type),
+      "|bt=", static_cast<int>(bias_type),
+      "|ot=", static_cast<int>(output_type),
+      "|cs=", absl::bit_cast<uint64_t>(conv_scale),
+      "|ss=", absl::bit_cast<uint64_t>(side_input_scale),
+      "|la=", absl::bit_cast<uint64_t>(leakyrelu_alpha),
+      "|act=", static_cast<int>(activation_mode),
+      "|in=", input_descriptor.ToString(),
+      ":q=", static_cast<int>(input_descriptor.quantized_activation_mode()),
+      "|f=", filter_descriptor.ToString(), "|b=", bias_descriptor.ToString(),
+      ":q=", static_cast<int>(bias_descriptor.quantized_activation_mode()),
+      "|out=", output_descriptor.ToString(),
+      ":q=", static_cast<int>(output_descriptor.quantized_activation_mode()),
+      "|cd=", convolution_descriptor.ToString(),
+      ":g=", convolution_descriptor.group_count(),
+      ":cc=", convolution_descriptor.convolution_not_crosscorr() ? 1 : 0);
+}
+
+std::string BuildGraphConvPlanKeyPrefix(
+    dnn::ConvolutionKind kind, dnn::DataType input_type,
+    dnn::DataType output_type, const dnn::BatchDescriptor& input_descriptor,
+    const dnn::FilterDescriptor& filter_descriptor,
+    const dnn::BatchDescriptor& output_descriptor,
+    const dnn::ConvolutionDescriptor& convolution_descriptor,
+    absl::string_view serialized_graph) {
+  return absl::StrCat(
+      "g|",
+      BuildUnfusedConvPlanKeyPrefix(kind, input_type, output_type,
+                                    input_descriptor, filter_descriptor,
+                                    output_descriptor, convolution_descriptor),
+      "|sg=", serialized_graph.size(), ":", serialized_graph);
+}
+
+std::optional<int64_t> GetEngineGlobalIndex(
+    cudnnBackendDescriptor_t engine_config) {
+  auto engines =
+      GetDescriptorAttribute(engine_config, CUDNN_ATTR_ENGINECFG_ENGINE,
+                             CUDNN_BACKEND_ENGINE_DESCRIPTOR);
+  if (!engines.ok() || engines->size() != 1) {
+    return std::nullopt;
+  }
+  int64_t n = 0;
+  int64_t engine_id = -1;
+  if (cudnnBackendGetAttribute((*engines)[0].get(),
+                               CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64,
+                               1, &n, &engine_id) != CUDNN_STATUS_SUCCESS ||
+      n != 1) {
+    return std::nullopt;
+  }
+  return engine_id;
+}
+
 template <typename Sig>
 absl::Status CreateOpRunners(
     Stream* stream, CudnnHandle& cudnn, StreamExecutor* gpu_executor,
@@ -5450,7 +5620,8 @@ absl::Status CreateOpRunners(
     dnn::ConvolutionKind kind, dnn::DataType input_type,
     absl::Span<const int64_t> input_uids, bool use_fallback,
     std::vector<std::unique_ptr<const dnn::OpRunner<Sig>>>* out_runners,
-    bool need_side_input, const EngineOptions& engine_options) {
+    bool need_side_input, const EngineOptions& engine_options,
+    absl::string_view plan_cache_key_prefix = "") {
   cudnn_frontend::EngineConfigList filtered_configs;
   const bool disable_winograd = !CudnnEnvVar<WinogradNonfused>::IsEnabled();
   const bool disable_tensor_core =
@@ -5465,27 +5636,13 @@ absl::Status CreateOpRunners(
           << ", disable_nondeterminism=" << engine_options.require_determinism
           << ", disable_tensor_core=" << disable_tensor_core;
 
+  const bool fast_autotune = FastAutotuneEnabled();
   std::array<std::string, 1> heur_mode = {use_fallback ? "heuristics_fallback"
                                                        : "heuristics_mode_b"};
   std::vector<cudnnStatus_t> ret = cudnn_frontend::get_heuristics_list(
       heur_mode, *op_graph, generic_filter_fn, filtered_configs);
   for (auto status : ret) {
     RETURN_IF_CUDNN_ERROR(status);
-  }
-  // Also try heuristics_mode_a, because it may contain other fast algorithms
-  // that are not included in heuristics_mode_b.
-  // TODO(b/235475195): Remove once cuDNN 9.0.0 is available that improves
-  // heuristics_mode_b.
-  if (!use_fallback) {
-    cudnn_frontend::EngineConfigList filtered_configs_a;
-    ret = cudnn_frontend::get_heuristics_list(
-        std::array<std::string, 1>{"heuristics_mode_a"}, *op_graph,
-        generic_filter_fn, filtered_configs_a);
-    for (auto status : ret) {
-      RETURN_IF_CUDNN_ERROR(status);
-    }
-    filtered_configs.insert(filtered_configs.end(), filtered_configs_a.begin(),
-                            filtered_configs_a.end());
   }
 
   auto fn = []() { return true; };
@@ -5494,10 +5651,28 @@ absl::Status CreateOpRunners(
 
   out_runners->clear();
   absl::flat_hash_set<dnn::AlgorithmDesc> algorithm_deduplication;
-  for (int i = 0; i < filtered_configs.size(); i++) {
+  absl::flat_hash_set<int64_t> seen_engine_ids;
+
+  auto try_build_one =
+      [&](const cudnn_frontend::ManagedOpaqueDescriptor& config, size_t index,
+          bool skip_runtime_compiled,
+          cudnn_frontend::EngineConfigList* deferred_runtime_compiled) -> bool {
+    if (skip_runtime_compiled &&
+        cudnn_frontend::hasBehaviorNote<
+            CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION>(
+            const_cast<cudnnBackendDescriptor_t>(
+                config->get_backend_descriptor()))) {
+      VLOG(4) << "Fast autotune deferring runtime-compiled cuDNN engine "
+                 "config at index "
+              << index;
+      if (deferred_runtime_compiled != nullptr) {
+        deferred_runtime_compiled->push_back(config);
+      }
+      return false;
+    }
     auto plan = cudnn_frontend::ExecutionPlanBuilder()
                     .setHandle(cudnn.handle())
-                    .setEngineConfig(filtered_configs[i], op_graph->getTag())
+                    .setEngineConfig(config, op_graph->getTag())
                     .build();
     if (plan.get_status() != CUDNN_STATUS_SUCCESS) {
 #if CUDNN_VERSION >= 90000
@@ -5507,20 +5682,20 @@ absl::Status CreateOpRunners(
               << cudnnGetErrorString(plan.get_status())
               << " with message: " << message;
 #endif
-      continue;
+      return false;
     }
 
     if (maybe_json_handle_static &&
         cudnn_frontend::check_errata(*maybe_json_handle_static, plan.getTag(),
                                      cudnn.handle(), fn)) {
       VLOG(4) << "Exclude engine (static): " << plan.getTag();
-      continue;
+      return false;
     }
     if (maybe_json_handle_runtime &&
         cudnn_frontend::check_errata(*maybe_json_handle_runtime, plan.getTag(),
                                      cudnn.handle(), fn)) {
       VLOG(4) << "Exclude engine (runtime): " << plan.getTag();
-      continue;
+      return false;
     }
 
     auto runner_or = CudnnExecutionPlanRunner<Sig>::Create(
@@ -5534,23 +5709,137 @@ absl::Status CreateOpRunners(
       VLOG(4) << "Failed building runner from ExecutionPlan (i.e. failed "
                  "getting its workspace size): "
               << runner_or.status();
-      continue;
+      return false;
     }
     // We currently collect a list of algorithms using heuristics_mode_a and
     // heuristics_mode_b, so we can potentially have duplicates. But we should
     // not actually autotune the same algorithm twice!
-    if (!algorithm_deduplication.insert(runner_or->ToAlgorithmDesc().value())
-             .second) {
-      continue;
+    dnn::AlgorithmDesc algo_desc = runner_or->ToAlgorithmDesc().value();
+    if (!algorithm_deduplication.insert(algo_desc).second) {
+      return false;
+    }
+    seen_engine_ids.insert(algo_desc.algo_id());
+    if (fast_autotune && !plan_cache_key_prefix.empty()) {
+      cudnn_access->InsertExecutionPlan(
+          absl::StrCat(plan_cache_key_prefix, "|",
+                       FormatAlgorithmDescCacheKey(algo_desc)),
+          runner_or->shared_plan(), input_uids);
     }
 
     out_runners->push_back(std::make_unique<CudnnExecutionPlanRunner<Sig>>(
         std::move(runner_or).value()));
+    return true;
+  };
 
-    // We will use the first working plan when determinism is required.
-    if (engine_options.require_determinism) {
-      break;
+  auto try_build_configs =
+      [&](const cudnn_frontend::EngineConfigList& configs, size_t start_index,
+          bool skip_runtime_compiled, size_t max_runners,
+          cudnn_frontend::EngineConfigList* deferred_runtime_compiled)
+      -> size_t {
+    size_t i = start_index;
+    for (; i < configs.size(); ++i) {
+      if (out_runners->size() >= max_runners) {
+        break;
+      }
+      if (!try_build_one(configs[i], i, skip_runtime_compiled,
+                         deferred_runtime_compiled)) {
+        continue;
+      }
+      // We will use the first working plan when determinism is required.
+      if (engine_options.require_determinism) {
+        ++i;
+        break;
+      }
     }
+    return i;
+  };
+
+  if (fast_autotune) {
+    // Fast autotune: avoid building 20-30 plans and skip runtime-compiled
+    // (NVRTC) engines whenever precompiled heuristic plans are available.
+    // Keep the candidate budget tight (up to 6 plans): take the first 5
+    // precompiled heuristics_mode_b plans, then promote the first distinct
+    // unseen engine within the next heuristics_mode_b window (e.g. Winograd /
+    // alternative tensor-core engines pushed past repeated tuning-knob variants
+    // of the top engine), falling back to remaining mode_b plans and only
+    // querying heuristics_mode_a if mode_b produced fewer than 6 plans.
+    const size_t max_total_runners =
+        engine_options.require_determinism ? 1 : 6;
+    const size_t max_primary_runners =
+        (engine_options.require_determinism || use_fallback) ? max_total_runners
+                                                             : 5;
+    cudnn_frontend::EngineConfigList deferred_runtime_compiled;
+    const size_t next_idx = try_build_configs(
+        filtered_configs, /*start_index=*/0, /*skip_runtime_compiled=*/true,
+        max_primary_runners, &deferred_runtime_compiled);
+
+    if (!engine_options.require_determinism && !use_fallback &&
+        out_runners->size() < max_total_runners) {
+      constexpr size_t kDiverseEngineScanWindow = 12;
+      const size_t scan_end =
+          std::min(filtered_configs.size(), next_idx + kDiverseEngineScanWindow);
+      for (size_t i = next_idx;
+           i < scan_end && out_runners->size() < max_total_runners; ++i) {
+        auto desc = const_cast<cudnnBackendDescriptor_t>(
+            filtered_configs[i]->get_backend_descriptor());
+        if (cudnn_frontend::hasBehaviorNote<
+                CUDNN_BEHAVIOR_NOTE_RUNTIME_COMPILATION>(desc)) {
+          continue;
+        }
+        std::optional<int64_t> engine_id = GetEngineGlobalIndex(desc);
+        if (engine_id.has_value() && !seen_engine_ids.contains(*engine_id)) {
+          try_build_one(filtered_configs[i], i, /*skip_runtime_compiled=*/true,
+                        &deferred_runtime_compiled);
+        }
+      }
+      if (out_runners->size() < max_total_runners) {
+        try_build_configs(filtered_configs, next_idx,
+                          /*skip_runtime_compiled=*/true, max_total_runners,
+                          &deferred_runtime_compiled);
+      }
+    }
+
+    if (!use_fallback && out_runners->size() < max_total_runners &&
+        (!engine_options.require_determinism || out_runners->empty())) {
+      cudnn_frontend::EngineConfigList filtered_configs_a;
+      ret = cudnn_frontend::get_heuristics_list(
+          std::array<std::string, 1>{"heuristics_mode_a"}, *op_graph,
+          generic_filter_fn, filtered_configs_a);
+      for (auto status : ret) {
+        RETURN_IF_CUDNN_ERROR(status);
+      }
+      try_build_configs(filtered_configs_a, /*start_index=*/0,
+                        /*skip_runtime_compiled=*/true, max_total_runners,
+                        &deferred_runtime_compiled);
+    }
+    // Fall back to runtime-compiled engines ONLY if 0 precompiled plans built.
+    if (out_runners->empty() && !deferred_runtime_compiled.empty()) {
+      VLOG(2) << "Fast autotune falling back to runtime-compiled cuDNN engines "
+                 "because no precompiled plans built.";
+      try_build_configs(deferred_runtime_compiled, /*start_index=*/0,
+                        /*skip_runtime_compiled=*/false, /*max_runners=*/1,
+                        nullptr);
+    }
+  } else {
+    // Also try heuristics_mode_a, because it may contain other fast algorithms
+    // that are not included in heuristics_mode_b.
+    // TODO(b/235475195): Remove once cuDNN 9.0.0 is available that improves
+    // heuristics_mode_b.
+    if (!use_fallback) {
+      cudnn_frontend::EngineConfigList filtered_configs_a;
+      ret = cudnn_frontend::get_heuristics_list(
+          std::array<std::string, 1>{"heuristics_mode_a"}, *op_graph,
+          generic_filter_fn, filtered_configs_a);
+      for (auto status : ret) {
+        RETURN_IF_CUDNN_ERROR(status);
+      }
+      filtered_configs.insert(filtered_configs.end(),
+                              filtered_configs_a.begin(),
+                              filtered_configs_a.end());
+    }
+    try_build_configs(filtered_configs, /*start_index=*/0,
+                      /*skip_runtime_compiled=*/false,
+                      std::numeric_limits<size_t>::max(), nullptr);
   }
 
   VLOG(4) << "\nReturned execution plans size: " << out_runners->size();
@@ -5573,17 +5862,23 @@ absl::Status CudnnSupport::GetConvolveRunners(
     ScratchAllocator* /*scratch_allocator*/,
     const EngineOptions& engine_options,
     std::vector<std::unique_ptr<const dnn::ConvRunner>>* out_exec_plans) {
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
   ABSL_ASSIGN_OR_RETURN(
       auto op_graph,
       GetCudnnOperationGraph(kind, input_type, output_type, input_descriptor,
                              filter_descriptor, output_descriptor,
                              convolution_descriptor, cudnn));
 
+  std::string plan_cache_key_prefix;
+  if (FastAutotuneEnabled()) {
+    plan_cache_key_prefix = BuildUnfusedConvPlanKeyPrefix(
+        kind, input_type, output_type, input_descriptor, filter_descriptor,
+        output_descriptor, convolution_descriptor);
+  }
   return CreateOpRunners<dnn::ConvSignature>(
       stream, cudnn, parent_, cudnn_.get(), std::move(op_graph), kind,
       input_type, {'x', 'w', 'y'}, use_fallback, out_exec_plans,
-      /*need_side_input=*/false, engine_options);
+      /*need_side_input=*/false, engine_options, plan_cache_key_prefix);
 }
 
 absl::Status CudnnSupport::GetGraphConvolveRunners(
@@ -5596,7 +5891,13 @@ absl::Status CudnnSupport::GetGraphConvolveRunners(
     const EngineOptions& engine_options,
     std::vector<std::unique_ptr<const dnn::GraphConvRunner>>* out_exec_plans,
     std::string serialized_graph) {
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
+  std::string plan_cache_key_prefix;
+  if (FastAutotuneEnabled()) {
+    plan_cache_key_prefix = BuildGraphConvPlanKeyPrefix(
+        kind, input_type, output_type, input_descriptor, filter_descriptor,
+        output_descriptor, convolution_descriptor, serialized_graph);
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto op_graph_and_uids,
       GetGenericCudnnOperationGraph(
@@ -5605,7 +5906,7 @@ absl::Status CudnnSupport::GetGraphConvolveRunners(
   return CreateOpRunners<dnn::GraphConvSignature>(
       stream, cudnn, parent_, cudnn_.get(), std::move(op_graph_and_uids.first),
       kind, input_type, op_graph_and_uids.second, use_fallback, out_exec_plans,
-      /*need_side_input=*/false, engine_options);
+      /*need_side_input=*/false, engine_options, plan_cache_key_prefix);
 }
 
 absl::StatusOr<std::unique_ptr<const dnn::ConvRunner>>
@@ -5616,7 +5917,27 @@ CudnnSupport::ConvolveRunnerFromDesc(
     const dnn::FilterDescriptor& filter_descriptor,
     const dnn::BatchDescriptor& output_descriptor,
     const dnn::ConvolutionDescriptor& convolution_descriptor) {
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  std::string cache_key;
+  if (FastAutotuneEnabled()) {
+    cache_key = absl::StrCat(
+        BuildUnfusedConvPlanKeyPrefix(kind, input_type, output_type,
+                                      input_descriptor, filter_descriptor,
+                                      output_descriptor,
+                                      convolution_descriptor),
+        "|", FormatAlgorithmDescCacheKey(algorithm_desc));
+    if (auto cached = cudnn_->LookupExecutionPlan(cache_key);
+        cached.has_value()) {
+      VLOG(3) << "Fast autotune cuDNN ExecutionPlan cache hit (unfused conv).";
+      ABSL_ASSIGN_OR_RETURN(
+          auto runner, CudnnExecutionPlanRunner<dnn::ConvSignature>::Create(
+                           parent_, cudnn_.get(), std::move(cached->plan),
+                           {'x', 'w', 'y'}, /*need_side_input=*/false));
+      return {std::make_unique<CudnnExecutionPlanRunner<dnn::ConvSignature>>(
+          std::move(runner))};
+    }
+  }
+
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
 
   ABSL_ASSIGN_OR_RETURN(
       auto op_graph,
@@ -5632,6 +5953,10 @@ CudnnSupport::ConvolveRunnerFromDesc(
       CudnnExecutionPlanRunner<dnn::ConvSignature>::Create(
           parent_, cudnn_.get(), std::move(execution_plan), {'x', 'w', 'y'},
           /*need_side_input=*/false));
+  if (FastAutotuneEnabled()) {
+    cudnn_->InsertExecutionPlan(std::move(cache_key), runner.shared_plan(),
+                                {'x', 'w', 'y'});
+  }
   return {std::make_unique<CudnnExecutionPlanRunner<dnn::ConvSignature>>(
       std::move(runner))};
 }
@@ -5645,7 +5970,28 @@ CudnnSupport::GraphConvolveRunnerFromDesc(
     const dnn::BatchDescriptor& output_descriptor,
     const dnn::ConvolutionDescriptor& convolution_descriptor,
     std::string serialized_graph) {
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  std::string cache_key;
+  if (FastAutotuneEnabled()) {
+    cache_key = absl::StrCat(
+        BuildGraphConvPlanKeyPrefix(
+            kind, input_type, output_type, input_descriptor, filter_descriptor,
+            output_descriptor, convolution_descriptor, serialized_graph),
+        "|", FormatAlgorithmDescCacheKey(algorithm_desc));
+    if (auto cached = cudnn_->LookupExecutionPlan(cache_key);
+        cached.has_value()) {
+      VLOG(3) << "Fast autotune cuDNN ExecutionPlan cache hit (graph conv).";
+      ABSL_ASSIGN_OR_RETURN(
+          auto runner,
+          CudnnExecutionPlanRunner<dnn::GraphConvSignature>::Create(
+              parent_, cudnn_.get(), std::move(cached->plan), cached->data_uids,
+              /*need_side_input=*/false));
+      return {
+          std::make_unique<CudnnExecutionPlanRunner<dnn::GraphConvSignature>>(
+              std::move(runner))};
+    }
+  }
+
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
 
   ABSL_ASSIGN_OR_RETURN(
       auto op_graph_and_uids,
@@ -5662,6 +6008,10 @@ CudnnSupport::GraphConvolveRunnerFromDesc(
                        parent_, cudnn_.get(), std::move(execution_plan),
                        op_graph_and_uids.second,
                        /*need_side_input=*/false));
+  if (FastAutotuneEnabled()) {
+    cudnn_->InsertExecutionPlan(std::move(cache_key), runner.shared_plan(),
+                                op_graph_and_uids.second);
+  }
   return {std::make_unique<CudnnExecutionPlanRunner<dnn::GraphConvSignature>>(
       std::move(runner))};
 }
@@ -5678,7 +6028,32 @@ CudnnSupport::FusedConvolveRunnerFromDesc(
     const dnn::BatchDescriptor& output_descriptor,
     const dnn::ConvolutionDescriptor& convolution_descriptor,
     dnn::ActivationMode activation_mode) {
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  bool need_side_input =
+      SideInputNeeded(activation_mode, conv_scale, side_input_scale);
+  std::string cache_key;
+  if (FastAutotuneEnabled()) {
+    cache_key = absl::StrCat(
+        BuildFusedConvPlanKeyPrefix(
+            kind, input_type, bias_type, output_type, conv_scale,
+            side_input_scale, leakyrelu_alpha, input_descriptor,
+            filter_descriptor, bias_descriptor, output_descriptor,
+            convolution_descriptor, activation_mode),
+        "|", FormatAlgorithmDescCacheKey(algorithm_desc));
+    if (auto cached = cudnn_->LookupExecutionPlan(cache_key);
+        cached.has_value()) {
+      VLOG(3) << "Fast autotune cuDNN ExecutionPlan cache hit (fused conv).";
+      ABSL_ASSIGN_OR_RETURN(
+          auto runner,
+          CudnnExecutionPlanRunner<dnn::FusedConvSignature>::Create(
+              parent_, cudnn_.get(), std::move(cached->plan),
+              {'x', 'w', 'z', 'b', 'y'}, need_side_input));
+      return {
+          std::make_unique<CudnnExecutionPlanRunner<dnn::FusedConvSignature>>(
+              std::move(runner))};
+    }
+  }
+
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
 
   ABSL_ASSIGN_OR_RETURN(
       auto op_graph, GetCudnnFusedOperationGraph(
@@ -5690,12 +6065,14 @@ CudnnSupport::FusedConvolveRunnerFromDesc(
   ABSL_ASSIGN_OR_RETURN(auto execution_plan,
                         RebuildExecutionPlan(cudnn, algorithm_desc, *op_graph));
 
-  bool need_side_input =
-      SideInputNeeded(activation_mode, conv_scale, side_input_scale);
   ABSL_ASSIGN_OR_RETURN(
       auto runner, CudnnExecutionPlanRunner<dnn::FusedConvSignature>::Create(
                        parent_, cudnn_.get(), std::move(execution_plan),
                        {'x', 'w', 'z', 'b', 'y'}, need_side_input));
+  if (FastAutotuneEnabled()) {
+    cudnn_->InsertExecutionPlan(std::move(cache_key), runner.shared_plan(),
+                                {'x', 'w', 'z', 'b', 'y'});
+  }
   return {std::make_unique<CudnnExecutionPlanRunner<dnn::FusedConvSignature>>(
       std::move(runner))};
 }
@@ -5733,7 +6110,7 @@ absl::Status CudnnSupport::GetFusedConvolveRunners(
         "{Relu, Relu6, Elu, <None>}.");
   }
 
-  auto cudnn = cudnn_->GetHandle(parent_, stream);
+  auto cudnn = cudnn_->GetHandleForPlanCreation(parent_, stream);
   auto op_graph_status = GetCudnnFusedOperationGraph(
       kind, input_type, bias_type, output_type, conv_scale, side_input_scale,
       leakyrelu_alpha, input_descriptor, filter_descriptor, bias_descriptor,
@@ -5746,10 +6123,17 @@ absl::Status CudnnSupport::GetFusedConvolveRunners(
 
   bool need_side_input =
       SideInputNeeded(activation_mode, conv_scale, side_input_scale);
+  std::string plan_cache_key_prefix;
+  if (FastAutotuneEnabled()) {
+    plan_cache_key_prefix = BuildFusedConvPlanKeyPrefix(
+        kind, input_type, bias_type, output_type, conv_scale, side_input_scale,
+        leakyrelu_alpha, input_descriptor, filter_descriptor, bias_descriptor,
+        output_descriptor, convolution_descriptor, activation_mode);
+  }
   return CreateOpRunners<dnn::FusedConvSignature>(
       stream, cudnn, parent_, cudnn_.get(), std::move(op_graph), kind,
       input_type, {'x', 'w', 'z', 'b', 'y'}, use_fallback, out_exec_plans,
-      need_side_input, engine_options);
+      need_side_input, engine_options, plan_cache_key_prefix);
 }
 
 absl::Status CudnnSupport::GetFusedMatmulRunners(

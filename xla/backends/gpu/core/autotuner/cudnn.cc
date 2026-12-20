@@ -15,8 +15,16 @@ limitations under the License.
 
 #include "xla/backends/gpu/core/autotuner/cudnn.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -66,6 +74,74 @@ namespace se = ::stream_executor;
 using CudnnBackendConfig = stream_executor::dnn::AlgorithmProto;
 
 namespace {
+
+inline bool FastAutotuneEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("XLA_DISABLE_FAST_AUTOTUNE");
+    return v == nullptr || std::string_view(v) != "1";
+  }();
+  return enabled;
+}
+
+uint64_t DoubleBits(double v) {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  return bits;
+}
+
+std::string BuildConvConfigCacheKey(se::StreamExecutor* stream_executor,
+                                    se::dnn::DnnSupport* dnn,
+                                    se::dnn::ConvolutionKind conv_kind,
+                                    se::dnn::DataType input_type,
+                                    se::dnn::DataType output_type,
+                                    const GpuConvConfig& gpu_conv_config,
+                                    const se::EngineOptions& engine_options) {
+  std::ostringstream os;
+  os << "dev=" << stream_executor->device_ordinal()
+     << "|dnn=" << reinterpret_cast<uintptr_t>(dnn)
+     << "|k=" << static_cast<int>(conv_kind)
+     << "|in_t=" << static_cast<int>(input_type)
+     << "|out_t=" << static_cast<int>(output_type)
+     << "|in=" << gpu_conv_config.input_descriptor.ToString()
+     << ":q="
+     << static_cast<int>(
+            gpu_conv_config.input_descriptor.quantized_activation_mode())
+     << "|fil=" << gpu_conv_config.filter_descriptor.ToString()
+     << "|out=" << gpu_conv_config.output_descriptor.ToString()
+     << ":q="
+     << static_cast<int>(
+            gpu_conv_config.output_descriptor.quantized_activation_mode())
+     << "|cd=" << gpu_conv_config.conv_desc.ToString()
+     << ":g=" << gpu_conv_config.conv_desc.group_count()
+     << ":cc=" << (gpu_conv_config.conv_desc.convolution_not_crosscorr() ? 1 : 0)
+     << "|s=" << DoubleBits(gpu_conv_config.conv_result_scale)
+     << "|det=" << (engine_options.require_determinism ? 1 : 0)
+     << "|tf32=" << (engine_options.allow_tf32 ? 1 : 0)
+     << "|cb=" << (engine_options.require_command_buffer ? 1 : 0);
+  if (gpu_conv_config.fusion.has_value()) {
+    os << "|fus=" << static_cast<int>(gpu_conv_config.fusion->mode)
+       << ":b=" << gpu_conv_config.bias_descriptor.ToString()
+       << ":ss=" << DoubleBits(gpu_conv_config.fusion->side_input_scale)
+       << ":la=" << DoubleBits(gpu_conv_config.fusion->leakyrelu_alpha);
+  } else {
+    os << "|fus=none";
+  }
+  if (!gpu_conv_config.serialized_graph.empty()) {
+    os << "|sg=" << gpu_conv_config.serialized_graph.size() << ":"
+       << gpu_conv_config.serialized_graph;
+  }
+  return os.str();
+}
+
+struct ConvConfigCache {
+  std::mutex mu;
+  std::unordered_map<std::string, std::vector<CudnnBackendConfig>> entries;
+};
+
+ConvConfigCache& GetConvConfigCache() {
+  static auto* cache = new ConvConfigCache();
+  return *cache;
+}
 
 // Replaces the instruction with a new instruction with the same name in the
 // parent computation. The given instruction will be replaced by a tuple of the
@@ -333,18 +409,41 @@ GetConvolutionCustomCallConfigs(const HloCustomCallInstruction* instr,
       se::dnn::DataType output_type,
       GetDNNDataTypeFromPrimitiveType(gpu_conv_config.output_type));
   se::dnn::DnnSupport* dnn = stream_executor->AsDnn();
-  auto allocator =
-      std::make_unique<stream_executor::StreamExecutorAddressAllocator>(
-          stream_executor);
-  ABSL_ASSIGN_OR_RETURN(
-      se::Stream * stream,
-      allocator->GetStream(stream_executor->device_ordinal()));
   bool allow_tf32 = absl::c_all_of(
       instr->precision_config().operand_precision(),
       [](int precision) { return precision <= PrecisionConfig::HIGH; });
   const se::EngineOptions engine_options{
       RequireDeterminism(instr->GetModule()->config()), allow_tf32,
       /*require_command_buffer=*/false};
+
+  std::string cache_key;
+  if (FastAutotuneEnabled()) {
+    cache_key = BuildConvConfigCacheKey(stream_executor, dnn, conv_kind,
+                                        input_type, output_type,
+                                        gpu_conv_config, engine_options);
+    ConvConfigCache& cache = GetConvConfigCache();
+    std::lock_guard<std::mutex> lock(cache.mu);
+    auto it = cache.entries.find(cache_key);
+    if (it != cache.entries.end()) {
+      VLOG(2) << "Fast autotune cuDNN conv config cache hit ("
+              << it->second.size() << " configs).";
+      std::vector<std::unique_ptr<BackendConfig>> configs;
+      configs.reserve(it->second.size());
+      for (const auto& algorithm_config : it->second) {
+        auto config = std::make_unique<BackendConfig>();
+        *config->mutable_algorithm() = algorithm_config;
+        configs.push_back(std::move(config));
+      }
+      return configs;
+    }
+  }
+
+  auto allocator =
+      std::make_unique<stream_executor::StreamExecutorAddressAllocator>(
+          stream_executor);
+  ABSL_ASSIGN_OR_RETURN(
+      se::Stream * stream,
+      allocator->GetStream(stream_executor->device_ordinal()));
 
   // Try to get algorithms without fallback first, as fallback algorithms can be
   // very slow.
@@ -359,6 +458,24 @@ GetConvolutionCustomCallConfigs(const HloCustomCallInstruction* instr,
         algorithm_configs,
         GetAlgorithms(dnn, conv_kind, input_type, output_type, stream,
                       gpu_conv_config, engine_options, /*use_fallback=*/true));
+  }
+
+  if (FastAutotuneEnabled()) {
+    constexpr size_t kMaxFastAutotuneConvConfigs = 6;
+    if (algorithm_configs.size() > kMaxFastAutotuneConvConfigs) {
+      VLOG(2) << "Fast autotune capping cuDNN conv configs from "
+              << algorithm_configs.size() << " to "
+              << kMaxFastAutotuneConvConfigs << ".";
+      algorithm_configs.resize(kMaxFastAutotuneConvConfigs);
+    }
+    if (!algorithm_configs.empty()) {
+      constexpr size_t kMaxConvConfigCacheEntries = 4096;
+      ConvConfigCache& cache = GetConvConfigCache();
+      std::lock_guard<std::mutex> lock(cache.mu);
+      if (cache.entries.size() < kMaxConvConfigCacheEntries) {
+        cache.entries.try_emplace(std::move(cache_key), algorithm_configs);
+      }
+    }
   }
 
   std::vector<std::unique_ptr<BackendConfig>> configs;

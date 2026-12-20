@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -68,6 +69,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/command_buffer_conversion_pass.h"
 #include "xla/backends/gpu/runtime/command_buffer_requests.h"
 #include "xla/backends/gpu/runtime/command_buffer_thunk.h"
+#include "xla/backends/gpu/runtime/conditional_thunk.h"
 #include "xla/backends/gpu/runtime/dynamic_slice_fusion_v2_thunk.h"
 #include "xla/backends/gpu/runtime/execution_stream_id.h"
 #include "xla/backends/gpu/runtime/gpu_executable_buffer_allocator.h"
@@ -82,6 +84,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/thunk_pass_pipeline.h"
 #include "xla/backends/gpu/runtime/thunk_proto_deserialization.h"
+#include "xla/backends/gpu/runtime/while_thunk.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/core/collectives/clique_key.h"
 #include "xla/debug_options_flags.h"
@@ -214,8 +217,11 @@ absl::StatusOr<bool> ShouldCollectiveUseMinimalResource(
 
   int64_t async_collective_count = 0;
   int64_t total_async_coll_size = 0;
-  for (HloComputation* computation : module.MakeNonfusionComputations()) {
-    for (HloInstruction* inst : computation->instructions()) {
+  for (const HloComputation* computation : module.computations()) {
+    if (computation->IsFusionComputation()) {
+      continue;
+    }
+    for (const HloInstruction* inst : computation->instructions()) {
       if (IsCollective(inst)) {
         ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
                               inst->backend_config<GpuBackendConfig>());
@@ -308,7 +314,8 @@ static void CollectAdditionalStreams(
     absl::flat_hash_set<LocalityDomainStreamId>& locality_domains) {
   for (const auto& thunk : thunks) {
     thunk->Walk([&](Thunk* nested) {
-      if (auto* async_start = dynamic_cast<AsyncStartThunk*>(nested)) {
+      if (nested->kind() == Thunk::kAsyncStart) {
+        auto* async_start = static_cast<AsyncStartThunk*>(nested);
         ExecutionStreamId id = async_start->execution_stream_id();
         if (id.is_computation()) {
           compute = std::max<int>(compute, id.computation_id().value() + 1);
@@ -576,18 +583,66 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
 
   GpuExecutableThunkPassBufferAllocator allocator(next_idx);
 
-  // TODO(b/461380690): Remove this once we have a better way to distinguish
-  // between compiler-generated and runtime-loaded GPU executables.
-  absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto =
-      [&]() -> absl::StatusOr<std::vector<ThunkProto>> {
-    std::vector<ThunkProto> protos;
-    protos.reserve(params.executable->thunks().size());
-    for (const auto& thunk : params.executable->thunks()) {
-      ABSL_ASSIGN_OR_RETURN(ThunkProto proto, thunk->ToProto());
-      protos.push_back(std::move(proto));
-    }
-    return protos;
-  }();
+  // Ensure thunk passes observe explicit launch ordering if either load-time
+  // or module-config debug options enable it (e.g., in GpuExecutable::FromProto
+  // when compiled with launch ordering and loaded with default flags).
+  const bool explicit_launch_ordering =
+      params.debug_options.xla_gpu_experimental_explicit_launch_ordering() ||
+      module_config_metadata->debug_options
+          .xla_gpu_experimental_explicit_launch_ordering();
+  DebugOptions thunk_pass_debug_options = params.debug_options;
+  if (explicit_launch_ordering) {
+    thunk_pass_debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
+        true);
+  }
+
+  const bool has_debug_thunk_pass =
+      thunk_pass_debug_options
+          .xla_gpu_experimental_enable_checksum_tracing_on_thunks() ||
+      thunk_pass_debug_options
+          .xla_gpu_experimental_enable_buffer_saver_on_thunks() ||
+      thunk_pass_debug_options
+          .xla_gpu_experimental_thunk_buffer_debug_module_outputs() ||
+      thunk_pass_debug_options.xla_gpu_detect_nan() !=
+          DebugOptions::DETECTION_MODE_NONE ||
+      thunk_pass_debug_options.xla_gpu_detect_inf() !=
+          DebugOptions::DETECTION_MODE_NONE ||
+      thunk_pass_debug_options.xla_gpu_log_minmax();
+
+  auto contains_command_buffer_thunk = [](const Thunk& thunk) {
+    bool found = false;
+    thunk.Walk([&](const Thunk* nested) {
+      if (nested->kind() == Thunk::kCommandBuffer) {
+        found = true;
+      }
+    });
+    return found;
+  };
+  const bool has_preexisting_command_buffer =
+      !has_debug_thunk_pass &&
+      absl::c_any_of(params.executable->thunks(),
+                     [&](const std::unique_ptr<Thunk>& thunk) {
+                       return contains_command_buffer_thunk(*thunk);
+                     });
+
+  // Only serialize the entire thunk sequence eagerly when debug thunk passes
+  // may mutate thunks or pre-existing CommandBufferThunks are present. In the
+  // common case (only CommandBufferConversionPass runs), `ToProto()` lazily
+  // unwraps CommandBufferThunks (both at top level and nested inside
+  // WhileThunk / ConditionalThunk) back to their original thunks, avoiding
+  // expensive per-compile protobuf + CUBIN serialization.
+  std::optional<absl::StatusOr<std::vector<ThunkProto>>> thunk_sequence_proto;
+  if (has_debug_thunk_pass || has_preexisting_command_buffer) {
+    thunk_sequence_proto = [&]() -> absl::StatusOr<std::vector<ThunkProto>> {
+      std::vector<ThunkProto> protos;
+      protos.reserve(params.executable->thunks().size());
+      for (const auto& thunk : params.executable->thunks()) {
+        ABSL_ASSIGN_OR_RETURN(ThunkProto proto, thunk->ToProto());
+        protos.push_back(std::move(proto));
+      }
+      return protos;
+    }();
+  }
 
   // Wrap the ThunkExecutor's thunks in a temporary SequentialThunk for running
   // thunk passes (which operate on SequentialThunk).
@@ -607,18 +662,6 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
       params.gpu_topology.has_value()
           ? std::max<int64_t>(params.gpu_topology->slice_size(), 0)
           : module_config_metadata->slice_size;
-  // Ensure thunk passes observe explicit launch ordering if either load-time
-  // or module-config debug options enable it (e.g., in GpuExecutable::FromProto
-  // when compiled with launch ordering and loaded with default flags).
-  const bool explicit_launch_ordering =
-      params.debug_options.xla_gpu_experimental_explicit_launch_ordering() ||
-      module_config_metadata->debug_options
-          .xla_gpu_experimental_explicit_launch_ordering();
-  DebugOptions thunk_pass_debug_options = params.debug_options;
-  if (explicit_launch_ordering) {
-    thunk_pass_debug_options.set_xla_gpu_experimental_explicit_launch_ordering(
-        true);
-  }
   ABSL_RETURN_IF_ERROR(RunThunkPasses(
       thunk_pass_debug_options, params.device_description, seq_thunk.get(),
       params.debug_module.get(), module_output_slices, allocator,
@@ -662,7 +705,8 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
       std::move(params.alias_info), std::move(params.debug_options),
       std::move(params.constants), std::move(params.output_info),
       params.enable_debug_info_manager, std::move(params.module_stats),
-      std::move(thunk_sequence_proto), std::move(params.executable_abi_version),
+      std::move(thunk_sequence_proto),
+      std::move(params.executable_abi_version),
       std::move(params.cpu_target_machine_options),
       std::move(params.buffer_assignment_proto),
       params.expose_buffer_assignment_proto,
@@ -683,7 +727,7 @@ GpuExecutable::GpuExecutable(
     std::vector<ConstantInfo> constants,
     absl::flat_hash_map<ShapeIndex, OutputInfo> output_info,
     bool enable_debug_info_manager, ModuleStats module_stats,
-    absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto,
+    std::optional<absl::StatusOr<std::vector<ThunkProto>>> thunk_sequence_proto,
     se::ExecutableAbiVersion executable_abi_version,
     std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options,
     BufferAssignmentProto buffer_assignment_proto,
@@ -708,22 +752,12 @@ GpuExecutable::GpuExecutable(
       allocation_ptrs_(
           GatherAllocationPtrs(allocations, thunk_pass_allocations)),
       allocations_(std::move(allocations)),
-      buffer_assignment_proto_(std::move(buffer_assignment_proto)),
       expose_buffer_assignment_proto_(expose_buffer_assignment_proto),
       thunk_pass_allocations_(std::move(thunk_pass_allocations)),
       alias_info_(std::move(alias_info)),
       runtime_debug_options_(std::move(module_config_metadata.debug_options)),
       static_device_assignment_(
           std::move(module_config_metadata.static_device_assignment)),
-      module_annotations_([&] {
-        const TraceAnnotationLevel annotation_level =
-            static_cast<TraceAnnotationLevel>(
-                runtime_debug_options_.xla_gpu_trace_annotation_level());
-        if (has_module()) {
-          return ModuleAnnotations(module(), annotation_level);
-        }
-        return ModuleAnnotations(module_name_, annotation_level);
-      }()),
       debug_buffer_assignment_show_max_(
           debug_options.xla_debug_buffer_assignment_show_max()),
       constants_(std::move(constants)),
@@ -741,9 +775,21 @@ GpuExecutable::GpuExecutable(
           std::move(buffer_allocations_debug_summary)),
       collective_use_minimal_resource_(collective_use_minimal_resource),
       gpu_topology_(std::move(gpu_topology)) {
+  // Store BufferAssignmentProto directly inside hlo_proto_ when exposed to
+  // avoid retaining and deep-copying a duplicate copy on every compile.
+  if (expose_buffer_assignment_proto_) {
+    auto hlo_proto = std::make_unique<HloProto>();
+    *hlo_proto->mutable_buffer_assignment() =
+        std::move(buffer_assignment_proto);
+    set_hlo_proto(std::move(hlo_proto));
+  } else {
+    buffer_assignment_proto_ = std::move(buffer_assignment_proto);
+  }
   if (has_module() && enable_debug_info_manager_) {
-    XlaDebugInfoManager::Get()->RegisterModule(shared_module(),
-                                               buffer_assignment_proto_);
+    XlaDebugInfoManager::Get()->RegisterModule(
+        shared_module(), expose_buffer_assignment_proto_
+                             ? *Executable::buffer_assignment_proto()
+                             : buffer_assignment_proto_);
   }
   set_module_stats(std::move(module_stats));
 
@@ -1108,14 +1154,6 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
       [&] { return absl::StrCat(module_name, ":XLA GPU module"); },
       tsl::profiler::TraceMeLevel::kInfo);
 
-  std::unique_ptr<se::EventBasedTimer> execution_timer;
-  if (ExecutionProfile* profile =
-          run_options->run_options().execution_profile();
-      profile) {
-    ABSL_ASSIGN_OR_RETURN(execution_timer, main_stream->CreateEventBasedTimer(
-                                               profile->warmup_run_executed()));
-  }
-
   // A state container for this execution.
   Thunk::ExecutionScopedState execution_scoped_state;
 
@@ -1288,6 +1326,18 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
       }
     }
   };
+
+  // Start the GPU event timer immediately before launching thunks so host-side
+  // preparation, collective clique/memory acquisition, and thunk initialization
+  // are excluded from the measured GPU execution time (and cannot stall a delay
+  // kernel when `warmup_run_executed()` is true).
+  std::unique_ptr<se::EventBasedTimer> execution_timer;
+  if (ExecutionProfile* profile =
+          run_options->run_options().execution_profile();
+      profile) {
+    ABSL_ASSIGN_OR_RETURN(execution_timer, main_stream->CreateEventBasedTimer(
+                                               profile->warmup_run_executed()));
+  }
 
   XLA_VLOG_DEVICE(1, run_options->device_ordinal())
       << "Start GpuExecutable::ExecuteOnStream module: " << module_name;
@@ -1780,8 +1830,23 @@ void GpuExecutable::LogChangedAllocationsInBetweenExecutions(
   }
 }
 
+const ModuleAnnotations& GpuExecutable::GetModuleAnnotations() const {
+  std::call_once(module_annotations_once_, [this] {
+    const TraceAnnotationLevel annotation_level =
+        static_cast<TraceAnnotationLevel>(
+            runtime_debug_options_.xla_gpu_trace_annotation_level());
+    if (has_module()) {
+      module_annotations_.emplace(module(), annotation_level);
+    } else {
+      module_annotations_.emplace(module_name_, annotation_level);
+    }
+  });
+  return *module_annotations_;
+}
+
 const BufferAssignmentProto* GpuExecutable::buffer_assignment_proto() const {
-  return expose_buffer_assignment_proto_ ? &buffer_assignment_proto_ : nullptr;
+  return expose_buffer_assignment_proto_ ? Executable::buffer_assignment_proto()
+                                         : nullptr;
 }
 
 absl::Status GpuExecutable::ExecuteThunks(
@@ -1808,8 +1873,15 @@ absl::Status GpuExecutable::ExecuteThunks(
   ABSL_RETURN_IF_ERROR(
       CheckCompatibilityWithServiceExecutableRunOptions(run_options));
 
-  ScopedAnnotation annotation([&] { return module_annotations_.top_level; });
-  ScopedModuleAnnotations module_annotations(&module_annotations_);
+  const bool need_module_annotations =
+      ScopedAnnotation::IsEnabled() ||
+      tsl::profiler::DefaultProfilerDomain() != nullptr ||
+      runtime_debug_options_.xla_gpu_enable_command_buffer_telemetry();
+  const ModuleAnnotations* annotations =
+      need_module_annotations ? &GetModuleAnnotations() : nullptr;
+  ScopedAnnotation annotation(
+      [&] { return GetModuleAnnotations().top_level; });
+  ScopedModuleAnnotations module_annotations(annotations);
 
   Thunk::ExecutableSource executable_source = {"", binary_,
                                                &dnn_compiled_graphs_};
@@ -1939,14 +2011,72 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
 
   *proto.mutable_gpu_compute_capability() = gpu_version_.ToProto();
 
-  // TODO(b/461380690): Generate the proto on-the-fly once we have a better way
-  // to distinguish between compiler-generated and runtime-loaded GPU
-  // executables.
-  ABSL_ASSIGN_OR_RETURN(const auto& thunk_sequence_proto,
-                        thunk_sequence_proto_);
-  proto.mutable_thunks()->Reserve(thunk_sequence_proto.size());
-  for (const auto& thunk_proto : thunk_sequence_proto) {
-    *proto.add_thunks() = thunk_proto;
+  if (thunk_sequence_proto_.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(const auto& thunk_sequence_proto,
+                          *thunk_sequence_proto_);
+    proto.mutable_thunks()->Reserve(thunk_sequence_proto.size());
+    for (const auto& thunk_proto : thunk_sequence_proto) {
+      *proto.add_thunks() = thunk_proto;
+    }
+  } else {
+    auto serialize_thunks = [&](auto&& self, const ThunkSequence& thunks,
+                                auto* out_thunks) -> absl::Status {
+      for (const std::unique_ptr<Thunk>& thunk : thunks) {
+        if (thunk->kind() == Thunk::kCommandBuffer) {
+          const auto& cmd_buf = static_cast<const CommandBufferThunk&>(*thunk);
+          if (cmd_buf.thunks() == nullptr) {
+            ABSL_ASSIGN_OR_RETURN(*out_thunks->Add(), thunk->ToProto());
+            continue;
+          }
+          ABSL_RETURN_IF_ERROR(
+              self(self, cmd_buf.thunks()->thunks(), out_thunks));
+          continue;
+        }
+        if (thunk->kind() == Thunk::kWhile) {
+          const auto& while_thunk = static_cast<const WhileThunk&>(*thunk);
+          ThunkProto while_thunk_proto;
+          *while_thunk_proto.mutable_thunk_info() =
+              while_thunk.thunk_info().ToProto();
+          auto* while_proto = while_thunk_proto.mutable_while_thunk();
+          ABSL_ASSIGN_OR_RETURN(
+              *while_proto->mutable_condition_result_buffer_index(),
+              while_thunk.condition_result_buffer().ToProto());
+          ABSL_RETURN_IF_ERROR(self(
+              self, while_thunk.condition_executor().thunks(),
+              while_proto->mutable_condition_thunk_sequence()
+                  ->mutable_thunks()));
+          ABSL_RETURN_IF_ERROR(self(
+              self, while_thunk.body_executor().thunks(),
+              while_proto->mutable_body_thunk_sequence()->mutable_thunks()));
+          if (while_thunk.trip_count().has_value()) {
+            while_proto->set_trip_count(*while_thunk.trip_count());
+          }
+          *out_thunks->Add() = std::move(while_thunk_proto);
+          continue;
+        }
+        if (thunk->kind() == Thunk::kConditional) {
+          const auto& cond_thunk = static_cast<const ConditionalThunk&>(*thunk);
+          ThunkProto cond_thunk_proto;
+          *cond_thunk_proto.mutable_thunk_info() =
+              cond_thunk.thunk_info().ToProto();
+          auto* cond_proto = cond_thunk_proto.mutable_conditional_thunk();
+          ABSL_ASSIGN_OR_RETURN(*cond_proto->mutable_branch_index_buffer(),
+                                cond_thunk.branch_index_buffer().ToProto());
+          for (const ThunkExecutor& branch_executor :
+               cond_thunk.branch_executors()) {
+            ABSL_RETURN_IF_ERROR(
+                self(self, branch_executor.thunks(),
+                     cond_proto->add_branch_thunks()->mutable_thunks()));
+          }
+          *out_thunks->Add() = std::move(cond_thunk_proto);
+          continue;
+        }
+        ABSL_ASSIGN_OR_RETURN(*out_thunks->Add(), thunk->ToProto());
+      }
+      return absl::OkStatus();
+    };
+    ABSL_RETURN_IF_ERROR(serialize_thunks(
+        serialize_thunks, thunk_executor_->thunks(), proto.mutable_thunks()));
   }
 
   proto.set_module_name(module_name_);
@@ -1960,7 +2090,12 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
         allocation->ToProto());
   }
 
-  *proto.mutable_buffer_assignment() = buffer_assignment_proto_;
+  if (const BufferAssignmentProto* exposed_proto = buffer_assignment_proto();
+      exposed_proto != nullptr) {
+    *proto.mutable_buffer_assignment() = *exposed_proto;
+  } else {
+    *proto.mutable_buffer_assignment() = buffer_assignment_proto_;
+  }
   proto.set_buffer_allocations_debug_summary(buffer_allocations_debug_summary_);
 
   if (has_module()) {
