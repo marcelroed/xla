@@ -411,6 +411,7 @@ cc_library(
     srcs = ["dus_accumulator_zero_init_elimination.cc"],
     hdrs = ["dus_accumulator_zero_init_elimination.h"],
     deps = [
+        "//xla:fast_autotune",
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
@@ -431,6 +432,7 @@ xla_cc_test(
     srcs = ["dus_accumulator_zero_init_elimination_test.cc"],
     deps = [
         ":dus_accumulator_zero_init_elimination",
+        "//xla:fast_autotune",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/utils:hlo_query",

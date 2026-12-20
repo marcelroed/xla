@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/while_loop_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -273,9 +274,12 @@ std::optional<CandidateLoop> ClassifyCandidateWhile(HloInstruction* while_op) {
 absl::StatusOr<bool> DusAccumulatorZeroInitElimination::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  if (!module->config()
-           .debug_options()
-           .xla_gpu_enable_dus_accumulator_zero_init_elimination()) {
+  const DebugOptions& opts = module->config().debug_options();
+  const bool enabled =
+      opts.has_xla_gpu_enable_dus_accumulator_zero_init_elimination()
+          ? opts.xla_gpu_enable_dus_accumulator_zero_init_elimination()
+          : ReadFastAutotuneEnabled();
+  if (!enabled) {
     return false;
   }
 

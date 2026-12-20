@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -239,6 +240,18 @@ TEST_F(DusAccumulatorZeroInitEliminationTest, RejectsObservablePartialTape) {
     EXPECT_FALSE(changed);
     EXPECT_EQ(CountAllocateBuffers(module.get()), 0);
   }
+}
+
+TEST_F(DusAccumulatorZeroInitEliminationTest, DefaultFollowsFastAutotune) {
+  const RawDusCase scan("Default", true, 1);
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(MakeRawDusHlo(scan)));
+  ASSERT_OK_AND_ASSIGN(bool changed,
+                       DusAccumulatorZeroInitElimination().Run(module.get()));
+  EXPECT_EQ(changed, ReadFastAutotuneEnabled());
+  EXPECT_EQ(CountAllocateBuffers(module.get()),
+            ReadFastAutotuneEnabled() ? 1 : 0);
+  ASSERT_OK(module->Verify());
 }
 
 TEST_F(DusAccumulatorZeroInitEliminationTest, SharedBroadcastAndOptOut) {
