@@ -365,6 +365,7 @@ xla_cc_test(
     deps = [
         ":gemm_fusion",
         "//xla:autotuning_proto_cc",
+        "//xla:fast_autotune",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:xla_data_proto_cc",

@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -79,6 +80,9 @@ class GemmFusionTest : public HloHardwareIndependentTestBase {
   DebugOptions GetDebugOptionsForTest() const override {
     DebugOptions debug_options =
         HloHardwareIndependentTestBase::GetDebugOptionsForTest();
+    // These tests exercise Triton fusion decisions independently of the
+    // fast cuBLASLt preference. Routing tests below enable both backends.
+    debug_options.set_xla_gpu_experimental_disable_binary_libraries(true);
     debug_options.set_xla_gpu_triton_gemm_any(false);
     debug_options.set_xla_gpu_gemm_rewrite_size_threshold(0);
     return debug_options;
@@ -804,6 +808,130 @@ ENTRY e {
   EXPECT_THAT(
       module->entry_computation()->root_instruction(),
       GmockMatch((m::Fusion(m::Parameter(), m::Parameter(), m::Parameter()))));
+}
+
+class GemmRoutingTest : public GemmFusionTest {
+ public:
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions opts = GemmFusionTest::GetDebugOptionsForTest();
+    opts.set_xla_gpu_experimental_disable_binary_libraries(false);
+    return opts;
+  }
+};
+
+TEST_F(GemmRoutingTest, SameBatchedDotOutsideLoopKeepsLibraryPreference) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      a = f32[4,4,16,16] parameter(0)
+      b = bf16[4,4,16,16] convert(a)
+      x = bf16[4,4,16,128] parameter(1)
+      d = bf16[4,4,16,128] dot(b, x), lhs_batch_dims={0,1}, rhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_contracting_dims={2}
+      ROOT f = f32[4,4,16,128] convert(d)
+    }
+  )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()),
+              IsOkAndHolds(!FastAutotuneEnabled()));
+  ASSERT_OK(module->Verify());
+}
+
+TEST_F(GemmRoutingTest, SmallBatchedLoopDotPreservesRounding) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    body {
+      p = (s32[], f32[16,4,4,16,16], bf16[4,4,16,128], f32[4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      w = f32[16,4,4,16,16] get-tuple-element(p), index=1
+      x = bf16[4,4,16,128] get-tuple-element(p), index=2
+      y = f32[4,4,16,128] get-tuple-element(p), index=3
+      z = s32[] constant(0)
+      ds = f32[1,4,4,16,16] dynamic-slice(w, i, z, z, z, z), dynamic_slice_sizes={1,4,4,16,16}
+      a = f32[4,4,16,16] bitcast(ds)
+      b = bf16[4,4,16,16] convert(a)
+      d = bf16[4,4,16,128] dot(b, x), lhs_batch_dims={0,1}, rhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_contracting_dims={2}
+      f = f32[4,4,16,128] convert(d)
+      sum = f32[4,4,16,128] add(f, y)
+      one = s32[] constant(1)
+      next = s32[] add(i, one)
+      ROOT result = (s32[], f32[16,4,4,16,16], bf16[4,4,16,128], f32[4,4,16,128]) tuple(next, w, x, sum)
+    }
+    cond {
+      p = (s32[], f32[16,4,4,16,16], bf16[4,4,16,128], f32[4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(16)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+    ENTRY main {
+      z = s32[] constant(0)
+      c = f32[] constant(0.1009)
+      w = f32[16,4,4,16,16] broadcast(c), dimensions={}
+      b = bf16[] constant(1.3)
+      x = bf16[4,4,16,128] broadcast(b), dimensions={}
+      y = f32[4,4,16,128] broadcast(c), dimensions={}
+      init = (s32[], f32[16,4,4,16,16], bf16[4,4,16,128], f32[4,4,16,128]) tuple(z, w, x, y)
+      ROOT loop = (s32[], f32[16,4,4,16,16], bf16[4,4,16,128], f32[4,4,16,128]) while(init), condition=cond, body=body
+    }
+  )hlo"));
+  ASSERT_OK_AND_ASSIGN(auto expected, HloEvaluator().Evaluate(*module, {}));
+  ASSERT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(module->Verify());
+  const HloInstruction* result =
+      module->GetComputationWithName("body")->root_instruction()->operand(3);
+  if (result->opcode() == HloOpcode::kAdd) {
+    result = result->operand(0);
+  }
+  if (!FastAutotuneEnabled()) {
+    ASSERT_EQ(result->opcode(), HloOpcode::kConvert);
+    result = result->operand(0);
+  }
+  ASSERT_EQ(result->opcode(), HloOpcode::kFusion);
+  EXPECT_EQ(result->shape().element_type(), FastAutotuneEnabled() ? F32 : BF16);
+  MatchHloModule(*module, R"(
+    CHECK: f32[1,4,4,16,16]{{.*}} dynamic-slice(
+    CHECK: bf16[4,4,16,16]{{.*}} convert(
+    CHECK: bf16[4,4,16,128]{{.*}} dot(
+    CHECK: kind=kCustom
+  )");
+  ASSERT_OK_AND_ASSIGN(auto actual, HloEvaluator().Evaluate(*module, {}));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST_F(GemmRoutingTest, LargeWideningBf16ToF32OperandIsFused) {
+  // 4096 * 256 * 4 bytes = 4 MiB widening bf16->f32 operand convert.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p0 = f32[64,4096] parameter(0)
+      p1 = bf16[4096,256] parameter(1)
+      c1 = f32[4096,256] convert(p1)
+      ROOT d = f32[64,256] dot(p0, c1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(module->Verify());
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kFusion);
+  MatchHloModule(*module, R"(
+    CHECK: bf16[4096,256]{{.*}} parameter(
+    CHECK: f32[4096,256]{{.*}} convert(
+    CHECK: f32[64,256]{{.*}} dot(
+    CHECK: kind=kCustom
+  )");
+}
+
+TEST_F(GemmRoutingTest, SmallWideningBf16ToF32OperandKeepsLibraryPreference) {
+  // 128 * 64 * 4 bytes = 32 KiB (< 4 MiB) widening convert keeps cuBLASLt
+  // preference under fast autotune.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p0 = f32[16,128] parameter(0)
+      p1 = bf16[128,64] parameter(1)
+      c1 = f32[128,64] convert(p1)
+      ROOT d = f32[16,64] dot(p0, c1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()),
+              IsOkAndHolds(!FastAutotuneEnabled()));
+  ASSERT_OK(module->Verify());
 }
 
 TEST_F(GemmFusionTest, ConvertOfLoopCarriedDynamicSliceIsFused) {

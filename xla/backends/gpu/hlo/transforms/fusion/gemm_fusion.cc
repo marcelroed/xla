@@ -166,6 +166,79 @@ bool HasQuantizedDequantProducer(const HloInstruction* operand) {
   return false;
 }
 
+// Returns true if `operand` (with F32 element type and >= 4 MiB size) is fed
+// by a large widening `bf16/f16 -> f32` convert through data-movement ops.
+// Admitting such mixed-precision F32 dots to Triton GemmFusion avoids
+// materializing multi-megabyte widened F32 buffers in HBM while still letting
+// cuBLASLt fission compete during autotuning.
+bool HasLargeWideningFloatConvertProducer(const HloInstruction* operand) {
+  constexpr int64_t kMinWideningConvertBytes = int64_t{4} << 20;
+  constexpr int kMaxWalkDepth = 8;
+  if (EnvVarIsOne("XLA_DISABLE_PREPROCESS") || !operand->shape().IsArray() ||
+      operand->shape().element_type() != PrimitiveType::F32 ||
+      ShapeUtil::ByteSizeOf(operand->shape()) < kMinWideningConvertBytes) {
+    return false;
+  }
+  const HloInstruction* curr = operand;
+  for (int depth = 0; depth < kMaxWalkDepth && curr != nullptr; ++depth) {
+    if (curr->operand_count() == 0) {
+      return false;
+    }
+    switch (curr->opcode()) {
+      case HloOpcode::kBitcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kSlice:
+      case HloOpcode::kDynamicSlice:
+      case HloOpcode::kBroadcast:
+        curr = curr->operand(0);
+        break;
+      case HloOpcode::kConvert: {
+        const PrimitiveType src_type = curr->operand(0)->shape().element_type();
+        return (src_type == PrimitiveType::BF16 ||
+                src_type == PrimitiveType::F16) &&
+               ShapeUtil::ByteSizeOf(curr->shape()) >= kMinWideningConvertBytes;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+// Small batched products in scan bodies can cost more in surrounding
+// conversion kernels than in the dot itself. Keep both roundings explicit:
+// replacing a BF16 dot followed by a widening convert with an F32 dot would
+// change the result. Let the normal Triton legality and tiling checks decide
+// whether the entire chain can be emitted together.
+bool IsSmallLoopGemmWithConvert(const HloInstruction& dot) {
+  if (dot.opcode() != HloOpcode::kDot || dot.user_count() != 1 ||
+      dot.users().front()->opcode() != HloOpcode::kConvert ||
+      dot.users().front()->shape().element_type() != F32 ||
+      (dot.shape().element_type() != BF16 &&
+       dot.shape().element_type() != F16)) {
+    return false;
+  }
+  const DotDimensionNumbers& dims = dot.dot_dimension_numbers();
+  int64_t batch = dims.lhs_batch_dimensions_size();
+  if (batch == 0 || dims.lhs_contracting_dimensions_size() != 1 ||
+      dot.operand(0)->shape().dimensions().size() != batch + 2 ||
+      dot.operand(1)->shape().dimensions().size() != batch + 2 ||
+      dot.shape().dimensions(batch) > 32 ||
+      dot.shape().dimensions(batch + 1) > 128) {
+    return false;
+  }
+  const int64_t k =
+      dot.operand(0)->shape().dimensions(dims.lhs_contracting_dimensions(0));
+  if (k > 128 || (k > 32 && dot.shape().dimensions(batch + 1) > 32)) {
+    return false;
+  }
+  return absl::c_any_of(dot.parent()->caller_instructions(HloOpcode::kWhile),
+                        [&](const HloInstruction* loop) {
+                          return loop->while_body() == dot.parent();
+                        });
+}
+
 // Route standard Ampere through Hopper dots to precompiled cuBLASLt
 // kernels. Leave quantized inputs available for Triton dequantization.
 bool ShouldPreferCublasLtForDot(
@@ -213,8 +286,11 @@ bool ShouldPreferCublasLtForDot(
   if (!IsStandardCublasLtAlgorithm(dot->precision_config().algorithm())) {
     return false;
   }
-  return !HasQuantizedDequantProducer(dot->operand(0)) &&
-         !HasQuantizedDequantProducer(dot->operand(1));
+  return !IsSmallLoopGemmWithConvert(*dot) &&
+         !HasQuantizedDequantProducer(dot->operand(0)) &&
+         !HasQuantizedDequantProducer(dot->operand(1)) &&
+         !HasLargeWideningFloatConvertProducer(dot->operand(0)) &&
+         !HasLargeWideningFloatConvertProducer(dot->operand(1));
 }
 
 // Difference of input and output data volumes of an instruction.
@@ -320,6 +396,12 @@ bool IsInputWorthFusing(const HloInstruction& hlo) {
   if (hlo.user_count() > 1) {
     return false;
   }
+  // A narrowing cast can read the already materialized, shared input. Only
+  // the cast moves into this GEMM, not its multi-user producer.
+  if (hlo.opcode() == HloOpcode::kConvert && hlo.user_count() == 1 &&
+      FastAutotuneEnabled() && IsSmallLoopGemmWithConvert(*hlo.users()[0])) {
+    return true;
+  }
   if (hlo.opcode() == HloOpcode::kSlice &&
       hlo_query::AllOperandsAreParametersOrConstants(hlo)) {
     return true;
@@ -369,7 +451,9 @@ bool IsOutputWorthFusing(const HloInstruction& hlo) {
     return false;
   }
 
-  return CanNotBeFusedIntoAUser(hlo) ||
+  return (hlo.opcode() == HloOpcode::kConvert && FastAutotuneEnabled() &&
+          IsSmallLoopGemmWithConvert(*hlo.operand(0))) ||
+         CanNotBeFusedIntoAUser(hlo) ||
          input_minus_output_bytes.value() >= -kIoToleranceBytes;
 }
 
@@ -489,6 +573,17 @@ class FusionSearchSpace {
     epilogue_chain_.insert(dot);
     while (fusion_output->user_count() == 1 &&
            IncludeInSearchSpace(*fusion_output->users()[0], gpu_version)) {
+      // Leave an adjacent dot's matrix add to GemmRewriter. Its cuBLASLt
+      // epilogue can then write the sum directly into a scan tape.
+      const HloInstruction* user = fusion_output->users()[0];
+      if (user->opcode() == HloOpcode::kAdd &&
+          fusion_output->opcode() == HloOpcode::kConvert &&
+          FastAutotuneEnabled() && IsSmallLoopGemmWithConvert(*dot) &&
+          absl::c_any_of(user->operands(), [](const HloInstruction* operand) {
+            return operand->opcode() == HloOpcode::kDot;
+          })) {
+        break;
+      }
       fusion_output = fusion_output->users()[0];
       epilogue_chain_.insert(fusion_output);
     }

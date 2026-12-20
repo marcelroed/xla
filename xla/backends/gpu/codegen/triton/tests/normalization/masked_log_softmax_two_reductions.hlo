@@ -1,0 +1,85 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton %s | FileCheck %s --check-prefix=IO
+
+// The masked log-softmax of the chunked attention of ttt-v0 d512, as
+// SoftmaxRewriterTriton fuses it: the maximum and the sum of each row are two
+// reductions of one row reduction region, the second one depends on the first.
+
+max {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT _ = f32[] maximum(x, y)
+}
+
+add {
+  x = f32[] parameter(0)
+  y = f32[] parameter(1)
+  ROOT _ = f32[] add(x, y)
+}
+
+fusion {
+  logits = f32[4,4,256,7424]{3,2,1,0} parameter(0)
+  mask = pred[4,256,7424]{2,1,0} parameter(1)
+  scale = f32[] constant(0.0883883461)
+  scale_b = f32[4,4,256,7424]{3,2,1,0} broadcast(scale), dimensions={}
+  scaled = f32[4,4,256,7424]{3,2,1,0} multiply(logits, scale_b)
+  mask_b = pred[4,4,256,7424]{3,2,1,0} broadcast(mask), dimensions={0,2,3}
+  masked_value = f32[] constant(-1e+30)
+  masked_value_b = f32[4,4,256,7424]{3,2,1,0} broadcast(masked_value), dimensions={}
+  z = f32[4,4,256,7424]{3,2,1,0} select(mask_b, scaled, masked_value_b)
+  neg_inf = f32[] constant(-inf)
+  row_max = f32[4,4,256]{2,1,0} reduce(z, neg_inf), dimensions={3}, to_apply=max
+  is_finite = pred[4,4,256]{2,1,0} is-finite(row_max)
+  zero = f32[] constant(0)
+  zero_b = f32[4,4,256]{2,1,0} broadcast(zero), dimensions={}
+  safe_max = f32[4,4,256]{2,1,0} select(is_finite, row_max, zero_b)
+  safe_max_b = f32[4,4,256,7424]{3,2,1,0} broadcast(safe_max), dimensions={0,1,2}
+  shifted = f32[4,4,256,7424]{3,2,1,0} subtract(z, safe_max_b)
+  exp_shifted = f32[4,4,256,7424]{3,2,1,0} exponential(shifted)
+  row_sum = f32[4,4,256]{2,1,0} reduce(exp_shifted, zero), dimensions={3}, to_apply=add
+  abs_sum = f32[4,4,256]{2,1,0} abs(row_sum)
+  log_sum = f32[4,4,256]{2,1,0} log(abs_sum)
+  lse = f32[4,4,256]{2,1,0} add(log_sum, safe_max)
+  lse_b = f32[4,4,256,7424]{3,2,1,0} broadcast(lse), dimensions={0,1,2}
+  log_p = f32[4,4,256,7424]{3,2,1,0} subtract(z, lse_b)
+  p = f32[4,4,256,7424]{3,2,1,0} exponential(log_p)
+  ROOT out = bf16[4,4,256,7424]{3,2,1,0} convert(p)
+}
+
+// The logits and the mask are read once, as one row padded to a power of two.
+// The sum is reduced from the row shifted by its maximum.
+// CHECK:       xtile.entry_func @triton_fn
+// CHECK:       xtile.extract %arg1{{.*}} [1, 1, 8192]
+// CHECK:       xtile.extract %arg0{{.*}} [1, 1, 1, 8192]
+// CHECK:       arith.select
+// CHECK:       "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK:       arith.maximumf
+// CHECK:       math.isfinite
+// CHECK:       arith.select
+// CHECK:       tt.broadcast
+// CHECK:       __nv_expf
+// CHECK:       "tt.reduce"({{.*}}) <{axis = 3 : i32}>
+// CHECK:       __nv_logf
+// CHECK:       tt.broadcast
+// CHECK:       __nv_expf
+// CHECK:       xtile.insert {{.*}} [1, 1, 1, 8192] [1, 1, 1, 1]
+
+// IO-COUNT-2:  xtile.extract
+// IO-NOT:      xtile.extract
+// IO:          xtile.insert
+// IO-NOT:      xtile.insert
+
+ENTRY main {
+  logits = f32[4,4,256,7424]{3,2,1,0} parameter(0)
+  mask = pred[4,256,7424]{2,1,0} parameter(1)
+  ROOT _ = bf16[4,4,256,7424]{3,2,1,0} fusion(logits, mask),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1","1","7424"]}],
+        "num_warps":"8",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}

@@ -352,7 +352,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_recognize_reduction_optimization_level(0);
 
   opts.set_xla_gpu_enable_dynamic_slice_fusion(true);
-  opts.set_xla_gpu_enable_dus_accumulator_zero_init_elimination(false);
+  // Leave the optional DUS initializer flag unset to follow fast autotune.
   opts.set_xla_gpu_experimental_dynamic_slice_fusion_verify_offsets(false);
   opts.set_xla_gpu_experimental_enable_dynamic_slice_table_offsets(false);
   opts.set_xla_gpu_experimental_enable_dynamic_slice_extended_offsets(false);
@@ -2461,7 +2461,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_enable_dus_accumulator_zero_init_elimination),
         debug_options->xla_gpu_enable_dus_accumulator_zero_init_elimination(),
         "Replaces broadcast(0) scan-accumulator init with AllocateBuffer when "
-        "the body's DUS covers every slot."));
+        "the body's DUS covers every slot. Defaults to the fast autotune "
+        "setting."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_dynamic_slice_fusion_verify_offsets",
         bool_setter_for(

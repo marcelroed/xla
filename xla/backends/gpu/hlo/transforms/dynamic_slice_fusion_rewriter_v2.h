@@ -79,6 +79,8 @@ class DynamicSliceFusionRewriterV2 : public HloModulePass {
     CaptureSlice capture_slice = [](auto...) { return true; };
     CaptureUpdateSlice capture_update_slice = [](auto...) { return true; };
     OptLevel opt_level = OptLevel::kO1;
+    // Enable scan-tape forwarding before cuBLASLt and priority fusion.
+    bool forward_tape_reads = false;
   };
 
   DynamicSliceFusionRewriterV2(stream_executor::PlatformId platform_id,

@@ -5,6 +5,7 @@ load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tests:build_defs.bzl", "AMD_GPU_ANY_BACKEND", "xla_test")
 load("//xla/tsl:tsl.bzl", "if_google")
 load("//xla/tsl:tsl.default.bzl", "get_compatible_with_portable")
+load("//xla/tsl/platform:build_config_root.bzl", "if_static")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -1093,4 +1094,28 @@ xla_cc_test(
         "//xla/tsl/platform:statusor",
         "@com_google_googletest//:gtest_main",
     ],
+)
+
+cc_library(
+    name = "while_recurrence_emitter",
+    srcs = ["while_recurrence_emitter.cc"],
+    hdrs = ["while_recurrence_emitter.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:status_macros",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/service/llvm_ir:llvm_util",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:ir_headers",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:MathDialect",
+        "@llvm-project//mlir:SCFDialect",
+        "@triton//:TritonDialects",
+        "@tsl//tsl/platform:tensor_float_32_hdr_lib",
+    ] + if_static(["@tsl//tsl/platform:tensor_float_32_utils"]),
 )

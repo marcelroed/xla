@@ -127,8 +127,10 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/cublas_pad_for_gemms.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_add_reassociator.h"
 #include "xla/backends/gpu/hlo/transforms/dot_bf16_demotion.h"
 #include "xla/backends/gpu/hlo/transforms/dot_operand_converter.h"
+#include "xla/backends/gpu/hlo/transforms/dot_output_transpose_folding.h"
 #include "xla/backends/gpu/hlo/transforms/dot_strength_reduction.h"
 #include "xla/backends/gpu/hlo/transforms/double_buffer_loop_unrolling.h"
 #include "xla/backends/gpu/hlo/transforms/dus_accumulator_zero_init_elimination.h"
@@ -146,6 +148,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/gemm_fusion_swap_operands.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/horizontal_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_broadcast_folding_rewriter.h"
+#include "xla/backends/gpu/hlo/transforms/gemm_chain_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/gpu_copy_async_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/gpu_cost_model_stats_collection.h"
@@ -184,6 +187,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/topk_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/triton_fusion_numerics_verifier.h"
+#include "xla/backends/gpu/hlo/transforms/while_recurrence_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
@@ -1352,7 +1356,20 @@ absl::Status RunOptimizationPasses(
   // Expand shuffles after DynamicPadder and initial simplification so
   // algebraic simplification and constant folding see the original kShuffle.
   pipeline.AddPass<ShuffleExpander>();
-  if (!ReadFastAutotuneEnabled()) {
+  const int64_t dot_merger_threshold_bytes =
+      int64_t{debug_options.xla_gpu_dot_merger_threshold_mb()} << 20;
+  const bool disable_preprocess = EnvVarIsOne("XLA_DISABLE_PREPROCESS");
+  // Match individual matrix products before merging sibling dots. The
+  // emitter uses one stage and bounds tiles for Ampere-class shared memory.
+  if (ReadFastAutotuneEnabled() && !disable_preprocess &&
+      !EnvVarIsOne("XLA_DISABLE_WHILE_RECURRENCE_FUSION") &&
+      gpu_version.IsCuda() && IsTritonGemmEnabled(debug_options, gpu_version) &&
+      gpu_target_config.device_description.shared_memory_per_block() >=
+          48 * 1024) {
+    pipeline.AddPass<WhileRecurrenceFusion>();
+  }
+  if (dot_merger_threshold_bytes > 0 &&
+      (!ReadFastAutotuneEnabled() || !disable_preprocess)) {
     // Do not merge dots when they are assigned different stream ids.
     std::function<int64_t(const HloInstruction* dot)> queue_id =
         [&](const HloInstruction* dot) -> int64_t {
@@ -1361,11 +1378,12 @@ absl::Status RunOptimizationPasses(
       CHECK_OK(config);
       return config->operation_queue_id();
     };
-    pipeline.AddPass<DotMerger>(
-        /*max_size_to_merge=*/int64_t{debug_options
-                                          .xla_gpu_dot_merger_threshold_mb()}
-            << 20,
-        queue_id);
+    DotMerger::Options dot_merger_opts;
+    dot_merger_opts.max_size_to_merge = dot_merger_threshold_bytes;
+    dot_merger_opts.require_profitable_concat =
+        ReadFastAutotuneEnabled() && !disable_preprocess;
+    dot_merger_opts.hoist_invariant_concat_from_while = !disable_preprocess;
+    pipeline.AddPass<DotMerger>(dot_merger_opts, queue_id);
   }
   // TODO(crem): Change the condition to !IsTritonGemmEnabled(debug_options,
   // gpu_version) once Triton emitter supports multiple non-contracting
@@ -1389,6 +1407,13 @@ absl::Status RunOptimizationPasses(
     pipeline.AddPass<GpuAlgebraicSimplifier>(layout_insensitive_algsimp_opts,
                                              gpu_version);
   }();
+
+  // ConvertMover pushes `convert<f32>(bf16)` past transposes/slices/reshapes,
+  // exposing free BF16 operands on F32 dots that were blocked earlier.
+  if (!disable_preprocess) {
+    pipeline.AddPass<DotBf16Demotion>(gpu_version);
+    pipeline.AddPass<HloDCE>();
+  }
 
   pipeline.AddPass<HloComputationDeduplicator>(
       /*mark_fusion_duplications=*/false,
@@ -2092,6 +2117,7 @@ absl::Status RunDynamicSliceFusionPasses(HloModule* hlo_module,
 
   if (opts.xla_gpu_enable_dynamic_slice_fusion()) {
     DynamicSliceFusionRewriterV2::Options opts;
+    opts.forward_tape_reads = ReadFastAutotuneEnabled();
     opts.predicate = [platform_id](const HloInstruction* instr) {
       return IsNonFusedCublasLtMatmul(*instr) ||
              IsFfiCustomCall(instr, platform_id);
@@ -2250,6 +2276,26 @@ absl::Status GpuCompiler::OptimizeHloModule(
     pipeline.AddPass<ReshapeDecomposer>();
     pipeline.AddPass<HloPassFix<MoveCopyToUsers>>();
     pipeline.AddPass<CopyToTransposeRewriter>();
+    ABSL_RETURN_IF_ERROR(
+        pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+            .status());
+  }
+
+  // Collapse identical computations cloned by FlattenCallGraph in
+  // RunLayoutAssignmentPasses immediately after layout normalization so
+  // GemmFusion, GemmRewriter, SoftmaxRewriterTriton, and post-layout passes
+  // run once per unique while body instead of once per clone. Skip when host
+  // memory space ops are present because HostOffloader expects a flattened
+  // call graph.
+  if (ReadFastAutotuneEnabled() && !EnvVarIsOne("XLA_DISABLE_PREPROCESS") &&
+      !HasHostMemorySpaceOps(*hlo_module) &&
+      hlo_module->computation_count() > 2 &&
+      HasSameSizeNonFusionComputations(*hlo_module)) {
+    HloPassPipeline pipeline("post-layout-dedup", compilation_stats);
+    pipeline.AddPass<HloComputationDeduplicator>(
+        /*mark_fusion_duplications=*/false,
+        /*deduplicate_large_computations=*/true);
+    pipeline.AddPass<HloDCE>();
     ABSL_RETURN_IF_ERROR(
         pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
             .status());
@@ -2532,10 +2578,19 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
     bias_mode = GemmRewriterOptions::BiasMode::kNoBias;
   }
 
+  const bool enable_dot_add_reassociator =
+      bias_mode == GemmRewriterOptions::BiasMode::kBias &&
+      !EnvVarIsOne("XLA_DISABLE_PREPROCESS") &&
+      !EnvVarIsOne("XLA_DISABLE_DOT_ADD_REASSOCIATOR");
+
   // Decompose FP8xN dot algorithms into F8E4M3FN dots before the FP8
   // GemmRewriter lowers them to cuBLASLt (see b/576656261 for Triton lowering
   // and b/576655907 for cuDNN fusion).
   pipeline.AddPass<DotAlgorithmRewriter>(gpu_version, /*fp8xn_only=*/true);
+
+  if (enable_dot_add_reassociator) {
+    pipeline.AddPass<DotAddReassociator>();
+  }
 
   GemmRewriterOptions fp8_options{GemmRewriterOptions::DType::kFp8Only,
                                   bias_mode};
@@ -2553,6 +2608,10 @@ void AddGemmRewriterPasses(HloPassPipeline& pipeline,
     // Padding a gemm operand that's a constant results in pad(constant). Run
     // constant-folding to simplify this into a new constant.
     pipeline.AddPass<HloConstantFolding>();
+  }
+
+  if (enable_dot_add_reassociator) {
+    pipeline.AddPass<DotAddReassociator>();
   }
 
   pipeline.AddPass<GemmRewriter>(
@@ -2648,6 +2707,12 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     pipeline.AddPass<GpuTransposeFolding>(gpu_version,
                                           /*fold_into_convolutions=*/false);
 
+    // Fold transposes of dot results that are still separated from their dot
+    // by an elementwise instruction (e.g. the convert of a mixed precision
+    // matmul) into the dot, so that no consumer has to read a GEMM result
+    // against its layout.
+    pipeline.AddPass<DotOutputTransposeFolding>();
+
     pipeline.AddPass<ReshapeDecomposer>();
     pipeline.AddPass<ReduceDecomposer>([&](const HloInstruction* r) {
       return IsReductionFromOrToContiguousDimensions(
@@ -2667,6 +2732,13 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<DotDimensionNormalizer>(
           /*normalize_noncontracting_dimensions=*/false);
       pipeline.AddPass<SplitkRewriter>(gpu_target_config.device_description);
+      // Fuse the GEMMs that are connected through a large intermediate result,
+      // e.g. the scores of an attention layer, so that it is never written to
+      // memory. Runs on the dots that are left for the GEMM rewriters below.
+      if (!EnvVarIsOne("XLA_DISABLE_GPU_GEMM_CHAIN_FUSION")) {
+        pipeline.AddPass<GemmChainFusion>(gpu_target_config.device_description,
+                                          mlir_context);
+      }
       pipeline.AddPass<GemmFusion>(gpu_target_config.device_description);
       pipeline.AddPass<GemmFusionSwapOperands>();
     }
@@ -3182,7 +3254,8 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
       ABSL_RETURN_IF_ERROR(scan_tape_remat.Run(module.get()).status());
     }
     if (EnvVarIsOne("XLA_ENABLE_OUTLINE_UNROLLED") && GpuMultiModuleEnabled() &&
-        !HasSplittableLateCall(*module)) {
+        (!HasSplittableLateCall(*module) ||
+         module->entry_computation()->instruction_count() >= 4000)) {
       UnrolledSubgraphOutliner outliner;
       ABSL_RETURN_IF_ERROR(outliner.Run(module.get()).status());
     }
@@ -4413,15 +4486,19 @@ HloRematerialization::Options CreateRematOpts(
   HloRematerialization::RematerializationModeConfig
       rematerialization_mode_config(/*recompute=*/true, /*compress=*/true,
                                     /*host_offload=*/enable_offloading);
+  const bool enable_compute_cost_remat =
+      !EnvVarIsOne("XLA_DISABLE_PREPROCESS");
   HloRematerialization::Options options(
       hlo_cost_analysis, rematerialization_mode_config,
       // Assume 75% of the total device memory is available for XLA.
       /*memory_limit_bytes=*/scheduler_mem_limit,
-      /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
+      /*block_size_limit=*/enable_compute_cost_remat ? 4 : 1,
+      /*block_rematerialization_factor=*/1,
       /*min_remat_size=*/0, /*compact_shape_function=*/nullptr,
       /*host_memory_offload_config=*/offloading_config);
   // Runs after copy insertion, so values may share storage.
   options.alias_info = alias_info;
+  options.use_compute_cost_for_recompute = enable_compute_cost_remat;
   return options;
 }
 

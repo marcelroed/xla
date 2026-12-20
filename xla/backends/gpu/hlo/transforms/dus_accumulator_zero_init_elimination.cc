@@ -19,19 +19,18 @@ limitations under the License.
 #include <optional>
 #include <vector>
 
-#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/while_loop_analysis.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
-#include "xla/service/constant_value.h"
-#include "xla/service/value_range.h"
+#include "xla/literal_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla.pb.h"
@@ -85,224 +84,151 @@ struct CandidateLoop {
   int64_t induction_var_idx;
 };
 
-absl::StatusOr<bool> AllUsersKillBuffer(const HloInstruction* buffer,
-                                        const CandidateLoop& cfg);
-absl::StatusOr<bool> UserKillsBuffer(const HloInstruction* user,
-                                     const HloInstruction* operand,
-                                     const CandidateLoop& cfg);
-
-// Read from the trip-count annotation: upstream rewrites defeat structural
-// IV detection.
-// TODO: the annotation can outlive the IR shape it was derived from —
-// upstream IV-rewriting passes should refresh or drop it.
-Range LoopIterationRange(const CandidateLoop& cfg) {
-  return Range{ConstantValue::GetSigned(0, /*bitwidth=*/64),
-               ConstantValue::GetSigned(cfg.trip_count - 1, /*bitwidth=*/64),
-               ConstantValue::GetSigned(1, /*bitwidth=*/64),
-               /*is_linear=*/true};
-}
-
-// RecursivelyIdentifyRange handles the recursion into fused parameters, so
-// this works inside or outside fusions. Caller is responsible for checking
-// IsBounded()/IsStepKnown() before using the returned range.
-Range ResolveIndexRangeAsFunctionOfIv(const HloInstruction* idx,
-                                      const CandidateLoop& cfg) {
-  Range loop_range = LoopIterationRange(cfg);
-  absl::flat_hash_map<const HloInstruction*, Range> predefined;
-  HloInstruction* body_param =
-      cfg.while_instr->while_body()->parameter_instruction(0);
-  for (HloInstruction* u : body_param->users()) {
-    if (u->opcode() == HloOpcode::kGetTupleElement &&
-        u->tuple_index() == cfg.induction_var_idx) {
-      predefined[u] = loop_range;
+// A range covering both endpoints is insufficient: intermediate iterations
+// can repeat or skip slots, e.g. select(i == 0, 0, n - 1). Prove a bijection
+// between the iterations and tiles for forward, reverse and tiled scans.
+bool CoversTape(const HloInstruction* dus, const HloInstruction* fusion,
+                const CandidateLoop& cfg) {
+  auto unwrap = [&](const HloInstruction* v) {
+    if (fusion != nullptr && v->opcode() == HloOpcode::kParameter &&
+        v->parent() == fusion->fused_instructions_computation()) {
+      return fusion->operand(v->parameter_number());
     }
-  }
-  return RecursivelyIdentifyRange(idx, predefined, nullptr);
-}
-
-// Generalizes AdvancedMatchShapeCoveringDynamicIndexInstruction to indices
-// that are arithmetic expressions over fused parameters (e.g. descending DUS).
-bool IsKillingDus(const HloInstruction* dus, const HloInstruction* operand,
-                  const CandidateLoop& cfg) {
-  if (dus->opcode() != HloOpcode::kDynamicUpdateSlice ||
-      dus->operand(0) != operand) {
+    return v;
+  };
+  auto is_iv = [&](const HloInstruction* v) {
+    v = unwrap(v);
+    return v->opcode() == HloOpcode::kGetTupleElement &&
+           v->operand(0) ==
+               cfg.while_instr->while_body()->parameter_instruction(0) &&
+           v->tuple_index() == cfg.induction_var_idx;
+  };
+  auto constant = [&](const HloInstruction* v, int64_t expected) {
+    v = unwrap(v);
+    return v->opcode() == HloOpcode::kConstant &&
+           LiteralUtil::LiteralAsScalarInt64(v->literal()) == expected;
+  };
+  const Shape& input = dus->shape();
+  const Shape& update = dus->operand(1)->shape();
+  if (input.is_dynamic() || update.is_dynamic()) {
     return false;
   }
-
-  const Shape& slice_shape = dus->operand(1)->shape();
-  const Shape& input_shape = dus->operand(0)->shape();
-  if (slice_shape.dimensions().size() != input_shape.dimensions().size()) {
-    return false;
-  }
-
-  // Find the single dynamic dim; static dims must have start=0 and full size.
-  std::optional<int64_t> dyn_dim_opt;
-  Range dyn_dim_range;
-  const int64_t num_dims = input_shape.dimensions().size();
-  for (int64_t d = 0; d < num_dims; ++d) {
-    const HloInstruction* idx = dus->operand(2 + d);
-    Range r = ResolveIndexRangeAsFunctionOfIv(idx, cfg);
-    if (!r.IsBounded() || !r.IsStepKnown() || r.step()->GetSignedValue() == 0) {
-      return false;
-    }
-    if (r.IsSingleValue() && r.min().GetSignedValue() == 0) {
-      if (slice_shape.dimensions(d) != input_shape.dimensions(d)) {
-        return false;
-      }
+  bool found = false;
+  for (int64_t d = 0; d < input.dimensions().size(); ++d) {
+    int64_t extent = input.dimensions(d);
+    int64_t tile = update.dimensions(d);
+    // Full dimensions have clamped offset zero regardless of the index.
+    if (tile == extent) {
       continue;
     }
-    // Reject if we already saw a dynamic dim.
-    if (dyn_dim_opt.has_value()) {
+    if (found || tile <= 0 || extent % tile != 0 ||
+        extent / tile != cfg.trip_count) {
       return false;
     }
-    dyn_dim_opt = d;
-    dyn_dim_range = r;
-  }
-  if (!dyn_dim_opt.has_value()) {
-    return false;
-  }
-  int64_t dyn_dim = *dyn_dim_opt;
-
-  const int64_t dim_size = input_shape.dimensions(dyn_dim);
-  const int64_t slice_size = slice_shape.dimensions(dyn_dim);
-  if (slice_size <= 0 || slice_size > dim_size) {
-    return false;
-  }
-  // Left edge, right edge, and no interior gaps.
-  return dyn_dim_range.min().GetSignedValue() <= 0 &&
-         dyn_dim_range.max()->GetSignedValue() >= dim_size - slice_size &&
-         slice_size >= dyn_dim_range.step()->GetSignedValue();
-}
-
-// TODO: scatter killing-write support; needs reasoning over scatter index
-// expressions and update_window_dims.
-
-absl::StatusOr<bool> FusionParamIsKilled(const HloInstruction* fusion,
-                                         int64_t param_idx,
-                                         const CandidateLoop& cfg) {
-  HloComputation* fc = fusion->fused_instructions_computation();
-  HloInstruction* fused_param = fc->parameter_instruction(param_idx);
-  bool ok = false;
-  ABSL_ASSIGN_OR_RETURN(ok, AllUsersKillBuffer(fused_param, cfg));
-  return ok;
-}
-
-absl::StatusOr<bool> AllUsersKillBuffer(const HloInstruction* buffer,
-                                        const CandidateLoop& cfg) {
-  if (buffer->user_count() == 0) {
-    return true;  // trivially dead
-  }
-  for (const HloInstruction* user : buffer->users()) {
-    ABSL_ASSIGN_OR_RETURN(bool ok, UserKillsBuffer(user, buffer, cfg));
-    if (!ok) {
+    found = true;
+    const HloInstruction* index = unwrap(dus->operand(2 + d));
+    PrimitiveType type = index->shape().element_type();
+    if (type != S64 && (type != S32 || extent > INT32_MAX)) {
+      return false;
+    }
+    if (tile != 1) {
+      if (index->opcode() != HloOpcode::kMultiply ||
+          !constant(index->operand(1), tile)) {
+        return false;
+      }
+      index = unwrap(index->operand(0));
+    }
+    if (!is_iv(index) && !(index->opcode() == HloOpcode::kSubtract &&
+                           constant(index->operand(0), cfg.trip_count - 1) &&
+                           is_iv(index->operand(1)))) {
       return false;
     }
   }
-  return true;
+  return found;
 }
 
-absl::StatusOr<bool> UserKillsBuffer(const HloInstruction* user,
-                                     const HloInstruction* operand,
-                                     const CandidateLoop& cfg) {
-  bool result = false;
-  switch (user->opcode()) {
-    case HloOpcode::kDynamicUpdateSlice:
-      result = IsKillingDus(user, operand, cfg);
-      break;
-
-    case HloOpcode::kBitcast:
-      // Bitcast is layout-only, so recurse to its users. kCopy intentionally
-      // falls to default: it observes the init bytes we are eliding.
-      result = AllUsersKillBuffer(user, cfg).value_or(false);
-      break;
-
-    case HloOpcode::kFusion: {
-      int64_t op_idx = user->operand_index(operand);
-      if (op_idx < 0) {
-        result = false;
-        break;
-      }
-      result = FusionParamIsKilled(user, op_idx, cfg).value_or(false);
-      break;
-    }
-
-    case HloOpcode::kConditional: {
-      // Scope: operand passed straight to a branch (not inside a tuple);
-      // each receiving branch's parameter_0 must be killed.
-      bool every_branch_kills = true;
-      bool flows_into_some_branch = false;
-      for (int b = 0; b < user->branch_count(); ++b) {
-        const HloInstruction* branch_input = user->operand(b + 1);
-        if (branch_input != operand) {
-          continue;
-        }
-        flows_into_some_branch = true;
-        HloComputation* branch = user->branch_computation(b);
-        HloInstruction* branch_param = branch->parameter_instruction(0);
-        ABSL_ASSIGN_OR_RETURN(bool branch_ok,
-                              AllUsersKillBuffer(branch_param, cfg));
-        if (!branch_ok) {
-          every_branch_kills = false;
-          break;
-        }
-      }
-      result = flows_into_some_branch && every_branch_kills;
-      break;
-    }
-
-    case HloOpcode::kTuple:
-    case HloOpcode::kGetTupleElement:
-      // Conservatively bail on tuple/GTE rather than tracing aliasing.
-      result = false;
-      break;
-
-    default:
-      result = false;  // anything else reads the buffer, so it's not killed
-      break;
+// Follow a single dataflow path. An extra use of the old tape *or* of a
+// partially updated tape can expose an unwritten element.
+const HloInstruction* SkipBitcasts(const HloInstruction* value) {
+  while (value->opcode() == HloOpcode::kBitcast && value->user_count() == 1) {
+    value = value->operand(0);
   }
-  return result;
+  return value;
 }
 
-// Two checks: (1) body_param[slot] is overwritten before any read, and
-// (2) body_root[slot] carries the writer's output, not a passthrough.
-absl::StatusOr<bool> SlotIsDeadInput(int64_t slot, const CandidateLoop& cfg) {
-  HloComputation* body = cfg.while_instr->while_body();
-  HloInstruction* body_param = body->parameter_instruction(0);
-  HloInstruction* body_root = body->root_instruction();
-  if (body_root->opcode() != HloOpcode::kTuple) {
+bool SlotIsDeadInput(int64_t slot, const CandidateLoop& cfg) {
+  const HloComputation* body = cfg.while_instr->while_body();
+  const HloInstruction* root = body->root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
     return false;
   }
-
-  HloInstruction* slot_gte = nullptr;
-  for (HloInstruction* u : body_param->users()) {
-    if (u->opcode() == HloOpcode::kGetTupleElement &&
+  for (const HloInstruction* u :
+       cfg.while_instr->while_condition()->parameter_instruction(0)->users()) {
+    if (u->opcode() != HloOpcode::kGetTupleElement ||
         u->tuple_index() == slot) {
-      if (slot_gte != nullptr) {
-        return false;  // multiple GTEs at slot
-      }
-      slot_gte = u;
+      return false;
     }
   }
-  if (slot_gte == nullptr) {
-    return true;  // never read; trivially dead
+  const HloInstruction* old = nullptr;
+  for (const HloInstruction* u : body->parameter_instruction(0)->users()) {
+    if (u->opcode() != HloOpcode::kGetTupleElement) {
+      return false;
+    }
+    if (u->tuple_index() == slot) {
+      if (old != nullptr || u->user_count() != 1) {
+        return false;
+      }
+      old = u;
+    }
   }
-
-  ABSL_ASSIGN_OR_RETURN(bool all_kill, AllUsersKillBuffer(slot_gte, cfg));
-  if (!all_kill) {
+  const HloInstruction* result = root->operand(slot);
+  if (!old || result->user_count() != 1 ||
+      root->OperandIndices(result).size() != 1) {
     return false;
   }
 
-  // If the body passes slot through unchanged (root traces to slot_gte via
-  // bitcast/copy), post-loop uses would see garbage if we elided the init.
-  const HloInstruction* root_v = body_root->operand(slot);
-  while (root_v->opcode() == HloOpcode::kBitcast ||
-         root_v->opcode() == HloOpcode::kCopy) {
-    root_v = root_v->operand(0);
+  const HloInstruction* dus = SkipBitcasts(result);
+  const HloInstruction* fusion = nullptr;
+  if (dus->opcode() == HloOpcode::kFusion) {
+    if (dus->user_count() != 1) {
+      return false;
+    }
+    fusion = dus;
+    dus = SkipBitcasts(fusion->fused_expression_root());
+  } else if (dus->opcode() == HloOpcode::kGetTupleElement &&
+             dus->operand(0)->opcode() == HloOpcode::kFusion) {
+    fusion = dus->operand(0);
+    const HloInstruction* outputs = fusion->fused_expression_root();
+    if (outputs->opcode() != HloOpcode::kTuple || dus->user_count() != 1 ||
+        fusion->user_count() != 1) {
+      return false;
+    }
+    const HloInstruction* output = outputs->operand(dus->tuple_index());
+    if (output->user_count() != 1 ||
+        outputs->OperandIndices(output).size() != 1) {
+      return false;
+    }
+    dus = SkipBitcasts(output);
   }
-  if (root_v == slot_gte) {
-    return false;  // unmodified passthrough
+  if (dus->opcode() != HloOpcode::kDynamicUpdateSlice ||
+      dus->user_count() > 1 ||
+      dus->OperandIndices(dus->operand(0)).size() != 1) {
+    return false;
   }
-  return true;
+
+  const HloInstruction* source = SkipBitcasts(dus->operand(0));
+  if (fusion != nullptr) {
+    if (source->opcode() != HloOpcode::kParameter ||
+        source->user_count() != 1) {
+      return false;
+    }
+    const HloInstruction* arg = fusion->operand(source->parameter_number());
+    if (fusion->OperandIndices(arg).size() != 1) {
+      return false;
+    }
+    source = SkipBitcasts(arg);
+  }
+  return source == old && CoversTape(dus, fusion, cfg);
 }
 
 // Filters a single while op against the pass's loop-shape preconditions and
@@ -324,7 +250,8 @@ std::optional<CandidateLoop> ClassifyCandidateWhile(HloInstruction* while_op) {
       loop_cfg->known_init_step().step() != 1) {
     return std::nullopt;
   }
-  if (while_op->operand(0)->opcode() != HloOpcode::kTuple) {
+  if (while_op->operand(0)->opcode() != HloOpcode::kTuple ||
+      while_op->operand(0)->user_count() != 1) {
     return std::nullopt;
   }
   int64_t iv_tuple_idx;
@@ -347,9 +274,12 @@ std::optional<CandidateLoop> ClassifyCandidateWhile(HloInstruction* while_op) {
 absl::StatusOr<bool> DusAccumulatorZeroInitElimination::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  if (!module->config()
-           .debug_options()
-           .xla_gpu_enable_dus_accumulator_zero_init_elimination()) {
+  const DebugOptions& opts = module->config().debug_options();
+  const bool enabled =
+      opts.has_xla_gpu_enable_dus_accumulator_zero_init_elimination()
+          ? opts.xla_gpu_enable_dus_accumulator_zero_init_elimination()
+          : ReadFastAutotuneEnabled();
+  if (!enabled) {
     return false;
   }
 
@@ -380,24 +310,27 @@ absl::StatusOr<bool> DusAccumulatorZeroInitElimination::RunImpl(
       if (!IsInitReplaceable(init)) {
         continue;
       }
-      // Init must feed only this while and not carry its own sharding.
-      if (init->has_sharding() || init->user_count() != 1) {
+      // Only the private init tuple is modified. The same broadcast may
+      // also initialize other tapes or feed non-loop users.
+      if (init->has_sharding() || init->HasControlDependencies()) {
         continue;
       }
       const Shape& alloc_shape = init->shape();
-      if (alloc_shape.dimensions().empty() ||
+      if (!alloc_shape.IsArray() || alloc_shape.is_dynamic() ||
+          ShapeUtil::IsZeroElementArray(alloc_shape) ||
+          alloc_shape.dimensions().empty() ||
           alloc_shape.dimensions(0) != cfg.trip_count) {
         continue;
       }
 
-      ABSL_ASSIGN_OR_RETURN(bool dead, SlotIsDeadInput(slot, cfg));
-      if (!dead) {
+      if (!SlotIsDeadInput(slot, cfg)) {
         continue;
       }
 
       HloInstruction* alloc =
           while_op->parent()->AddInstruction(HloInstruction::CreateCustomCall(
               alloc_shape, /*operands=*/{}, "AllocateBuffer"));
+      alloc->set_original_value(init->original_value());
       alloc->set_metadata(init->metadata());
       alloc->set_frontend_attributes(init->frontend_attributes());
       alloc->set_statistics_viz(init->statistics_viz());

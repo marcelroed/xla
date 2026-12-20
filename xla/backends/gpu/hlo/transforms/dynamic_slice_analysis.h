@@ -43,7 +43,8 @@ struct DynamicSliceDescriptor {
   // growing with arbitrarily large trip counts.
   static constexpr int64_t kMaxTableOffsets = 1024;
 
-  // The while loop whose induction variable drives the slice offset.
+  // The while loop whose induction variable drives the slice offset. For a
+  // shared body, this is a representative of equivalent while callers.
   // Nullopt when the offset is loop-invariant (all-constant offsets, or offsets
   // that evaluate to the same value on every iteration).
   std::optional<const HloInstruction*> while_loop;

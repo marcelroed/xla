@@ -1971,6 +1971,100 @@ std::optional<int64_t> MemoryUsageTracker::GetCostOfHostOffload(
   return memory_limit_bytes / bytes_used_by_buffers;
 }
 
+int64_t OpcodeRecomputeCostWeight(HloOpcode opcode) {
+  switch (opcode) {
+    case HloOpcode::kBitcast:
+    case HloOpcode::kReshape:
+    case HloOpcode::kCopy:
+    case HloOpcode::kSlice:
+    case HloOpcode::kDynamicSlice:
+    case HloOpcode::kPad:
+    case HloOpcode::kBroadcast:
+    case HloOpcode::kTranspose:
+    case HloOpcode::kConvert:
+    case HloOpcode::kBitcastConvert:
+    case HloOpcode::kReverse:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kIota:
+    case HloOpcode::kConstant:
+    case HloOpcode::kGetTupleElement:
+    case HloOpcode::kTuple:
+      return 1;
+    case HloOpcode::kDot:
+    case HloOpcode::kConvolution:
+    case HloOpcode::kFft:
+    case HloOpcode::kCholesky:
+    case HloOpcode::kTriangularSolve:
+    case HloOpcode::kCustomCall:
+      return 256;
+    case HloOpcode::kReduce:
+    case HloOpcode::kReduceWindow:
+    case HloOpcode::kSelectAndScatter:
+    case HloOpcode::kSort:
+    case HloOpcode::kScatter:
+    case HloOpcode::kGather:
+      return 16;
+    case HloOpcode::kExp:
+    case HloOpcode::kExpm1:
+    case HloOpcode::kLog:
+    case HloOpcode::kLog1p:
+    case HloOpcode::kSin:
+    case HloOpcode::kCos:
+    case HloOpcode::kTanh:
+    case HloOpcode::kLogistic:
+    case HloOpcode::kPower:
+    case HloOpcode::kSqrt:
+    case HloOpcode::kRsqrt:
+    case HloOpcode::kCbrt:
+    case HloOpcode::kDivide:
+      return 4;
+    default:
+      return 2;
+  }
+}
+
+int64_t InstructionRecomputeCostWeight(
+    const HloInstruction* instr,
+    absl::flat_hash_map<const HloInstruction*, int64_t>& cache) {
+  if (auto it = cache.find(instr); it != cache.end()) {
+    return it->second;
+  }
+  int64_t weight = 2;
+  if (instr->opcode() == HloOpcode::kFusion) {
+    if (instr->fusion_kind() == HloInstruction::FusionKind::kCustom) {
+      weight = 256;
+    } else {
+      weight = 1;
+      for (const HloInstruction* sub :
+           instr->fused_instructions_computation()->instructions()) {
+        if (sub->opcode() == HloOpcode::kParameter) {
+          continue;
+        }
+        weight = std::max(weight, OpcodeRecomputeCostWeight(sub->opcode()));
+      }
+    }
+  } else {
+    weight = OpcodeRecomputeCostWeight(instr->opcode());
+  }
+  cache[instr] = weight;
+  return weight;
+}
+
+int64_t ComputeWeightedRecomputeCost(int64_t memory_limit_bytes,
+                                     int64_t memory_reduced,
+                                     int64_t compute_weight) {
+  if (memory_reduced <= 0) {
+    return std::numeric_limits<int64_t>::max();
+  }
+  double scaled = (static_cast<double>(compute_weight) *
+                   static_cast<double>(memory_limit_bytes)) /
+                  static_cast<double>(memory_reduced);
+  if (scaled >= static_cast<double>(std::numeric_limits<int64_t>::max() - 1)) {
+    return std::numeric_limits<int64_t>::max() - 1;
+  }
+  return std::max<int64_t>(1, static_cast<int64_t>(scaled));
+}
+
 std::tuple<std::vector<HloRematItem*>, RematStrategy, int>
 MemoryUsageTracker::PickRematerializationCandidates(
     const HloRematInstructionList& instruction_list, int64_t memory_limit_bytes,
@@ -1988,6 +2082,7 @@ MemoryUsageTracker::PickRematerializationCandidates(
   int64_t best_cost = std::numeric_limits<int64_t>::max();
   RematStrategy best_strategy;
   int effort = 0;
+  absl::flat_hash_map<const HloInstruction*, int64_t> recompute_weight_cache;
   VLOG(5) << "Picking candidate block with size in [" << min_block_size << ", "
           << max_block_size << "]";
 
@@ -2069,10 +2164,15 @@ MemoryUsageTracker::PickRematerializationCandidates(
 
     BlockRematState block_state;
     bool valid_initial_block = true;
+    int64_t block_compute_weight = 0;
     for (const HloRematItem* item : block) {
       if (!ExtendRecomputeBlock(item, &block_state)) {
         valid_initial_block = false;
         break;
+      }
+      if (options_.use_compute_cost_for_recompute) {
+        block_compute_weight += InstructionRecomputeCostWeight(
+            item->instruction, recompute_weight_cache);
       }
     }
     if (!valid_initial_block) {
@@ -2083,9 +2183,14 @@ MemoryUsageTracker::PickRematerializationCandidates(
     while (block.size() <= max_block_size) {
       ++effort;
       if (block_state.memory_reduced > 0) {
-        int64_t cost = block_state.zero_cost_move
-                           ? 0
-                           : memory_limit_bytes / block_state.memory_reduced;
+        int64_t cost = 0;
+        if (!block_state.zero_cost_move) {
+          cost = options_.use_compute_cost_for_recompute
+                     ? ComputeWeightedRecomputeCost(memory_limit_bytes,
+                                                    block_state.memory_reduced,
+                                                    block_compute_weight)
+                     : memory_limit_bytes / block_state.memory_reduced;
+        }
         if (cost < best_cost) {
           VLOG(1) << "Found new best cost; from " << best_cost << " to " << cost
                   << " with strategy kRecompute on block of size "
@@ -2110,6 +2215,10 @@ MemoryUsageTracker::PickRematerializationCandidates(
           IsPinnedByOverwrite(next_item) ||
           !ExtendRecomputeBlock(next_item, &block_state)) {
         break;
+      }
+      if (options_.use_compute_cost_for_recompute) {
+        block_compute_weight += InstructionRecomputeCostWeight(
+            next_item->instruction, recompute_weight_cache);
       }
       block.push_back(next_item);
     }
@@ -3142,10 +3251,17 @@ RematPeakAggressively(
     int64_t callee_usage, int64_t peak_memory_during_remat,
     int64_t memory_limit_bytes,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Initialize max_block_size to 1 so that only
-  // single instruction rematerialization is considered first.
+  // Initialize max_block_size to 1 so that only single instruction
+  // rematerialization is considered first (or up to 4 when compute-cost
+  // weighting is enabled, so cheap 2-4 op pointwise chains compete directly
+  // against single-op heavy GEMMs).
   bool module_changed_in_this_pass = false;
-  int max_block_size = 1;
+  const int initial_max_block_size =
+      remat->UseComputeCostForRecompute()
+          ? static_cast<int>(std::max<int64_t>(
+                1, std::min<int64_t>(remat->GetBlockSizeLimit(), 4)))
+          : 1;
+  int max_block_size = initial_max_block_size;
   int net_instructions_added = 0;
   int remat_count = 0;
   // Rematerialize until the peak usage is brought down.
@@ -3189,7 +3305,7 @@ RematPeakAggressively(
       // instructions again.
       remat->UpdateMaxRematerializedBlockSize(max_block_size);
       module_changed_in_this_pass = true;
-      max_block_size = 1;
+      max_block_size = initial_max_block_size;
     }
     if (max_block_size > remat->GetBlockSizeLimit()) {
       VLOG(2) << "Block size limit reached. Block size = " << max_block_size;
@@ -3563,10 +3679,15 @@ absl::StatusOr<bool> HloRematerialization::RematerializeComputation(
             << "/" << instruction_list.size() << "]";
     instruction_index++;
 
-    // Initialize both min_block_size and max_block_size to 1 so that only
-    // single instruction rematerialization is considered first.
+    // Initialize min_block_size to 1 and max_block_size to 1 (or up to 4 when
+    // compute-cost weighting is enabled, so cheap 2-4 op pointwise chains
+    // compete directly against single-op heavy GEMM fusions).
+    const int initial_max_block_size =
+        options_.use_compute_cost_for_recompute
+            ? std::max(1, std::min(options_.block_size_limit, 4))
+            : 1;
     int min_block_size = 1;
-    int max_block_size = 1;
+    int max_block_size = initial_max_block_size;
     // Only trigger rematerialization when the memory usage changes.
     if (memory_tracker.AllocatedSize(item) + callee_usage > 0) {
       CheckTimeLimit();
@@ -3615,7 +3736,7 @@ absl::StatusOr<bool> HloRematerialization::RematerializeComputation(
           UpdateMaxRematerializedBlockSize(max_block_size);
           changed = true;
           min_block_size = 1;
-          max_block_size = 1;
+          max_block_size = initial_max_block_size;
         }
         if (max_block_size > options_.block_size_limit ||
             second_phase_effort >

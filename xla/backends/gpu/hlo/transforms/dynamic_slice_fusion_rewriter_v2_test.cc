@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/dynamic_slice_fusion.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
+#include "xla/hlo/evaluator/hlo_evaluator.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -144,6 +145,161 @@ class DynamicSliceFusionRewriterV2Test : public HloHardwareIndependentTestBase {
 //===----------------------------------------------------------------------===//
 // Sliced operand tests
 //===----------------------------------------------------------------------===//
+
+TEST_F(DynamicSliceFusionRewriterV2Test, BatchedMatmulIntoScanTape) {
+  constexpr absl::string_view hlo = R"hlo(
+    body {
+      p = (s32[], f32[16,4,4,16,128], f32[16,4,4,16,128], f32[4,4,128,128], f32[4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      tape = f32[16,4,4,16,128] get-tuple-element(p), index=1
+      inputs = f32[16,4,4,16,128] get-tuple-element(p), index=2
+      w = f32[4,4,128,128] get-tuple-element(p), index=3
+      c = f32[4,4,16,128] get-tuple-element(p), index=4
+      z = s32[] constant(0)
+      one = s32[] constant(1)
+      last = s32[] constant(15)
+      offset = s32[] subtract(last, i)
+      slice = f32[1,4,4,16,128] dynamic-slice(inputs, $INDEX, z, z, z, z), dynamic_slice_sizes={1,4,4,16,128}
+      a = f32[4,4,16,128] bitcast(slice)
+      mm = (f32[4,4,16,128], s8[4194304]) custom-call(a, w, c),
+        custom_call_target="__cublas$lt$matmul", output_to_operand_aliasing={{0}: (2, {})},
+        backend_config={"gemm_backend_config":{"beta":1,"epilogue":"DEFAULT"}}
+      d = f32[4,4,16,128] get-tuple-element(mm), index=0
+      update = f32[1,4,4,16,128] bitcast(d)
+      dus = f32[16,4,4,16,128] dynamic-update-slice(tape, update, $INDEX, z, z, z, z)
+      use = f32[4,4,16,128] negate($USE)
+      next = s32[] add(i, one)
+      ROOT result = (s32[], f32[16,4,4,16,128], f32[16,4,4,16,128], f32[4,4,128,128], f32[4,4,16,128]) tuple(next, dus, inputs, w, use)
+    }
+    cond {
+      p = (s32[], f32[16,4,4,16,128], f32[16,4,4,16,128], f32[4,4,128,128], f32[4,4,16,128]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(16)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+    ENTRY main {
+      init = (s32[], f32[16,4,4,16,128], f32[16,4,4,16,128], f32[4,4,128,128], f32[4,4,16,128]) parameter(0)
+      ROOT loop = (s32[], f32[16,4,4,16,128], f32[16,4,4,16,128], f32[4,4,128,128], f32[4,4,16,128]) while(init), condition=cond, body=body,
+        backend_config={"known_trip_count":{"n":"16"},"known_init_step":{"init":"0","step":"1"},"known_induction_variable":{"tuple_index":"0"}}
+    }
+  )hlo";
+  for (bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(absl::StrReplaceAll(
+                             hlo, {{"$INDEX", reverse ? "offset" : "i"},
+                                   {"$USE", reverse ? "d" : "c"}})));
+    Options options;
+    options.forward_tape_reads = true;
+    options.predicate = [](const HloInstruction* instr) {
+      return instr->IsCustomCall("__cublas$lt$matmul");
+    };
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         MakePipeline(std::move(options)).Run(module.get()));
+    EXPECT_TRUE(changed);
+    ASSERT_OK(module->Verify());
+    const HloComputation* body = module->GetComputationWithName("body");
+    EXPECT_EQ(CountInstructionsWithOpcode(body, HloOpcode::kDynamicUpdateSlice),
+              0);
+    EXPECT_EQ(CountInstructionsWithOpcode(body, HloOpcode::kDynamicSlice),
+              reverse ? 1 : 0);
+    const HloComputation* fused = FindDsfBody(module.get());
+    ASSERT_NE(fused, nullptr);
+    const HloInstruction* hero = DynamicSliceFusion::FindHero(fused);
+    ASSERT_NE(hero, nullptr);
+    EXPECT_TRUE(hero->output_operand_aliasing().empty());
+    ASSERT_OK_AND_ASSIGN(auto params,
+                         DynamicSliceFusion::ResolveParameters(hero));
+    ASSERT_OK_AND_ASSIGN(auto results,
+                         DynamicSliceFusion::ResolveResults(hero));
+    ASSERT_EQ(params.size(), 3);
+    ASSERT_EQ(results.size(), 2);
+    ASSERT_TRUE(params[0].slice_config.has_value());
+    ASSERT_TRUE(results[0].update_config.has_value());
+    EXPECT_EQ(params[0].slice_config->linear().byte_stride(),
+              reverse ? -131072 : 131072);
+    EXPECT_EQ(results[0].update_config->linear().byte_offset(),
+              reverse ? 15 * 131072 : 0);
+  }
+}
+
+TEST_F(DynamicSliceFusionRewriterV2Test, ScanTapeReadInLoopAndReduction) {
+  constexpr absl::string_view hlo = R"hlo(
+    plus {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT sum = f32[] add(x, y)
+    }
+    elementwise {
+      p = f32[64] parameter(0)
+      ROOT n = f32[64] negate(p)
+    }
+    reduction {
+      p = f32[64] parameter(0)
+      z = f32[] constant(0)
+      ROOT sum = f32[] reduce(p, z), dimensions={0}, to_apply=plus
+    }
+    body {
+      p = (s32[], f32[4,64], f32[64], f32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      tape = f32[4,64] get-tuple-element(p), index=1
+      x = f32[64] get-tuple-element(p), index=2
+      y = f32[64] add(x, x)
+      z = s32[] constant(0)
+      one = s32[] constant(1)
+      b = f32[1,64] bitcast(y)
+      dus = f32[4,64] dynamic-update-slice(tape, b, i, z)
+      n = f32[64] fusion(y), kind=kLoop, calls=elementwise
+      s = f32[] fusion(y), kind=kInput, calls=reduction
+      next = s32[] add(i, one)
+      ROOT result = (s32[], f32[4,64], f32[64], f32[]) tuple(next, dus, n, s)
+    }
+    cond {
+      p = (s32[], f32[4,64], f32[64], f32[]) parameter(0)
+      i = s32[] get-tuple-element(p), index=0
+      limit = s32[] constant(4)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+    ENTRY main {
+      z = s32[] constant(0)
+      f = f32[] constant(0)
+      t = f32[4,64] broadcast(f), dimensions={}
+      x = f32[64] iota(), iota_dimension=0
+      init = (s32[], f32[4,64], f32[64], f32[]) tuple(z, t, x, f)
+      ROOT loop = (s32[], f32[4,64], f32[64], f32[]) while(init), condition=cond, body=body,
+        backend_config={"known_trip_count":{"n":"4"},"known_init_step":{"init":"0","step":"1"},"known_induction_variable":{"tuple_index":"0"}}
+    }
+  )hlo";
+  // A tuple user exposes the value directly as a loop-carried result.
+  // Forwarding it would require a separate materialized slice.
+  for (bool escapes : {false, true}) {
+    SCOPED_TRACE(escapes);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(absl::StrReplaceAll(
+                             hlo, {{"tuple(next, dus, n, s)",
+                                    escapes ? "tuple(next, dus, y, s)"
+                                            : "tuple(next, dus, n, s)"}})));
+    ASSERT_OK_AND_ASSIGN(auto expected, HloEvaluator().Evaluate(*module, {}));
+    Options options;
+    options.forward_tape_reads = true;
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         MakePipeline(std::move(options)).Run(module.get()));
+    EXPECT_TRUE(changed);  // The annotator runs in both cases.
+    ASSERT_OK(module->Verify());
+    const HloComputation* body = module->GetComputationWithName("body");
+    EXPECT_EQ(CountInstructionsWithOpcode(body, HloOpcode::kDynamicSlice), 0);
+    for (const HloInstruction* user : body->instructions()) {
+      if (user->opcode() == HloOpcode::kFusion) {
+        EXPECT_EQ(
+            CountInstructionsWithOpcode(user->fused_instructions_computation(),
+                                        HloOpcode::kDynamicSlice),
+            escapes ? 0 : 1);
+      }
+    }
+    ASSERT_OK_AND_ASSIGN(auto actual, HloEvaluator().Evaluate(*module, {}));
+    EXPECT_EQ(expected, actual);
+  }
+}
 
 TEST_F(DynamicSliceFusionRewriterV2Test, SlicedOperands) {
   const char* hlo = R"(

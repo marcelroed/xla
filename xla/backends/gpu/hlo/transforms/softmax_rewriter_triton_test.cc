@@ -17,10 +17,14 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <variant>
+#include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status_matchers.h"
@@ -32,7 +36,9 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
@@ -66,9 +72,14 @@ bool HasBlockLevelFusionConfig(const HloInstruction* fusion) {
              .has_block_level_fusion_config();
 }
 
+// Tests the normalization diamonds, which the rewriter matches first. The row
+// reduction regions that generalize them have their own tests below.
 class SoftmaxRewriterTritonTest : public HloHardwareIndependentTestBase {
  protected:
-  SoftmaxRewriterTritonTest() { RegisterSymbolicExprStorage(&mlir_context_); }
+  SoftmaxRewriterTritonTest() {
+    RegisterSymbolicExprStorage(&mlir_context_);
+    fusion_rewriter_.set_fuse_row_reduction_regions(false);
+  }
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
   mlir::MLIRContext mlir_context_;
   GpuAliasInfo alias_info_{device_info_};
@@ -1737,6 +1748,528 @@ ENTRY main {
       module->entry_computation()->root_instruction(),
       GmockMatch(
           m::Fusion(m::Parameter()).WithPredicate(HasBlockLevelFusionConfig)));
+}
+
+bool IsTritonFusion(const HloInstruction* instr) {
+  return HasBlockLevelFusionConfig(instr) &&
+         instr->fusion_kind() == HloInstruction::FusionKind::kCustom;
+}
+
+int64_t CountOpcode(const HloComputation* computation, HloOpcode opcode) {
+  return absl::c_count_if(
+      computation->instructions(),
+      [&](const HloInstruction* instr) { return instr->opcode() == opcode; });
+}
+
+// Tests the row reduction regions, which generalize normalization diamonds to
+// any number of reductions over the same rows. The graphs are taken from the
+// TTT inner loop of ttt-v0 d512.
+class RowReductionRegionTest : public HloHardwareIndependentTestBase {
+ protected:
+  RowReductionRegionTest() {
+    RegisterSymbolicExprStorage(&mlir_context_);
+    fusion_rewriter_.set_fuse_row_reduction_regions(true);
+  }
+
+  std::vector<const HloInstruction*> TritonFusions(const HloModule& module) {
+    std::vector<const HloInstruction*> fusions;
+    for (const HloInstruction* instr :
+         module.entry_computation()->MakeInstructionPostOrder()) {
+      if (IsTritonFusion(instr)) {
+        fusions.push_back(instr);
+      }
+    }
+    return fusions;
+  }
+
+  se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  mlir::MLIRContext mlir_context_;
+  GpuAliasInfo alias_info_{device_info_};
+  SoftmaxRewriterTriton fusion_rewriter_{
+      device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
+      &mlir_context_, /*only_fuse_if_profitable=*/false};
+};
+
+// RMSNorm whose reciprocal norm is also used by the tangent of the forward
+// pass. The diamond matcher gives up because the broadcast has two users.
+constexpr absl::string_view kRmsNormWithSharedReciprocalNorm = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[4,1024,192]{2,1,0} parameter(0)
+  weight = f32[192]{0} parameter(1)
+  tangent = f32[4,1024,192]{2,1,0} parameter(2)
+  zero = f32[] constant(0)
+  square = f32[4,1024,192]{2,1,0} multiply(x, x)
+  sum = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add_computation
+  inverse_size = f32[] constant(0.005208333)
+  inverse_size_b = f32[4,1024]{1,0} broadcast(inverse_size), dimensions={}
+  mean = f32[4,1024]{1,0} multiply(sum, inverse_size_b)
+  epsilon = f32[] constant(1e-05)
+  epsilon_b = f32[4,1024]{1,0} broadcast(epsilon), dimensions={}
+  shifted = f32[4,1024]{1,0} add(mean, epsilon_b)
+  rstd = f32[4,1024]{1,0} rsqrt(shifted)
+  rstd_b = f32[4,1024,192]{2,1,0} broadcast(rstd), dimensions={0,1}
+  normed = f32[4,1024,192]{2,1,0} multiply(x, rstd_b)
+  weight_b = f32[4,1024,192]{2,1,0} broadcast(weight), dimensions={2}
+  scaled = f32[4,1024,192]{2,1,0} multiply(normed, weight_b)
+  out = bf16[4,1024,192]{2,1,0} convert(scaled)
+  x_tangent = f32[4,1024,192]{2,1,0} multiply(x, tangent)
+  tangent_scaled = f32[4,1024,192]{2,1,0} multiply(x_tangent, rstd_b)
+  ROOT tuple = (bf16[4,1024,192]{2,1,0}, f32[4,1024,192]{2,1,0}) tuple(out, tangent_scaled)
+})";
+
+TEST_F(RowReductionRegionTest, DiamondMatcherRejectsSharedReciprocalNorm) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kRmsNormWithSharedReciprocalNorm));
+  fusion_rewriter_.set_fuse_row_reduction_regions(false);
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, FusesRmsNormWithSharedReciprocalNorm) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        kRmsNormWithSharedReciprocalNorm));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+
+  // Both users of the reciprocal norm read `x` anyway, so each of them
+  // computes the norm itself, and nothing is left to compute outside.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              GmockMatch(m::Tuple(m::Fusion(m::Parameter(0), m::Parameter(1))
+                                      .WithPredicate(IsTritonFusion),
+                                  m::Fusion().WithPredicate(IsTritonFusion))));
+  EXPECT_EQ(CountOpcode(module->entry_computation(), HloOpcode::kReduce), 0);
+  EXPECT_EQ(CountOpcode(module->entry_computation(), HloOpcode::kRsqrt), 0);
+  for (const HloInstruction* fusion : TritonFusions(*module)) {
+    EXPECT_EQ(CountOpcode(fusion->fused_instructions_computation(),
+                          HloOpcode::kReduce),
+              1);
+  }
+}
+
+TEST_F(RowReductionRegionTest, DoesNotDuplicateReductionOfRowsItDoesNotRead) {
+  // The user of the reciprocal norm does not read `x`. Computing the norm
+  // there would read `x` a second time, the reduction would still be needed
+  // for the result of the computation.
+  const std::string hlo_string = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[4,1024,192]{2,1,0} parameter(0)
+  tangent = f32[4,1024,192]{2,1,0} parameter(1)
+  zero = f32[] constant(0)
+  square = f32[4,1024,192]{2,1,0} multiply(x, x)
+  sum = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add_computation
+  rstd = f32[4,1024]{1,0} rsqrt(sum)
+  rstd_b = f32[4,1024,192]{2,1,0} broadcast(rstd), dimensions={0,1}
+  tangent_scaled = f32[4,1024,192]{2,1,0} multiply(tangent, rstd_b)
+  ROOT tuple = (f32[4,1024,192]{2,1,0}, f32[4,1024]{1,0}) tuple(tangent_scaled, rstd)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+// The masked log-softmax of the chunked attention: the maximum and the sum of
+// each row, and a select between the two reductions.
+constexpr absl::string_view kMaskedLogSoftmax = R"(
+HloModule masked_log_softmax
+max_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT maximum = f32[] maximum(arg_0, arg_1)
+}
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  logits = f32[4,4,256,7424]{3,2,1,0} parameter(0)
+  mask = pred[4,256,7424]{2,1,0} parameter(1)
+  scale = f32[] constant(0.0883883461)
+  scale_b = f32[4,4,256,7424]{3,2,1,0} broadcast(scale), dimensions={}
+  scaled = f32[4,4,256,7424]{3,2,1,0} multiply(logits, scale_b)
+  mask_b = pred[4,4,256,7424]{3,2,1,0} broadcast(mask), dimensions={0,2,3}
+  masked_value = f32[] constant(-1e+30)
+  masked_value_b = f32[4,4,256,7424]{3,2,1,0} broadcast(masked_value), dimensions={}
+  z = f32[4,4,256,7424]{3,2,1,0} select(mask_b, scaled, masked_value_b)
+  neg_inf = f32[] constant(-inf)
+  row_max = f32[4,4,256]{2,1,0} reduce(z, neg_inf), dimensions={3}, to_apply=max_computation
+  is_finite = pred[4,4,256]{2,1,0} is-finite(row_max)
+  zero = f32[] constant(0)
+  zero_b = f32[4,4,256]{2,1,0} broadcast(zero), dimensions={}
+  safe_max = f32[4,4,256]{2,1,0} select(is_finite, row_max, zero_b)
+  safe_max_b = f32[4,4,256,7424]{3,2,1,0} broadcast(safe_max), dimensions={0,1,2}
+  shifted = f32[4,4,256,7424]{3,2,1,0} subtract(z, safe_max_b)
+  exp_shifted = f32[4,4,256,7424]{3,2,1,0} exponential(shifted)
+  row_sum = f32[4,4,256]{2,1,0} reduce(exp_shifted, zero), dimensions={3}, to_apply=add_computation
+  abs_sum = f32[4,4,256]{2,1,0} abs(row_sum)
+  log_sum = f32[4,4,256]{2,1,0} log(abs_sum)
+  lse = f32[4,4,256]{2,1,0} add(log_sum, safe_max)
+  lse_b = f32[4,4,256,7424]{3,2,1,0} broadcast(lse), dimensions={0,1,2}
+  log_p = f32[4,4,256,7424]{3,2,1,0} subtract(z, lse_b)
+  p = f32[4,4,256,7424]{3,2,1,0} exponential(log_p)
+  ROOT out = bf16[4,4,256,7424]{3,2,1,0} convert(p)
+})";
+
+TEST_F(RowReductionRegionTest, FusesMaskedLogSoftmaxWithTwoReductions) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kMaskedLogSoftmax));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+
+  // One kernel reads the logits once, instead of once per reduction and once
+  // for the result.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Fusion(m::Parameter(), m::Parameter())
+                                   .WithPredicate(IsTritonFusion)));
+  EXPECT_EQ(
+      CountOpcode(root->fused_instructions_computation(), HloOpcode::kReduce),
+      2);
+  EXPECT_EQ(module->entry_computation()->instruction_count(), 3);
+}
+
+TEST_F(RowReductionRegionTest, MaskedLogSoftmaxIsProfitable) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kMaskedLogSoftmax));
+  SoftmaxRewriterTriton rewriter(device_info_,
+                                 HloCostAnalysis::DefaultShapeSize,
+                                 &alias_info_, &mlir_context_,
+                                 /*only_fuse_if_profitable=*/true);
+  rewriter.set_fuse_row_reduction_regions(true);
+  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Fusion().WithPredicate(IsTritonFusion)));
+}
+
+// The tail of a sandwich norm block: gated RMSNorm of the short convolution,
+// the residual, and the gated RMSNorm of the next block. Each norm uses its
+// reciprocal norm twice, so neither is a diamond.
+constexpr absl::string_view kPostNormResidualNextNorm = R"(
+HloModule post_norm_residual_rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  conv = bf16[4,1024,512]{2,1,0} parameter(0)
+  residual = bf16[4,1024,512]{2,1,0} parameter(1)
+  post_weight = f32[512]{0} parameter(2)
+  next_weight = f32[512]{0} parameter(3)
+  zero = f32[] constant(0)
+  inverse_size = f32[] constant(0.001953125)
+  inverse_size_b = f32[4,1024]{1,0} broadcast(inverse_size), dimensions={}
+  epsilon = f32[] constant(1e-05)
+  epsilon_b = f32[4,1024]{1,0} broadcast(epsilon), dimensions={}
+
+  conv_f32 = f32[4,1024,512]{2,1,0} convert(conv)
+  conv_square = f32[4,1024,512]{2,1,0} multiply(conv_f32, conv_f32)
+  post_sum = f32[4,1024]{1,0} reduce(conv_square, zero), dimensions={2}, to_apply=add_computation
+  post_mean = f32[4,1024]{1,0} multiply(post_sum, inverse_size_b)
+  post_shifted = f32[4,1024]{1,0} add(post_mean, epsilon_b)
+  post_rstd = f32[4,1024]{1,0} rsqrt(post_shifted)
+  post_rstd_b = f32[4,1024,512]{2,1,0} broadcast(post_rstd), dimensions={0,1}
+  post_normed = f32[4,1024,512]{2,1,0} multiply(conv_f32, post_rstd_b)
+  post_weight_b = f32[4,1024,512]{2,1,0} broadcast(post_weight), dimensions={2}
+  post_scaled = f32[4,1024,512]{2,1,0} multiply(post_normed, post_weight_b)
+  post_gate = f32[4,1024,512]{2,1,0} tanh(post_rstd_b)
+  post_gated = f32[4,1024,512]{2,1,0} multiply(post_scaled, post_gate)
+  post_out = bf16[4,1024,512]{2,1,0} convert(post_gated)
+
+  residual_f32 = f32[4,1024,512]{2,1,0} convert(residual)
+  post_out_f32 = f32[4,1024,512]{2,1,0} convert(post_out)
+  x_new_f32 = f32[4,1024,512]{2,1,0} add(residual_f32, post_out_f32)
+  x_new = bf16[4,1024,512]{2,1,0} convert(x_new_f32)
+
+  x = f32[4,1024,512]{2,1,0} convert(x_new)
+  x_square = f32[4,1024,512]{2,1,0} multiply(x, x)
+  next_sum = f32[4,1024]{1,0} reduce(x_square, zero), dimensions={2}, to_apply=add_computation
+  next_mean = f32[4,1024]{1,0} multiply(next_sum, inverse_size_b)
+  next_shifted = f32[4,1024]{1,0} add(next_mean, epsilon_b)
+  next_rstd = f32[4,1024]{1,0} rsqrt(next_shifted)
+  next_rstd_b = f32[4,1024,512]{2,1,0} broadcast(next_rstd), dimensions={0,1}
+  next_normed = f32[4,1024,512]{2,1,0} multiply(x, next_rstd_b)
+  next_weight_b = f32[4,1024,512]{2,1,0} broadcast(next_weight), dimensions={2}
+  next_scaled = f32[4,1024,512]{2,1,0} multiply(next_normed, next_weight_b)
+  next_gate = f32[4,1024,512]{2,1,0} tanh(next_rstd_b)
+  next_gated = f32[4,1024,512]{2,1,0} multiply(next_scaled, next_gate)
+  ROOT normed = bf16[4,1024,512]{2,1,0} convert(next_gated)
+})";
+
+TEST_F(RowReductionRegionTest, FusesChainedRmsNormsOverTheSameRows) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kPostNormResidualNextNorm));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+
+  // The second reduction is computed from the result of the first one in the
+  // same kernel.
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Fusion(m::Parameter(), m::Parameter(),
+                                         m::Parameter(), m::Parameter())
+                                   .WithPredicate(IsTritonFusion)));
+  EXPECT_EQ(
+      CountOpcode(root->fused_instructions_computation(), HloOpcode::kReduce),
+      2);
+  EXPECT_EQ(module->entry_computation()->instruction_count(), 5);
+}
+
+TEST_F(RowReductionRegionTest, RowsWithAnotherUserAreAnOperand) {
+  // As above, but the residual stream `x_new` is a result as well. A fusion has
+  // one result, so `x_new` is an operand of the region of the next norm.
+  //
+  // `x_new` is not the root of a region itself: the native emitters can
+  // compute it in one kernel with the instructions that use it.
+  std::string hlo_string(kPostNormResidualNextNorm);
+  const std::string old_root =
+      "ROOT normed = bf16[4,1024,512]{2,1,0} convert(next_gated)";
+  const size_t position = hlo_string.find(old_root);
+  ASSERT_NE(position, std::string::npos);
+  hlo_string.replace(
+      position, old_root.size(),
+      "normed = bf16[4,1024,512]{2,1,0} convert(next_gated)\n"
+      "  ROOT tuple = (bf16[4,1024,512]{2,1,0}, bf16[4,1024,512]{2,1,0}) "
+      "tuple(x_new, normed)");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+
+  HloInstruction* x_new = nullptr;
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(m::Convert(&x_new, m::Add()),
+                          m::Fusion(m::Convert(m::Add()), m::Parameter(3))
+                              .WithPredicate(IsTritonFusion))));
+  ASSERT_NE(x_new, nullptr);
+  EXPECT_EQ(
+      module->entry_computation()->root_instruction()->operand(1)->operand(0),
+      x_new);
+  EXPECT_EQ(CountOpcode(module->entry_computation(), HloOpcode::kReduce), 1);
+}
+
+TEST_F(RowReductionRegionTest, DoesNotSplitElementwiseThatTritonCannotEmit) {
+  // Triton does not support `logistic`. The gate would be computed by a kernel
+  // of its own, which the native emitters fuse with the rest of the norm.
+  std::string hlo_string(kPostNormResidualNextNorm);
+  for (const std::string gate : {"post_gate", "next_gate"}) {
+    const std::string old_gate = gate + " = f32[4,1024,512]{2,1,0} tanh(";
+    const size_t position = hlo_string.find(old_gate);
+    ASSERT_NE(position, std::string::npos);
+    hlo_string.replace(position, old_gate.size(),
+                       gate + " = f32[4,1024,512]{2,1,0} logistic(");
+  }
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+// A gated RMSNorm whose result is only reduced to the gradient of a weight.
+constexpr absl::string_view kGatedNormIntoColumnReduction = R"(
+HloModule gated_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[4,1024,192]{2,1,0} parameter(0)
+  zero = f32[] constant(0)
+  square = f32[4,1024,192]{2,1,0} multiply(x, x)
+  sum = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add_computation
+  rstd = f32[4,1024]{1,0} rsqrt(sum)
+  rstd_b = f32[4,1024,192]{2,1,0} broadcast(rstd), dimensions={0,1}
+  normed = f32[4,1024,192]{2,1,0} multiply(x, rstd_b)
+  gate = f32[4,1024,192]{2,1,0} tanh(rstd_b)
+  gated = f32[4,1024,192]{2,1,0} multiply(normed, gate)
+  ROOT column_sum = f32[192]{0} reduce(gated, zero), dimensions={0,1}, to_apply=add_computation
+})";
+
+TEST_F(RowReductionRegionTest, DoesNotFuseRowsThatFuseIntoTheirUsers) {
+  // The native emitters fuse `gated` into the column reduction. The fusion of
+  // a region would write it to memory and read it back, which moves more bytes
+  // than reading `x` for the reduction that the region replaces.
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(kGatedNormIntoColumnReduction));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, FusesRowsIfReplacedReductionsReadMoreThanThem) {
+  // The native emitters fuse the result of the masked log-softmax into the
+  // transpose that follows it in the chunked attention. Both reductions read
+  // the logits though, which are twice as large as the result.
+  std::string hlo_string(kMaskedLogSoftmax);
+  const std::string old_root = "ROOT out";
+  const size_t position = hlo_string.find(old_root);
+  ASSERT_NE(position, std::string::npos);
+  hlo_string.replace(position, old_root.size(), "out");
+  hlo_string.replace(
+      hlo_string.rfind('}'), 1,
+      "  windows = bf16[4,4,256,4,1856]{4,3,2,1,0} bitcast(out)\n"
+      "  ROOT transposed = bf16[4,4,4,256,1856]{4,3,2,1,0} "
+      "transpose(windows), dimensions={0,3,1,2,4}\n}");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Transpose(
+                  m::Bitcast(m::Fusion(m::Parameter(), m::Parameter())
+                                 .WithPredicate(IsTritonFusion)))));
+}
+
+TEST_F(RowReductionRegionTest, DoesNotFuseRowsThatShareAKernelWithAUser) {
+  // `gated` is a result of the computation as well, so it is written to
+  // memory. The native emitters compute it and the column reduction in one
+  // multi-output kernel though, which a Triton fusion cannot be part of.
+  std::string hlo_string(kGatedNormIntoColumnReduction);
+  const std::string old_root = "ROOT column_sum";
+  const size_t position = hlo_string.find(old_root);
+  ASSERT_NE(position, std::string::npos);
+  hlo_string.replace(position, old_root.size(), "column_sum");
+  hlo_string.replace(hlo_string.rfind('}'), 1,
+                     "  ROOT tuple = (f32[192]{0}, f32[4,1024,192]{2,1,0}) "
+                     "tuple(column_sum, gated)\n}");
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, FusesRowsThatOnlyFeedAGemm) {
+  // The gated norm of the TTT inner loop feeds a projection. A GEMM reads its
+  // operands from memory, and bitcasts do not change that.
+  const std::string hlo_string = R"(
+HloModule gated_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[4,1024,192]{2,1,0} parameter(0)
+  projection = bf16[192,512]{1,0} parameter(1)
+  zero = f32[] constant(0)
+  square = f32[4,1024,192]{2,1,0} multiply(x, x)
+  sum = f32[4,1024]{1,0} reduce(square, zero), dimensions={2}, to_apply=add_computation
+  rstd = f32[4,1024]{1,0} rsqrt(sum)
+  rstd_b = f32[4,1024,192]{2,1,0} broadcast(rstd), dimensions={0,1}
+  normed = f32[4,1024,192]{2,1,0} multiply(x, rstd_b)
+  gate = f32[4,1024,192]{2,1,0} tanh(rstd_b)
+  gated = f32[4,1024,192]{2,1,0} multiply(normed, gate)
+  gated_bf16 = bf16[4,1024,192]{2,1,0} convert(gated)
+  flat = bf16[4096,192]{1,0} bitcast(gated_bf16)
+  ROOT gemm = (bf16[4096,512]{1,0}, s8[4194304]{0}) custom-call(flat, projection), custom_call_target="__cublas$lt$matmul"
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(verifier().Run(module.get()).status(), IsOk());
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::CustomCall(
+          m::Bitcast(m::Fusion(m::Parameter(0)).WithPredicate(IsTritonFusion)),
+          m::Parameter(1))));
+  EXPECT_EQ(CountOpcode(module->entry_computation(), HloOpcode::kReduce), 0);
+}
+
+TEST_F(RowReductionRegionTest, DoesNotFuseRowsWithNonDefaultLayout) {
+  const std::string hlo_string = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[1024,192]{0,1} parameter(0)
+  y = f32[1024,192]{0,1} parameter(1)
+  zero = f32[] constant(0)
+  sum = f32[1024]{0} reduce(x, zero), dimensions={1}, to_apply=add_computation
+  rstd = f32[1024]{0} rsqrt(sum)
+  log_sum = f32[1024]{0} log(sum)
+  both = f32[1024]{0} add(rstd, log_sum)
+  both_b = f32[1024,192]{0,1} broadcast(both), dimensions={0}
+  ROOT out = f32[1024,192]{0,1} multiply(y, both_b)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, DoesNotFuseOperandWithNonDefaultLayout) {
+  const std::string hlo_string = R"(
+HloModule rms_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[1024,192]{0,1} parameter(0)
+  y = f32[1024,192]{1,0} parameter(1)
+  zero = f32[] constant(0)
+  sum = f32[1024]{0} reduce(x, zero), dimensions={1}, to_apply=add_computation
+  rstd = f32[1024]{0} rsqrt(sum)
+  log_sum = f32[1024]{0} log(sum)
+  both = f32[1024]{0} add(rstd, log_sum)
+  both_b = f32[1024,192]{1,0} broadcast(both), dimensions={0}
+  ROOT out = f32[1024,192]{1,0} multiply(y, both_b)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, DoesNotFuseReductionAlongMajorDimension) {
+  // The reduced values have two users, so this is not a diamond either.
+  const std::string hlo_string = R"(
+HloModule column_norm
+add_computation {
+  arg_0 = f32[] parameter(0)
+  arg_1 = f32[] parameter(1)
+  ROOT add = f32[] add(arg_0, arg_1)
+}
+ENTRY main {
+  x = f32[1024,192]{1,0} parameter(0)
+  zero = f32[] constant(0)
+  sum = f32[192]{0} reduce(x, zero), dimensions={0}, to_apply=add_computation
+  rstd = f32[192]{0} rsqrt(sum)
+  log_sum = f32[192]{0} log(sum)
+  both = f32[192]{0} add(rstd, log_sum)
+  both_b = f32[1024,192]{1,0} broadcast(both), dimensions={1}
+  ROOT out = f32[1024,192]{1,0} multiply(x, both_b)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, DoesNotFuseElementwiseWithoutReduction) {
+  const std::string hlo_string = R"(
+HloModule elementwise
+ENTRY main {
+  x = f32[1024,192]{1,0} parameter(0)
+  scale = f32[1024]{0} parameter(1)
+  scale_b = f32[1024,192]{1,0} broadcast(scale), dimensions={0}
+  scaled = f32[1024,192]{1,0} multiply(x, scale_b)
+  ROOT out = f32[1024,192]{1,0} tanh(scaled)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(fusion_rewriter_.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(RowReductionRegionTest, EnvironmentVariableRestrictsRewriterToDiamonds) {
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseAndReturnVerifiedModule(kMaskedLogSoftmax));
+  ASSERT_EQ(setenv("XLA_DISABLE_GPU_ROW_REDUCTION_REGIONS", "1", 1), 0);
+  SoftmaxRewriterTriton rewriter(device_info_,
+                                 HloCostAnalysis::DefaultShapeSize,
+                                 &alias_info_, &mlir_context_,
+                                 /*only_fuse_if_profitable=*/false);
+  ASSERT_EQ(unsetenv("XLA_DISABLE_GPU_ROW_REDUCTION_REGIONS"), 0);
+  EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(false));
 }
 
 }  // anonymous namespace

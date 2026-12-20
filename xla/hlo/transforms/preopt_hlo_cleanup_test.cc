@@ -464,5 +464,124 @@ ENTRY main {
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
 }
 
+TEST_F(PreoptHloCleanupTest, EliminatesLosslessConvertAcrossView) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule convert_across_view
+
+ENTRY main {
+  p = bf16[2,4] parameter(0)
+  up = f32[2,4] convert(p)
+  t = f32[4,2] transpose(up), dimensions={1,0}
+  ROOT back = bf16[4,2] convert(t)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::unique_ptr<HloModule> reference = module->Clone("ref");
+
+  PreoptHloCleanupPass pass;
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+
+  int convert_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConvert) {
+      ++convert_count;
+    }
+  }
+  EXPECT_EQ(convert_count, 0);
+
+  Literal arg = LiteralUtil::CreateR2<bfloat16>(
+      {{bfloat16(1.0f), bfloat16(-2.5f), bfloat16(3.25f), bfloat16(0.5f)},
+       {bfloat16(4.0f), bfloat16(5.5f), bfloat16(-6.0f), bfloat16(7.0f)}});
+  HloEvaluator eval_ref;
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       eval_ref.Evaluate(*reference, {&arg}));
+  HloEvaluator eval_opt;
+  ASSERT_OK_AND_ASSIGN(Literal actual, eval_opt.Evaluate(*module, {&arg}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
+}
+
+TEST_F(PreoptHloCleanupTest,
+       HoistsNarrowingWeightCastAndPrunesNowUnusedF32Slot) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule hoist_narrowing_cast_and_prune
+
+loop_cond {
+  p = (s32[], bf16[4,4], f32[4,4], f32[4,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  c3 = s32[] constant(3)
+  ROOT lt = pred[] compare(i, c3), direction=LT
+}
+
+loop_body {
+  p = (s32[], bf16[4,4], f32[4,4], f32[4,4]) parameter(0)
+  i = s32[] get-tuple-element(p), index=0
+  x = bf16[4,4] get-tuple-element(p), index=1
+  w_f32 = f32[4,4] get-tuple-element(p), index=2
+  unused_pass = f32[4,4] get-tuple-element(p), index=3
+  c1 = s32[] constant(1)
+  i_next = s32[] add(i, c1)
+  w_bf16 = bf16[4,4] convert(w_f32)
+  x_next = bf16[4,4] add(x, w_bf16)
+  ROOT out = (s32[], bf16[4,4], f32[4,4], f32[4,4]) tuple(i_next, x_next, w_f32, unused_pass)
+}
+
+ENTRY main {
+  x0 = bf16[4,4] parameter(0)
+  w0 = f32[4,4] parameter(1)
+  unused0 = f32[4,4] parameter(2)
+  c0 = s32[] constant(0)
+  init = (s32[], bf16[4,4], f32[4,4], f32[4,4]) tuple(c0, x0, w0, unused0)
+  w = (s32[], bf16[4,4], f32[4,4], f32[4,4]) while(init), condition=loop_cond, body=loop_body
+  res_x = bf16[4,4] get-tuple-element(w), index=1
+  res_unused = f32[4,4] get-tuple-element(w), index=3
+  ROOT out = (bf16[4,4], f32[4,4]) tuple(res_x, res_unused)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::unique_ptr<HloModule> reference = module->Clone("ref");
+
+  // bf16[4,4] is 32 bytes; set general max_hoist_bytes=16 so ONLY the
+  // narrowing cast bound (64 bytes) permits hoisting `w_bf16 = convert(w_f32)`.
+  // Then Sub-pass 4 prunes BOTH `w_f32` (now dead) AND `unused_pass`
+  // (bypassing `res_unused` directly to `unused0`).
+  PreoptCleanupOptions opts;
+  opts.max_hoist_bytes = 16;
+  opts.max_narrowing_cast_hoist_bytes = 64;
+  PreoptHloCleanupPass pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+
+  const HloInstruction* while_op = nullptr;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kWhile) {
+      while_op = inst;
+      break;
+    }
+  }
+  ASSERT_NE(while_op, nullptr);
+  // Only (i, x, hoisted w_bf16) remain: 3 slots instead of 4, and no f32 slot!
+  EXPECT_EQ(while_op->shape().tuple_shapes().size(), 3);
+  for (const Shape& elem : while_op->shape().tuple_shapes()) {
+    EXPECT_NE(elem.element_type(), F32);
+  }
+
+  Literal x0 = LiteralUtil::CreateFullWithDescendingLayout<bfloat16>(
+      {4, 4}, bfloat16(1.0f));
+  Literal w0 = LiteralUtil::CreateFullWithDescendingLayout<float>({4, 4}, 2.0f);
+  Literal u0 = LiteralUtil::CreateFullWithDescendingLayout<float>({4, 4}, 7.0f);
+  HloEvaluator eval_ref;
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       eval_ref.Evaluate(*reference, {&x0, &w0, &u0}));
+  HloEvaluator eval_opt;
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       eval_opt.Evaluate(*module, {&x0, &w0, &u0}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, actual));
+}
+
 }  // namespace
 }  // namespace xla

@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/preprocess_utils.h"
+#include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -179,6 +180,43 @@ enum class ViewConvertMatchKind {
   kLosslessChainedConvert,
 };
 
+bool IsTransparentViewForConvert(const HloInstruction* inst) {
+  switch (inst->opcode()) {
+    case HloOpcode::kReshape:
+    case HloOpcode::kTranspose:
+    case HloOpcode::kSlice:
+    case HloOpcode::kBitcast:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool MatchesLosslessConvertAcrossView(const HloInstruction* inst) {
+  const HloInstruction* view = inst->operand(0);
+  if (!IsTransparentViewForConvert(view) || view->user_count() != 1 ||
+      HasControlDeps(view) || view->HasSideEffect() ||
+      !IsStaticArrayShape(view->shape())) {
+    return false;
+  }
+  if (view->opcode() == HloOpcode::kBitcast &&
+      !LayoutUtil::LayoutsInShapesEqual(view->shape(), inst->shape())) {
+    return false;
+  }
+  const HloInstruction* inner = view->operand(0);
+  if (inner->opcode() != HloOpcode::kConvert || HasControlDeps(inner) ||
+      !IsStaticArrayShape(inner->operand(0)->shape())) {
+    return false;
+  }
+  const HloInstruction* src = inner->operand(0);
+  PrimitiveType src_ty = src->shape().element_type();
+  PrimitiveType mid_ty = inner->shape().element_type();
+  PrimitiveType dst_ty = inst->shape().element_type();
+  return src_ty == dst_ty && view->shape().element_type() == mid_ty &&
+         primitive_util::CastPreservesValues(src_ty, mid_ty) &&
+         HasCompatibleSharding(inst, view) && HasCompatibleSharding(view, src);
+}
+
 ViewConvertMatchKind ClassifyViewOrConvert(const HloInstruction* inst) {
   if (HasControlDeps(inst) || inst->HasSideEffect() ||
       !IsStaticArrayShape(inst->shape())) {
@@ -257,6 +295,9 @@ ViewConvertMatchKind ClassifyViewOrConvert(const HloInstruction* inst) {
             HasCompatibleSharding(inst, src)) {
           return ViewConvertMatchKind::kLosslessChainedConvert;
         }
+      }
+      if (MatchesLosslessConvertAcrossView(inst)) {
+        return ViewConvertMatchKind::kLosslessChainedConvert;
       }
       return ViewConvertMatchKind::kNone;
     }
@@ -353,6 +394,14 @@ absl::StatusOr<bool> SimplifyViewsAndConvertsInComp(HloComputation* comp) {
             replacement = op;
           } else if (op->opcode() == HloOpcode::kConvert) {
             replacement = op->mutable_operand(0);
+          } else if (MatchesLosslessConvertAcrossView(inst)) {
+            HloInstruction* src = op->mutable_operand(0)->mutable_operand(0);
+            replacement = comp->AddInstruction(
+                op->CloneWithNewOperands(inst->shape(), {src}));
+            replacement->set_metadata(op->metadata());
+            if (inst->has_sharding()) {
+              replacement->set_sharding(inst->sharding());
+            }
           }
           break;
         }
@@ -368,18 +417,19 @@ absl::StatusOr<bool> SimplifyViewsAndConvertsInComp(HloComputation* comp) {
         }
         ABSL_RETURN_IF_ERROR(inst->ReplaceAllUsesWith(replacement));
         if (inst->user_count() == 0 && inst != comp->root_instruction()) {
-          std::vector<HloInstruction*> ops;
-          ops.reserve(inst->operand_count());
-          for (int64_t oi = 0; oi < inst->operand_count(); ++oi) {
-            ops.push_back(inst->mutable_operand(oi));
-          }
-          ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(inst));
-          for (HloInstruction* op : ops) {
-            if (op->user_count() == 0 && op != comp->root_instruction() &&
-                op->opcode() != HloOpcode::kParameter && !op->HasSideEffect() &&
-                !HasControlDeps(op)) {
-              ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(op));
+          std::vector<HloInstruction*> worklist = {inst};
+          while (!worklist.empty()) {
+            HloInstruction* dead = worklist.back();
+            worklist.pop_back();
+            if (dead->user_count() != 0 || dead == comp->root_instruction() ||
+                dead->opcode() == HloOpcode::kParameter ||
+                dead->HasSideEffect() || HasControlDeps(dead)) {
+              continue;
             }
+            for (int64_t oi = 0; oi < dead->operand_count(); ++oi) {
+              worklist.push_back(dead->mutable_operand(oi));
+            }
+            ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(dead));
           }
         }
         round_changed = true;
@@ -463,7 +513,7 @@ WhileHoistPlan FindHoistableInvariants(
     const absl::flat_hash_map<const HloComputation*, int>& comp_use_counts,
     absl::flat_hash_map<const HloComputation*, bool>& pure_cache,
     absl::flat_hash_map<const HloComputation*, bool>& compute_cache,
-    int64_t max_hoist_bytes) {
+    int64_t max_hoist_bytes, int64_t max_narrowing_cast_hoist_bytes) {
   WhileHoistPlan plan;
   if (!CanSafelyRebuildWhile(while_op, comp_use_counts)) {
     return plan;
@@ -579,7 +629,15 @@ WhileHoistPlan FindHoistableInvariants(
       continue;
     }
     int64_t bytes = SafeShapeBytes(inst->shape());
-    if (bytes <= 0 || bytes > max_hoist_bytes) {
+    int64_t byte_limit = max_hoist_bytes;
+    if (inst->opcode() == HloOpcode::kConvert &&
+        plan.passthrough_gte_to_slot.contains(inst->operand(0)) &&
+        primitive_util::BitWidth(inst->shape().element_type()) <
+            primitive_util::BitWidth(
+                inst->operand(0)->shape().element_type())) {
+      byte_limit = std::max(byte_limit, max_narrowing_cast_hoist_bytes);
+    }
+    if (bytes <= 0 || bytes > byte_limit) {
       continue;
     }
     bool feeds_variant = false;
@@ -609,9 +667,10 @@ absl::StatusOr<bool> HoistInvariantsForWhile(
     const absl::flat_hash_map<const HloComputation*, int>& comp_use_counts,
     absl::flat_hash_map<const HloComputation*, bool>& pure_cache,
     absl::flat_hash_map<const HloComputation*, bool>& compute_cache,
-    int64_t max_hoist_bytes) {
+    int64_t max_hoist_bytes, int64_t max_narrowing_cast_hoist_bytes) {
   WhileHoistPlan plan = FindHoistableInvariants(
-      while_op, comp_use_counts, pure_cache, compute_cache, max_hoist_bytes);
+      while_op, comp_use_counts, pure_cache, compute_cache, max_hoist_bytes,
+      max_narrowing_cast_hoist_bytes);
   if (plan.frontier_insts.empty()) {
     return false;
   }
@@ -675,6 +734,145 @@ absl::StatusOr<bool> HoistInvariantsForWhile(
   return true;
 }
 
+// ============================================================================
+// Sub-pass 4: Prune Unused While-Loop Tuple Slots
+// ============================================================================
+
+struct UnusedWhileSlotsPlan {
+  absl::flat_hash_set<int64_t> drop_indices;
+  std::vector<std::pair<HloInstruction*, HloInstruction*>>
+      passthrough_out_replacements;
+  int64_t dropped_bytes = 0;
+};
+
+UnusedWhileSlotsPlan FindUnusedWhileSlots(
+    const HloInstruction* while_op,
+    const absl::flat_hash_map<const HloComputation*, int>& comp_use_counts) {
+  UnusedWhileSlotsPlan plan;
+  if (!CanSafelyRebuildWhile(while_op, comp_use_counts)) {
+    return plan;
+  }
+  const HloInstruction* init_tuple = while_op->operand(0);
+  const HloComputation* body = while_op->while_body();
+  const HloComputation* cond = while_op->while_condition();
+  const HloInstruction* body_param = body->parameter_instruction(0);
+  const HloInstruction* cond_param = cond->parameter_instruction(0);
+  const HloInstruction* body_root = body->root_instruction();
+  const int64_t n = while_op->shape().tuple_shapes().size();
+  if (n <= 1) {
+    return plan;
+  }
+
+  std::vector<bool> used_in_cond(n, false);
+  for (const HloInstruction* u : cond_param->users()) {
+    if (u->opcode() != HloOpcode::kGetTupleElement) {
+      return plan;
+    }
+    if (u->user_count() > 0 || u == cond->root_instruction()) {
+      used_in_cond[u->tuple_index()] = true;
+    }
+  }
+
+  std::vector<bool> used_in_body(n, false);
+  for (const HloInstruction* u : body_param->users()) {
+    if (u->opcode() != HloOpcode::kGetTupleElement) {
+      return plan;
+    }
+    const int64_t slot = u->tuple_index();
+    for (const HloInstruction* usr : u->users()) {
+      if (usr != body_root) {
+        used_in_body[slot] = true;
+        break;
+      }
+      for (int64_t oi = 0; oi < usr->operand_count(); ++oi) {
+        if (usr->operand(oi) == u && oi != slot) {
+          used_in_body[slot] = true;
+          break;
+        }
+      }
+      if (used_in_body[slot]) {
+        break;
+      }
+    }
+  }
+
+  std::vector<std::vector<HloInstruction*>> out_gtes(n);
+  for (HloInstruction* u : while_op->users()) {
+    if (u->opcode() != HloOpcode::kGetTupleElement) {
+      return plan;
+    }
+    out_gtes[u->tuple_index()].push_back(u);
+  }
+
+  for (int64_t i = 0; i < n; ++i) {
+    if (used_in_cond[i] || used_in_body[i]) {
+      continue;
+    }
+    const bool is_passthrough = IsWhilePassthroughSlot(while_op, i);
+    HloInstruction* init_val =
+        const_cast<HloInstruction*>(init_tuple->operand(i));
+    bool has_live_out = false;
+    bool can_bypass_passthrough = is_passthrough;
+    for (HloInstruction* g : out_gtes[i]) {
+      if (g->user_count() > 0 || g == while_op->parent()->root_instruction()) {
+        has_live_out = true;
+        if (!is_passthrough || !ShapeUtil::Equal(g->shape(), init_val->shape()) ||
+            !HasCompatibleSharding(g, init_val) || HasControlDeps(g)) {
+          can_bypass_passthrough = false;
+        }
+      }
+    }
+    if (has_live_out) {
+      if (!can_bypass_passthrough) {
+        continue;
+      }
+      for (HloInstruction* g : out_gtes[i]) {
+        if (g->user_count() > 0 || g == while_op->parent()->root_instruction()) {
+          plan.passthrough_out_replacements.emplace_back(g, init_val);
+        }
+      }
+    } else if (!is_passthrough) {
+      const HloInstruction* root_op = body_root->operand(i);
+      if (root_op->HasSideEffect() || HasControlDeps(root_op)) {
+        continue;
+      }
+    }
+    plan.drop_indices.insert(i);
+    plan.dropped_bytes += SafeShapeBytes(while_op->shape().tuple_shapes(i));
+  }
+
+  // Keep at least one tuple slot so we never construct an empty while tuple.
+  if (static_cast<int64_t>(plan.drop_indices.size()) >= n) {
+    plan.drop_indices.erase(0);
+    plan.dropped_bytes -= SafeShapeBytes(while_op->shape().tuple_shapes(0));
+    std::erase_if(plan.passthrough_out_replacements,
+                   [](const std::pair<HloInstruction*, HloInstruction*>& p) {
+                     return p.first->tuple_index() == 0;
+                   });
+  }
+  return plan;
+}
+
+absl::StatusOr<bool> PruneUnusedSlotsForWhile(
+    HloInstruction* while_op,
+    const absl::flat_hash_map<const HloComputation*, int>& comp_use_counts) {
+  UnusedWhileSlotsPlan plan = FindUnusedWhileSlots(while_op, comp_use_counts);
+  if (plan.drop_indices.empty()) {
+    return false;
+  }
+  for (auto [out_gte, init_val] : plan.passthrough_out_replacements) {
+    ABSL_RETURN_IF_ERROR(out_gte->ReplaceAllUsesWith(init_val));
+  }
+  VLOG(1) << "PreoptHloCleanupPass: pruning " << plan.drop_indices.size()
+          << " unused while tuple slot(s) (" << (plan.dropped_bytes / 1e3)
+          << " KB) from " << while_op->name() << " in "
+          << while_op->parent()->name();
+  ABSL_RETURN_IF_ERROR(
+      RebuildWhileTuple(while_op, plan.drop_indices, /*append_passthroughs=*/{})
+          .status());
+  return true;
+}
+
 }  // namespace
 
 PreoptCleanupReport AnalyzePreoptCleanup(const HloModule& module,
@@ -707,11 +905,19 @@ PreoptCleanupReport AnalyzePreoptCleanup(const HloModule& module,
           inst->opcode() == HloOpcode::kWhile) {
         WhileHoistPlan plan = FindHoistableInvariants(
             inst, comp_use_counts, pure_cache, compute_cache,
-            options.max_hoist_bytes);
+            options.max_hoist_bytes, options.max_narrowing_cast_hoist_bytes);
         for (const HloInstruction* f : plan.frontier_insts) {
           report.hoistable_while_invariants++;
           report.hoistable_while_invariant_bytes += SafeShapeBytes(f->shape());
         }
+      }
+      if (options.prune_unused_while_slots &&
+          inst->opcode() == HloOpcode::kWhile) {
+        UnusedWhileSlotsPlan uplan =
+            FindUnusedWhileSlots(inst, comp_use_counts);
+        report.unused_while_slots +=
+            static_cast<int64_t>(uplan.drop_indices.size());
+        report.unused_while_slot_bytes += uplan.dropped_bytes;
       }
     }
   }
@@ -754,9 +960,28 @@ absl::StatusOr<bool> PreoptHloCleanupPass::RunImpl(
       }
       for (HloInstruction* w : whiles) {
         ABSL_ASSIGN_OR_RETURN(
-            bool c,
-            HoistInvariantsForWhile(w, comp_use_counts, pure_cache,
-                                    compute_cache, options_.max_hoist_bytes));
+            bool c, HoistInvariantsForWhile(
+                        w, comp_use_counts, pure_cache, compute_cache,
+                        options_.max_hoist_bytes,
+                        options_.max_narrowing_cast_hoist_bytes));
+        changed |= c;
+      }
+    }
+  }
+
+  if (options_.prune_unused_while_slots) {
+    absl::flat_hash_map<const HloComputation*, int> comp_use_counts =
+        ComputeComputationUseCounts(*module);
+    for (HloComputation* comp : comps) {
+      std::vector<HloInstruction*> whiles;
+      for (HloInstruction* inst : comp->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kWhile) {
+          whiles.push_back(inst);
+        }
+      }
+      for (HloInstruction* w : whiles) {
+        ABSL_ASSIGN_OR_RETURN(bool c,
+                              PruneUnusedSlotsForWhile(w, comp_use_counts));
         changed |= c;
       }
     }

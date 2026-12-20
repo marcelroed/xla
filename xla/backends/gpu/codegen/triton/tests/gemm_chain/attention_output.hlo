@@ -1,0 +1,82 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-2 --rel_error_bound=1e-2 %s
+
+// The output of an attention layer, as GemmChainFusion fuses it: the product
+// of the weights and the values walks over the keys, and each step computes a
+// tile of the weights from the queries, the keys, and the maximum and the sum
+// of the softmax, which two other kernels have computed the same way.
+//
+// The mask is the one of ttt-v0 d512: the keys of a query start at a lower
+// bound and end at the query, and a query may not be valid at all.
+
+fusion {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,128,16]{2,1,0} parameter(1)
+  v = bf16[2,128,16]{2,1,0} parameter(2)
+  lower = s32[2,64]{1,0} parameter(3)
+  valid = pred[2,64]{1,0} parameter(4)
+  row_max = f32[2,2,64]{2,1,0} parameter(5)
+  row_sum = f32[2,2,64]{2,1,0} parameter(6)
+  k_b = bf16[2,2,128,16]{3,2,1,0} broadcast(k), dimensions={0,2,3}
+  scores_bf16 = bf16[2,2,64,128]{3,2,1,0} dot(q, k_b), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={3}
+  scores = f32[2,2,64,128]{3,2,1,0} convert(scores_bf16)
+  valid_b = pred[2,64,128]{2,1,0} broadcast(valid), dimensions={0,1}
+  k_index = s32[2,64,128]{2,1,0} iota(), iota_dimension=2
+  lower_b = s32[2,64,128]{2,1,0} broadcast(lower), dimensions={0,1}
+  in_segment = pred[2,64,128]{2,1,0} compare(k_index, lower_b), direction=GE
+  valid_in_segment = pred[2,64,128]{2,1,0} and(valid_b, in_segment)
+  k_index_2 = s32[64,128]{1,0} iota(), iota_dimension=1
+  q_index_2 = s32[64,128]{1,0} iota(), iota_dimension=0
+  causal = pred[64,128]{1,0} compare(k_index_2, q_index_2), direction=LE
+  causal_b = pred[2,64,128]{2,1,0} broadcast(causal), dimensions={1,2}
+  mask = pred[2,64,128]{2,1,0} and(valid_in_segment, causal_b)
+  mask_b = pred[2,2,64,128]{3,2,1,0} broadcast(mask), dimensions={0,2,3}
+  masked = f32[] constant(-1e+30)
+  masked_b = f32[2,2,64,128]{3,2,1,0} broadcast(masked), dimensions={}
+  z = f32[2,2,64,128]{3,2,1,0} select(mask_b, scores, masked_b)
+  row_max_b = f32[2,2,64,128]{3,2,1,0} broadcast(row_max), dimensions={0,1,2}
+  shifted = f32[2,2,64,128]{3,2,1,0} subtract(z, row_max_b)
+  e = f32[2,2,64,128]{3,2,1,0} exponential(shifted)
+  row_sum_b = f32[2,2,64,128]{3,2,1,0} broadcast(row_sum), dimensions={0,1,2}
+  p = f32[2,2,64,128]{3,2,1,0} divide(e, row_sum_b)
+  p_bf16 = bf16[2,2,64,128]{3,2,1,0} convert(p)
+  v_b = bf16[2,2,128,16]{3,2,1,0} broadcast(v), dimensions={0,2,3}
+  ROOT o = bf16[2,2,64,16]{3,2,1,0} dot(p_bf16, v_b), lhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_batch_dims={0,1}, rhs_contracting_dims={2}
+}
+
+// The kernel reads nothing of the size of the scores.
+// CHECK:       xtile.entry_func @triton_fn(%[[Q:.*]]: memref<2x2x64x16xbf16>, %[[K:.*]]: memref<2x128x16xbf16>, %[[V:.*]]: memref<2x128x16xbf16>, %[[LOWER:.*]]: memref<2x64xi32>, %[[VALID:.*]]: memref<2x64xi8>, %[[MAX:.*]]: memref<2x2x64xf32>, %[[SUM:.*]]: memref<2x2x64xf32>, %[[OUT:.*]]: memref<2x2x64x16xbf16>
+
+// One loop over the keys. Each step computes 32 x 64 scores with the first
+// dot, turns them into weights, and multiplies these with 64 values.
+// CHECK:       scf.for %{{.*}} = %{{.*}} to %{{.*}} step %{{.*}} iter_args
+// CHECK-NOT:     scf.for
+// CHECK-DAG:     xtile.extract %[[Q]]{{.*}} [1, 1, 32, 16]
+// CHECK-DAG:     xtile.extract %[[K]]{{.*}} [1, 64, 16]
+// CHECK:         tt.dot {{.*}} tensor<32x16xbf16> * tensor<16x64xbf16> -> tensor<32x64xf32>
+// CHECK:         __nv_expf
+// CHECK:         arith.divf
+// CHECK:         xtile.extract %[[V]]{{.*}} [1, 64, 16]
+// CHECK:         tt.dot {{.*}} tensor<32x64xbf16> * tensor<64x16xbf16> -> tensor<32x16xf32>
+// CHECK:       xtile.insert {{.*}} into %[[OUT]]{{.*}} [1, 1, 32, 16]
+
+ENTRY main {
+  q = bf16[2,2,64,16]{3,2,1,0} parameter(0)
+  k = bf16[2,128,16]{2,1,0} parameter(1)
+  v = bf16[2,128,16]{2,1,0} parameter(2)
+  lower = s32[2,64]{1,0} parameter(3)
+  valid = pred[2,64]{1,0} parameter(4)
+  row_max = f32[2,2,64]{2,1,0} parameter(5)
+  row_sum = f32[2,2,64]{2,1,0} parameter(6)
+  ROOT _ = bf16[2,2,64,16]{3,2,1,0} fusion(q, k, v, lower, valid, row_max, row_sum),
+    kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["1","1","32","16"]}],
+        "sequential_tile_sizes":["64","16"],
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}

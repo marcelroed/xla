@@ -51,7 +51,10 @@ bool HloComputationDeduplicator::ContainsLargeConstants(HloComputation* comp) {
 absl::StatusOr<bool> HloComputationDeduplicator::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  absl::flat_hash_map<std::string, HloComputation*> unique_comps;
+  // Bucket by canonical string (which omits callee names under kOff) so two
+  // computations with identical outer instructions but different callees never
+  // overwrite each other and hide later duplicates of the first representative.
+  absl::flat_hash_map<std::string, std::vector<HloComputation*>> unique_comps;
   absl::flat_hash_map<HloComputation*, HloComputation*> replacement;
 
   // Options to produce a String representation that is similar to
@@ -67,27 +70,64 @@ absl::StatusOr<bool> HloComputationDeduplicator::RunImpl(
   options.set_print_backend_config(true);
   options.set_canonicalize_computations(true);
 
-  // This comparison function will be used to compare called subcomputations.
-  // Since computations in the for-loop below are called in "PostOrder" format
-  // we would have visited callees before the caller. If the callees are marked
-  // as the duplicates - using the replacement map - and if the rest of the
-  // instructions in computations are same then we can mark them as duplicates,
-  // otherwise they both are distinct. The advantage is we do not need to dive
-  // into sub-computations, thereby saving comparison time
-  auto comp_eq = [&replacement](const HloComputation* a,
-                                const HloComputation* b) {
-    if (a->unique_id() == b->unique_id()) return true;
-    if (replacement.contains(a) &&
-        replacement.at(a)->unique_id() == b->unique_id()) {
+  // Structural equivalence table for fusion callees when
+  // `!mark_fusion_duplications_`. Fusion computations themselves are never
+  // added to `replacement` (to preserve their 1:1 caller relationship), but
+  // recognizing structurally identical fusion callees allows identical parent
+  // computations (e.g. while bodies containing Triton/loop fusions) to be
+  // deduplicated cleanly.
+  absl::flat_hash_map<const HloComputation*, int64_t> fusion_equiv_id;
+  absl::flat_hash_map<std::string, std::vector<const HloComputation*>>
+      unique_fusions;
+  int64_t next_fusion_equiv_id = 0;
+
+  // Compare two called subcomputations. Since the outer loop visits
+  // computations in post-order, non-fusion callees have already been processed
+  // into `replacement`.
+  auto non_fusion_comp_eq = [&replacement](const HloComputation* a,
+                                           const HloComputation* b) {
+    const HloComputation* canon_a = a;
+    if (auto it = replacement.find(a); it != replacement.end()) {
+      canon_a = it->second;
+    }
+    const HloComputation* canon_b = b;
+    if (auto it = replacement.find(b); it != replacement.end()) {
+      canon_b = it->second;
+    }
+    return canon_a->unique_id() == canon_b->unique_id();
+  };
+
+  auto get_fusion_equiv_id = [&](const HloComputation* fusion) -> int64_t {
+    if (auto it = fusion_equiv_id.find(fusion); it != fusion_equiv_id.end()) {
+      return it->second;
+    }
+    std::string f_str = fusion->ToString(options);
+    std::vector<const HloComputation*>& bucket = unique_fusions[f_str];
+    for (const HloComputation* cand : bucket) {
+      if (cand->Equal(*fusion, /*is_layout_sensitive=*/true,
+                      non_fusion_comp_eq)) {
+        const int64_t id = fusion_equiv_id.at(cand);
+        fusion_equiv_id.emplace(fusion, id);
+        return id;
+      }
+    }
+    const int64_t id = next_fusion_equiv_id++;
+    bucket.push_back(fusion);
+    fusion_equiv_id.emplace(fusion, id);
+    return id;
+  };
+
+  auto comp_eq = [&](const HloComputation* a, const HloComputation* b) {
+    if (non_fusion_comp_eq(a, b)) {
       return true;
     }
-    if (replacement.contains(b) &&
-        replacement.at(b)->unique_id() == a->unique_id()) {
-      return true;
-    }
-    if (replacement.contains(a) && replacement.contains(b) &&
-        replacement.at(a)->unique_id() == replacement.at(b)->unique_id()) {
-      return true;
+    if (!mark_fusion_duplications_ && a->IsFusionComputation() &&
+        b->IsFusionComputation()) {
+      if (a->instruction_count() != b->instruction_count() ||
+          a->num_parameters() != b->num_parameters()) {
+        return false;
+      }
+      return get_fusion_equiv_id(a) == get_fusion_equiv_id(b);
     }
     return false;
   };
@@ -138,15 +178,19 @@ absl::StatusOr<bool> HloComputationDeduplicator::RunImpl(
       comp_str += " (call target)";
     }
 
-    auto poss_dup = unique_comps.find(comp_str);
-    if (poss_dup != unique_comps.end() &&
-        poss_dup->second->Equal(*comp, /* is_layout_sensitive = */ true,
-                                comp_eq)) {
-      VLOG(2) << "Replacing " << comp->name() << " with "
-              << poss_dup->second->name();
-      replacement[comp] = poss_dup->second;
+    std::vector<HloComputation*>& bucket = unique_comps[std::move(comp_str)];
+    HloComputation* matched = nullptr;
+    for (HloComputation* candidate : bucket) {
+      if (candidate->Equal(*comp, /*is_layout_sensitive=*/true, comp_eq)) {
+        matched = candidate;
+        break;
+      }
+    }
+    if (matched != nullptr) {
+      VLOG(2) << "Replacing " << comp->name() << " with " << matched->name();
+      replacement[comp] = matched;
     } else {
-      unique_comps[std::move(comp_str)] = comp;
+      bucket.push_back(comp);
     }
   }
   if (mark_fusion_duplications_) {

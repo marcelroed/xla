@@ -469,6 +469,8 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
 
   std::vector<ResolvedOffset> resolved_offsets;
   FunctionalDependencies functional_dependencies;
+  int32_t sliced_dim = -1;
+  int32_t sliced_dim_count = 0;
 
   // Iterate over each dimension's offset operand of the DS/DUS.
   for (int32_t i = 0; i < rank; ++i) {
@@ -476,7 +478,12 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
 
     // Skip dimensions where the slice covers the full extent or the offset is
     // a compile-time constant — these don't depend on the induction variable.
-    if (IsZeroOffset(instr, i) || operand->opcode() == HloOpcode::kConstant) {
+    if (IsZeroOffset(instr, i)) {
+      continue;
+    }
+    sliced_dim = i;
+    ++sliced_dim_count;
+    if (operand->opcode() == HloOpcode::kConstant) {
       continue;
     }
 
@@ -586,6 +593,40 @@ absl::StatusOr<std::optional<DynamicSliceDescriptor>> AnalyzeDynamicSlice(
 
   if (trip_count < 1) {
     return std::nullopt;
+  }
+
+  // Forward and reverse scans index a single dimension with i or last - i.
+  // Check the endpoints once. All other dimensions must have full extent,
+  // including those indexed by constants. Leave clamping to the general case.
+  if (sliced_dim_count == 1 && init_step.init == 0 && init_step.step == 1 &&
+      trip_count > 1 && trip_count <= INT32_MAX &&
+      (induction_var->shape().element_type() == S32 ||
+       induction_var->shape().element_type() == S64)) {
+    const HloInstruction* index =
+        instr->operand(first_offset_index + sliced_dim);
+    const int64_t stride = (*strides)[sliced_dim];
+    const int64_t last = trip_count - 1;
+    const int64_t limit = slice_input_shape.dimensions(sliced_dim) -
+                          GetSliceSize(instr, sliced_dim);
+    if (stride > 0 && last <= limit) {
+      if (index == induction_var) {
+        return DynamicSliceDescriptor{
+            while_loop, front.loop_index,
+            DynamicSliceDescriptor::Linear{0, stride}};
+      }
+      if (index->opcode() == HloOpcode::kSubtract &&
+          index->operand(1) == induction_var &&
+          index->operand(0)->opcode() == HloOpcode::kConstant &&
+          LiteralUtil::LiteralAsScalarInt64(index->operand(0)->literal()) ==
+              last) {
+        auto [start, overflow] = OverflowSafeMultiply(last, stride);
+        if (!overflow) {
+          return DynamicSliceDescriptor{
+              while_loop, front.loop_index,
+              DynamicSliceDescriptor::Linear{start, -stride}};
+        }
+      }
+    }
   }
 
   // Step 8: Evaluate the byte offset for every iteration by substituting the
@@ -873,9 +914,27 @@ bool IsCallLike(const HloInstruction* caller) {
          caller->opcode() == HloOpcode::kCall;
 }
 
-const HloInstruction* GetUniqueCallerOrNull(const HloComputation* callee) {
+const HloInstruction* GetOffsetAnalysisCaller(const HloComputation* callee) {
   auto callers = callee->caller_instructions();
-  return callers.size() == 1 ? callers.front() : nullptr;
+  if (callers.size() <= 1) {
+    return callers.empty() ? nullptr : callers.front();
+  }
+
+  // Computation deduplication can share a scan body across several loops.
+  // The descriptor refers to the innermost runtime iteration, not to a
+  // particular while instruction. Any caller is representative if all of
+  // them execute this body with identical induction and trip count metadata.
+  // Never merge call-like frames: their actual arguments may differ.
+  const HloInstruction* first = callers.front();
+  for (const HloInstruction* caller : callers) {
+    if (caller->opcode() != HloOpcode::kWhile ||
+        caller->while_body() != callee ||
+        caller->raw_backend_config_string() !=
+            first->raw_backend_config_string()) {
+      return nullptr;
+    }
+  }
+  return first;
 }
 
 struct Dependencies {
@@ -914,9 +973,9 @@ std::optional<Dependencies> GetLeafDependencies(const HloInstruction* root) {
     if (instruction->opcode() == HloOpcode::kParameter) {
       results.parameters.push_back(instruction);
       const HloInstruction* caller =
-          GetUniqueCallerOrNull(instruction->parent());
+          GetOffsetAnalysisCaller(instruction->parent());
       if (!caller) {
-        VLOG(5) << "Failed to determine unique caller, aborting traversal.";
+        VLOG(5) << "Failed to determine compatible caller, aborting traversal.";
         return std::nullopt;
       }
 
@@ -1055,7 +1114,7 @@ ResolveFunctionalDependencyOnInductionVariable(const HloInstruction* instr) {
   InductionVariableFunctionalDependency result{};
   for (const HloInstruction* param : dependencies->parameters) {
     const HloComputation* callee = param->parent();
-    const HloInstruction* caller = GetUniqueCallerOrNull(callee);
+    const HloInstruction* caller = GetOffsetAnalysisCaller(callee);
     if (caller && IsCallLike(caller)) {
       // Register the parameter as a required intermediate value.
       auto& required = result.required_parameters[callee];

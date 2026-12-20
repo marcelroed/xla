@@ -2289,5 +2289,403 @@ TEST_F(DotMergerTest, NoMergeOfTaggedAndUntaggedDots) {
   EXPECT_FALSE(dot1->has_frontend_attributes());
 }
 
+TEST_F(DotMergerTest, ProfitableConcatRejectsUnprofitableMerge) {
+  // Shared activation is 16x32 (2 KB), while concatenated operands are two
+  // 32x64 tensors (16 KB total): savings/concat = 0.125x < 3.0x -> reject.
+  absl::string_view module_string = R"(
+  HloModule module
+
+  ENTRY main {
+    lhs  = f32[16,32] parameter(0)
+    rhs0 = f32[32,64] parameter(1)
+    rhs1 = f32[32,64] parameter(2)
+    dot0 = f32[16,64] dot(lhs, rhs0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    dot1 = f32[16,64] dot(lhs, rhs1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT tuple = (f32[16,64], f32[16,64]) tuple(dot0, dot1)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  DotMerger::Options opts;
+  opts.max_size_to_merge = std::numeric_limits<int64_t>::max();
+  opts.require_profitable_concat = true;
+  DotMerger pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(DotMergerTest, ProfitableConcatAcceptsHighActivationSavingsMerge) {
+  // Shared activation is 512x64 (128 KB), weights are three 64x16 (12 KB
+  // total): activation savings = 2 * 128 KB = 256 KB vs 12 KB concat (~21x).
+  absl::string_view module_string = R"(
+  HloModule module
+
+  ENTRY main {
+    x  = f32[512,64] parameter(0)
+    wq = f32[64,16] parameter(1)
+    wk = f32[64,16] parameter(2)
+    wv = f32[64,16] parameter(3)
+    q = f32[512,16] dot(x, wq), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    k = f32[512,16] dot(x, wk), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    v = f32[512,16] dot(x, wv), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT tuple = (f32[512,16], f32[512,16], f32[512,16]) tuple(q, k, v)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  ASSERT_OK_AND_ASSIGN(Literal x_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {512, 64})));
+  ASSERT_OK_AND_ASSIGN(Literal wq_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {64, 16})));
+  ASSERT_OK_AND_ASSIGN(Literal wk_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {64, 16})));
+  ASSERT_OK_AND_ASSIGN(Literal wv_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {64, 16})));
+  HloEvaluator eval_before;
+  ASSERT_OK_AND_ASSIGN(
+      Literal expected,
+      eval_before.Evaluate(*module, {&x_lit, &wq_lit, &wk_lit, &wv_lit}));
+
+  DotMerger::Options opts;
+  opts.max_size_to_merge = std::numeric_limits<int64_t>::max();
+  opts.require_profitable_concat = true;
+  DotMerger pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  int dot_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kDot) {
+      ++dot_count;
+    }
+  }
+  EXPECT_EQ(dot_count, 1);
+
+  HloEvaluator eval_after;
+  ASSERT_OK_AND_ASSIGN(
+      Literal actual,
+      eval_after.Evaluate(*module, {&x_lit, &wq_lit, &wk_lit, &wv_lit}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, actual, ErrorSpec{/*aabs=*/1e-3, 1e-3}));
+}
+
+TEST_F(DotMergerTest, ProfitableConcatAcceptsZeroCostContiguousSlices) {
+  // Even though shared (8x32) < concat (32x64), the two RHS operands are
+  // contiguous slices of a single packed weight tensor, so concat folds away
+  // at zero cost.
+  absl::string_view module_string = R"(
+  HloModule module
+
+  ENTRY main {
+    lhs = f32[8,32] parameter(0)
+    packed = f32[32,64] parameter(1)
+    w1 = f32[32,32] slice(packed), slice={[0:32], [32:64]}
+    w0 = f32[32,32] slice(packed), slice={[0:32], [0:32]}
+    dot1 = f32[8,32] dot(lhs, w1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    dot0 = f32[8,32] dot(lhs, w0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT tuple = (f32[8,32], f32[8,32]) tuple(dot0, dot1)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  ASSERT_OK_AND_ASSIGN(Literal lhs_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {8, 32})));
+  ASSERT_OK_AND_ASSIGN(Literal packed_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {32, 64})));
+  HloEvaluator eval_before;
+  ASSERT_OK_AND_ASSIGN(Literal expected,
+                       eval_before.Evaluate(*module, {&lhs_lit, &packed_lit}));
+
+  DotMerger::Options opts;
+  opts.max_size_to_merge = std::numeric_limits<int64_t>::max();
+  opts.require_profitable_concat = true;
+  DotMerger pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  // Verify concat orders slices in ascending offset [0:32], [32:64].
+  const HloInstruction* concat = nullptr;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConcatenate) {
+      concat = inst;
+      break;
+    }
+  }
+  ASSERT_NE(concat, nullptr);
+  ASSERT_EQ(concat->operand_count(), 2);
+  EXPECT_EQ(concat->operand(0)->slice_starts(1), 0);
+  EXPECT_EQ(concat->operand(1)->slice_starts(1), 32);
+
+  HloEvaluator eval_after;
+  ASSERT_OK_AND_ASSIGN(Literal actual,
+                       eval_after.Evaluate(*module, {&lhs_lit, &packed_lit}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, actual, ErrorSpec{/*aabs=*/1e-3, 1e-3}));
+}
+
+TEST_F(DotMergerTest, PreservesLoopIndexedSlabsBehindReshapes) {
+  constexpr absl::string_view hlo = R"hlo(
+  HloModule module
+  cond {
+    p = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    n = s32[] constant(4)
+    ROOT lt = pred[] compare(i, n), direction=LT
+  }
+  body {
+    p = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    s = f32[128,128] get-tuple-element(p), index=1
+    a = f32[4,16,128] get-tuple-element(p), index=2
+    b = f32[4,16,128] get-tuple-element(p), index=3
+    z = s32[] constant(0)
+    one = s32[] constant(1)
+    next = s32[] add(i, one)
+    x = f32[1,16,128] dynamic-slice(a,i,z,z), dynamic_slice_sizes={1,16,128}
+    y = f32[1,16,128] dynamic-slice(b,i,z,z), dynamic_slice_sizes={1,16,128}
+    w = f32[16,128] reshape(x)
+    q = f32[16,128] reshape(y)
+    d = f32[16,128] dot(w,s), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    e = f32[16,128] dot(q,s), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    sum = f32[16,128] add(d,e)
+    ROOT out = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) tuple(next,s,a,b,sum)
+  }
+  ENTRY main {
+    s = f32[128,128] parameter(0)
+    a = f32[4,16,128] parameter(1)
+    b = f32[4,16,128] parameter(2)
+    o = f32[16,128] parameter(3)
+    z = s32[] constant(0)
+    init = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) tuple(z,s,a,b,o)
+    loop = (s32[], f32[128,128], f32[4,16,128], f32[4,16,128], f32[16,128]) while(init), condition=cond, body=body
+    ROOT result = f32[16,128] get-tuple-element(loop), index=4
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  DotMerger::Options opts;
+  opts.max_size_to_merge = 1 << 20;
+  opts.hoist_invariant_concat_from_while = true;
+  opts.require_profitable_concat = true;
+  DotMerger guarded(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&guarded, module.get()));
+  EXPECT_FALSE(changed);
+  // The two dots are otherwise eligible, with a 4:1 activation/concat ratio.
+  opts.require_profitable_concat = false;
+  DotMerger legacy(opts);
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&legacy, module.get()));
+  EXPECT_TRUE(changed);
+}
+
+TEST_F(DotMergerTest, HoistsLoopInvariantWeightConcatOutOfWhileLoop) {
+  // Inside a while loop, sibling projections share an activation `x` and use
+  // loop-invariant weights (converted from f32 master weights to bf16).
+  // Even though activation (16x32 bf16) < weights (3x 32x32 bf16), hoisting
+  // makes the in-loop concat cost zero, so DotMerger merges all 3 dots AND
+  // hoists the convert+concatenate out of the while loop.
+  absl::string_view module_string = R"(
+  HloModule module
+
+  while_cond {
+    p = (s32[], bf16[16,32], f32[32,32], f32[32,32], f32[32,32]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    lim = s32[] constant(3)
+    ROOT lt = pred[] compare(i, lim), direction=LT
+  }
+
+  while_body {
+    p = (s32[], bf16[16,32], f32[32,32], f32[32,32], f32[32,32]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    x = bf16[16,32] get-tuple-element(p), index=1
+    wq_f32 = f32[32,32] get-tuple-element(p), index=2
+    wk_f32 = f32[32,32] get-tuple-element(p), index=3
+    wv_f32 = f32[32,32] get-tuple-element(p), index=4
+    wq = bf16[32,32] convert(wq_f32)
+    wk = bf16[32,32] convert(wk_f32)
+    wv = bf16[32,32] convert(wv_f32)
+    q = bf16[16,32] dot(x, wq), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    k = bf16[16,32] dot(x, wk), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    v = bf16[16,32] dot(x, wv), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    sum_qk = bf16[16,32] add(q, k)
+    x_next = bf16[16,32] add(sum_qk, v)
+    one = s32[] constant(1)
+    i_next = s32[] add(i, one)
+    ROOT out = (s32[], bf16[16,32], f32[32,32], f32[32,32], f32[32,32]) tuple(i_next, x_next, wq_f32, wk_f32, wv_f32)
+  }
+
+  ENTRY main {
+    x0 = bf16[16,32] parameter(0)
+    wq = f32[32,32] parameter(1)
+    wk = f32[32,32] parameter(2)
+    wv = f32[32,32] parameter(3)
+    zero = s32[] constant(0)
+    init = (s32[], bf16[16,32], f32[32,32], f32[32,32], f32[32,32]) tuple(zero, x0, wq, wk, wv)
+    loop = (s32[], bf16[16,32], f32[32,32], f32[32,32], f32[32,32]) while(init), condition=while_cond, body=while_body
+    ROOT res = bf16[16,32] get-tuple-element(loop), index=1
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  ASSERT_OK_AND_ASSIGN(Literal x0_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(BF16, {16, 32})));
+  ASSERT_OK_AND_ASSIGN(Literal wq_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {32, 32})));
+  ASSERT_OK_AND_ASSIGN(Literal wk_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {32, 32})));
+  ASSERT_OK_AND_ASSIGN(Literal wv_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {32, 32})));
+  HloEvaluator eval_before;
+  ASSERT_OK_AND_ASSIGN(
+      Literal expected,
+      eval_before.Evaluate(*module, {&x0_lit, &wq_lit, &wk_lit, &wv_lit}));
+
+  DotMerger::Options opts;
+  opts.max_size_to_merge = std::numeric_limits<int64_t>::max();
+  opts.require_profitable_concat = true;
+  opts.hoist_invariant_concat_from_while = true;
+  DotMerger pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  const HloComputation* body = module->GetComputationWithName("while_body");
+  ASSERT_NE(body, nullptr);
+  int body_dots = 0;
+  int body_concats = 0;
+  for (const HloInstruction* inst : body->instructions()) {
+    if (inst->opcode() == HloOpcode::kDot) ++body_dots;
+    if (inst->opcode() == HloOpcode::kConcatenate) ++body_concats;
+  }
+  EXPECT_EQ(body_dots, 1);
+  EXPECT_EQ(body_concats, 0);
+
+  int entry_concats = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kConcatenate) ++entry_concats;
+  }
+  EXPECT_EQ(entry_concats, 1);
+
+  HloEvaluator eval_after;
+  ASSERT_OK_AND_ASSIGN(
+      Literal actual,
+      eval_after.Evaluate(*module, {&x0_lit, &wq_lit, &wk_lit, &wv_lit}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, actual, ErrorSpec{/*aabs=*/5e-2, 5e-2}));
+}
+
+TEST_F(DotMergerTest, HoistsInvariantConcatOutOfNestedWhileLoops) {
+  absl::string_view module_string = R"(
+  HloModule module
+
+  inner_cond {
+    p = (s32[], f32[8,16], f32[16,16], f32[16,16]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    lim = s32[] constant(2)
+    ROOT lt = pred[] compare(i, lim), direction=LT
+  }
+
+  inner_body {
+    p = (s32[], f32[8,16], f32[16,16], f32[16,16]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    x = f32[8,16] get-tuple-element(p), index=1
+    w0 = f32[16,16] get-tuple-element(p), index=2
+    w1 = f32[16,16] get-tuple-element(p), index=3
+    d0 = f32[8,16] dot(x, w0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    d1 = f32[8,16] dot(x, w1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    x_next = f32[8,16] add(d0, d1)
+    one = s32[] constant(1)
+    i_next = s32[] add(i, one)
+    ROOT out = (s32[], f32[8,16], f32[16,16], f32[16,16]) tuple(i_next, x_next, w0, w1)
+  }
+
+  outer_cond {
+    p = (s32[], f32[8,16], f32[16,16], f32[16,16]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    lim = s32[] constant(2)
+    ROOT lt = pred[] compare(i, lim), direction=LT
+  }
+
+  outer_body {
+    p = (s32[], f32[8,16], f32[16,16], f32[16,16]) parameter(0)
+    i = s32[] get-tuple-element(p), index=0
+    x = f32[8,16] get-tuple-element(p), index=1
+    w0 = f32[16,16] get-tuple-element(p), index=2
+    w1 = f32[16,16] get-tuple-element(p), index=3
+    zero = s32[] constant(0)
+    inner_init = (s32[], f32[8,16], f32[16,16], f32[16,16]) tuple(zero, x, w0, w1)
+    inner_loop = (s32[], f32[8,16], f32[16,16], f32[16,16]) while(inner_init), condition=inner_cond, body=inner_body
+    x_next = f32[8,16] get-tuple-element(inner_loop), index=1
+    one = s32[] constant(1)
+    i_next = s32[] add(i, one)
+    ROOT out = (s32[], f32[8,16], f32[16,16], f32[16,16]) tuple(i_next, x_next, w0, w1)
+  }
+
+  ENTRY main {
+    x0 = f32[8,16] parameter(0)
+    w0 = f32[16,16] parameter(1)
+    w1 = f32[16,16] parameter(2)
+    zero = s32[] constant(0)
+    init = (s32[], f32[8,16], f32[16,16], f32[16,16]) tuple(zero, x0, w0, w1)
+    loop = (s32[], f32[8,16], f32[16,16], f32[16,16]) while(init), condition=outer_cond, body=outer_body
+    ROOT res = f32[8,16] get-tuple-element(loop), index=1
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  ASSERT_OK_AND_ASSIGN(Literal x0_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {8, 16})));
+  ASSERT_OK_AND_ASSIGN(Literal w0_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {16, 16})));
+  ASSERT_OK_AND_ASSIGN(Literal w1_lit,
+                       MakeFakeLiteral(ShapeUtil::MakeShape(F32, {16, 16})));
+  HloEvaluator eval_before;
+  ASSERT_OK_AND_ASSIGN(
+      Literal expected,
+      eval_before.Evaluate(*module, {&x0_lit, &w0_lit, &w1_lit}));
+
+  DotMerger::Options opts;
+  opts.max_size_to_merge = std::numeric_limits<int64_t>::max();
+  opts.require_profitable_concat = true;
+  opts.hoist_invariant_concat_from_while = true;
+  DotMerger pass(opts);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  auto count_concats = [](const HloComputation* c) {
+    int n = 0;
+    for (const HloInstruction* inst : c->instructions()) {
+      if (inst->opcode() == HloOpcode::kConcatenate) ++n;
+    }
+    return n;
+  };
+  EXPECT_EQ(count_concats(module->GetComputationWithName("inner_body")), 0);
+  EXPECT_EQ(count_concats(module->GetComputationWithName("outer_body")), 0);
+  EXPECT_EQ(count_concats(module->entry_computation()), 1);
+
+  HloEvaluator eval_after;
+  ASSERT_OK_AND_ASSIGN(
+      Literal actual, eval_after.Evaluate(*module, {&x0_lit, &w0_lit, &w1_lit}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Near(expected, actual, ErrorSpec{/*aabs=*/1e-3, 1e-3}));
+}
+
+TEST_F(DotMergerTest, ZeroThresholdIsNoOp) {
+  absl::string_view module_string = R"(
+  HloModule module
+
+  ENTRY main {
+    x  = f32[512,64] parameter(0)
+    w0 = f32[64,16] parameter(1)
+    w1 = f32[64,16] parameter(2)
+    d0 = f32[512,16] dot(x, w0), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    d1 = f32[512,16] dot(x, w1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    ROOT tuple = (f32[512,16], f32[512,16]) tuple(d0, d1)
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  DotMerger pass(/*max_size_to_merge=*/0);
+  ASSERT_OK_AND_ASSIGN(bool changed, this->RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
+}
+
 }  // namespace
 }  // namespace xla

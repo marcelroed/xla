@@ -160,5 +160,72 @@ INSTANTIATE_TEST_SUITE_P(
                           std::get<1>(info.param), "_to_",
                           std::get<2>(info.param));
     });
+
+TEST_F(SimplifyFPConversionsTest, PreservesBF16ResidualSubtraction) {
+  const absl::string_view kModuleStr = R"hlo(
+    HloModule test
+    ENTRY entry {
+      x = f32[4,4] parameter(0)
+      hi = bf16[4,4] convert(x)
+      hi_f32 = f32[4,4] convert(hi)
+      rest = f32[4,4] subtract(x, hi_f32)
+      mid = bf16[4,4] convert(rest)
+      mid_f32 = f32[4,4] convert(mid)
+      lo_f32 = f32[4,4] subtract(rest, mid_f32)
+      lo = bf16[4,4] convert(lo_f32)
+      ROOT ret = (bf16[4,4], bf16[4,4], bf16[4,4]) tuple(hi, mid, lo)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  const HloInstruction* rest = FindInstruction(module.get(), "rest");
+  ASSERT_NE(rest, nullptr);
+  EXPECT_THAT(rest, op::Subtract(op::Parameter(0),
+                                 op::Convert(op::Convert(op::Parameter(0)))));
+}
+
+TEST_F(SimplifyFPConversionsTest, PreservesResidualInNegatedAddAndCompare) {
+  const absl::string_view kModuleStr = R"hlo(
+    HloModule test
+    ENTRY entry {
+      x = f32[4,4] parameter(0)
+      hi = bf16[4,4] convert(x)
+      hi_f32 = f32[4,4] convert(hi)
+      neg_hi = f32[4,4] negate(hi_f32)
+      res_add = f32[4,4] add(x, neg_hi)
+      c0 = f16[4,4] convert(x)
+      c1 = f32[4,4] convert(c0)
+      cmp = pred[4,4] compare(x, c1), direction=EQ
+      ROOT ret = (f32[4,4], pred[4,4]) tuple(res_add, cmp)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(SimplifyFPConversionsTest, SimplifiesLosslessBF16RoundTripInSubtract) {
+  const absl::string_view kModuleStr = R"hlo(
+    HloModule test
+    ENTRY entry {
+      x = bf16[4,4] parameter(0)
+      wide = f32[4,4] convert(x)
+      back = bf16[4,4] convert(wide)
+      ROOT sub = bf16[4,4] subtract(x, back)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+
+  SimplifyFPConversions simplifier;
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Subtract(op::Parameter(0), op::Parameter(0)));
+}
 }  // namespace
 }  // namespace xla
