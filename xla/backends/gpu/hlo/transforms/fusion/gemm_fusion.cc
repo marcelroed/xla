@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/utils/dot_utils.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/analysis/shape_tracker.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -81,6 +82,140 @@ namespace xla {
 namespace gpu {
 
 namespace {
+
+bool IsStandardFpType(PrimitiveType type) {
+  return type == PrimitiveType::F16 || type == PrimitiveType::BF16 ||
+         type == PrimitiveType::F32;
+}
+
+bool IsStandardCublasLtAlgorithm(PrecisionConfig::Algorithm algorithm) {
+  switch (algorithm) {
+    case PrecisionConfig::ALG_UNSET:
+    case PrecisionConfig::ALG_DOT_BF16_BF16_F32:
+    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X3:
+    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X6:
+    case PrecisionConfig::ALG_DOT_BF16_BF16_F32_X9:
+    case PrecisionConfig::ALG_DOT_F16_F16_F32:
+    case PrecisionConfig::ALG_DOT_F32_F32_F32:
+    case PrecisionConfig::ALG_DOT_TF32_TF32_F32:
+    case PrecisionConfig::ALG_DOT_TF32_TF32_F32_X3:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Returns true if `operand` is fed by a dequantization convert from a sub-byte,
+// integer, or FP8/FP4 type (e.g. S4/U4/S8/U8/F8 -> BF16/F16), where Triton
+// GEMM fusion is needed to dequantize in registers rather than materializing
+// the widened tensor in HBM.
+bool HasQuantizedDequantProducer(const HloInstruction* operand) {
+  constexpr int kMaxWalkDepth = 8;
+  const HloInstruction* curr = operand;
+  for (int depth = 0; depth < kMaxWalkDepth && curr != nullptr; ++depth) {
+    if (curr->operand_count() == 0) {
+      return false;
+    }
+    switch (curr->opcode()) {
+      case HloOpcode::kBitcast:
+      case HloOpcode::kReshape:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kSlice:
+      case HloOpcode::kDynamicSlice:
+      case HloOpcode::kBroadcast:
+        curr = curr->operand(0);
+        break;
+      case HloOpcode::kConvert: {
+        const PrimitiveType src_type = curr->operand(0)->shape().element_type();
+        return src_type != PrimitiveType::F16 &&
+               src_type != PrimitiveType::BF16 &&
+               src_type != PrimitiveType::F32 &&
+               src_type != PrimitiveType::F64;
+      }
+      case HloOpcode::kMultiply: {
+        // Subchannel dequantization pattern: multiply(convert(int4/int8), scale).
+        if (curr->user_count() == 1 && curr->operand_count() == 2) {
+          for (const HloInstruction* op : curr->operands()) {
+            const HloInstruction* inner = op;
+            int inner_depth = 0;
+            while (inner_depth++ < kMaxWalkDepth && inner->operand_count() > 0 &&
+                   HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                                    HloOpcode::kTranspose,
+                                    HloOpcode::kBroadcast>(inner)) {
+              inner = inner->operand(0);
+            }
+            if (inner->opcode() == HloOpcode::kConvert &&
+                inner->operand_count() > 0) {
+              const PrimitiveType src_type =
+                  inner->operand(0)->shape().element_type();
+              if (src_type != PrimitiveType::F16 &&
+                  src_type != PrimitiveType::BF16 &&
+                  src_type != PrimitiveType::F32 &&
+                  src_type != PrimitiveType::F64) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
+// Route standard Ampere through Hopper dots to precompiled cuBLASLt
+// kernels. Leave quantized inputs available for Triton dequantization.
+bool ShouldPreferCublasLtForDot(
+    const HloInstruction& instr,
+    const se::DeviceDescription& device_description) {
+  if (!FastAutotuneEnabled() || instr.opcode() != HloOpcode::kDot) {
+    return false;
+  }
+  const auto* cuda_cc =
+      device_description.gpu_compute_capability().cuda_compute_capability();
+  if (cuda_cc == nullptr || !cuda_cc->IsAtLeastAmpere() ||
+      cuda_cc->IsAtLeastBlackwell()) {
+    return false;
+  }
+  const HloModule* module = instr.GetModule();
+  if (module != nullptr &&
+      module->config()
+          .debug_options()
+          .xla_gpu_experimental_disable_binary_libraries()) {
+    return false;
+  }
+  const auto* dot = Cast<HloDotInstruction>(&instr);
+  const Shape& lhs_shape = dot->operand(0)->shape();
+  const Shape& rhs_shape = dot->operand(1)->shape();
+  const Shape& out_shape = dot->shape();
+  if (!lhs_shape.IsArray() || !rhs_shape.IsArray() || !out_shape.IsArray() ||
+      lhs_shape.is_dynamic() || rhs_shape.is_dynamic() ||
+      out_shape.is_dynamic()) {
+    return false;
+  }
+  const PrimitiveType lhs_type = lhs_shape.element_type();
+  const PrimitiveType rhs_type = rhs_shape.element_type();
+  const PrimitiveType out_type = out_shape.element_type();
+  if (lhs_type != rhs_type || !IsStandardFpType(lhs_type) ||
+      !IsStandardFpType(out_type)) {
+    return false;
+  }
+  if (lhs_type == PrimitiveType::F32 && out_type != PrimitiveType::F32) {
+    return false;
+  }
+  if ((lhs_type == PrimitiveType::BF16 && out_type == PrimitiveType::F16) ||
+      (lhs_type == PrimitiveType::F16 && out_type == PrimitiveType::BF16)) {
+    return false;
+  }
+  if (!IsStandardCublasLtAlgorithm(dot->precision_config().algorithm())) {
+    return false;
+  }
+  return !HasQuantizedDequantProducer(dot->operand(0)) &&
+         !HasQuantizedDequantProducer(dot->operand(1));
+}
 
 // Difference of input and output data volumes of an instruction.
 std::optional<int64_t> InputMinusOutputBytes(const HloInstruction& hlo) {
@@ -302,6 +437,31 @@ bool IncludeInSearchSpace(const HloInstruction& instr,
          IsTritonSupportedInstructionForFusion(instr, gpu_version);
 }
 
+bool IsBinaryElementwiseOfBroadcastParamOrConst(const HloInstruction& hlo);
+
+// Conservative pre-filter matching ShouldFuseOperand: instructions failing this
+// check can never be fused into a GEMM prologue, so FusionSearchSpace does not
+// need to recursively clone their upstream subgraphs.
+bool CanFuseAsPrologue(const HloInstruction& instr) {
+  switch (instr.opcode()) {
+    case HloOpcode::kBitcast:
+    case HloOpcode::kReshape:
+    case HloOpcode::kTranspose:
+    case HloOpcode::kConcatenate:
+    case HloOpcode::kDynamicSlice:
+      return true;
+    case HloOpcode::kPower:
+      if (instr.user_count() > 1) {
+        return false;
+      }
+      break;
+    default:
+      break;
+  }
+  return IsBinaryElementwiseOfBroadcastParamOrConst(instr) ||
+         IsInputWorthFusing(instr);
+}
+
 HloInstruction* CreateBitcastWithShape(Shape shape,
                                        HloInstruction& new_operand) {
   CopyElementType(new_operand.shape(), &shape);
@@ -326,13 +486,15 @@ class FusionSearchSpace {
     // Find the highest suitable user of the dot to be the root of the
     // fusion.
     HloInstruction* fusion_output = dot;
+    epilogue_chain_.insert(dot);
     while (fusion_output->user_count() == 1 &&
            IncludeInSearchSpace(*fusion_output->users()[0], gpu_version)) {
       fusion_output = fusion_output->users()[0];
+      epilogue_chain_.insert(fusion_output);
     }
     // Starting from the root of the fusion, fuse upwards.
-    HloInstruction* cloned_output =
-        FuseOperandsRecursively(fusion_output, builder, gpu_version);
+    HloInstruction* cloned_output = FuseOperandsRecursively(
+        fusion_output, builder, gpu_version, SearchMode::kEpilogue);
     entry_ = module_->AddEntryComputation(builder.Build(cloned_output));
   }
 
@@ -372,10 +534,33 @@ class FusionSearchSpace {
   absl::StatusOr<HloInstruction*> SinkBitcast(HloInstruction* instr);
 
  private:
+  enum class SearchMode {
+    kEpilogue,
+    kEpilogueSideInput,
+    kPrologue,
+  };
+
+  HloInstruction* MakeParameter(HloInstruction* instr,
+                                HloComputation::Builder& builder) {
+    if (auto it = original_to_fused_.find(instr);
+        it != original_to_fused_.end()) {
+      return it->second;
+    }
+    VLOG(10) << "Not including in search space: " << instr->ToString();
+    HloInstruction* param =
+        builder.AddInstruction(HloInstruction::CreateParameter(
+            inputs_.size(), instr->shape(),
+            absl::StrCat("parameter_", inputs_.size())));
+    inputs_.push_back(instr);
+    original_to_fused_[instr] = param;
+    fused_to_original_[param] = instr;
+    return param;
+  }
+
   // Recursive DFS to create maximum possible fusion.
   HloInstruction* FuseOperandsRecursively(
       HloInstruction* instr, HloComputation::Builder& builder,
-      const se::GpuComputeCapability& gpu_version);
+      const se::GpuComputeCapability& gpu_version, SearchMode mode);
   // A module containing the search space. Each op is cloned and can be mapped
   // to the original HLO with `fused_to_original`.
   std::unique_ptr<HloModule> module_;
@@ -384,6 +569,8 @@ class FusionSearchSpace {
   std::vector<HloInstruction*> inputs_;
   // The entry computation of the module.
   HloComputation* entry_ = nullptr;
+  // Instructions on the single-user epilogue chain starting from original_dot_.
+  absl::flat_hash_set<const HloInstruction*> epilogue_chain_;
   // Maps between original and search space instructions.
   absl::flat_hash_map<HloInstruction*, HloInstruction*> original_to_fused_;
   // Maps between search space and original instructions.
@@ -396,7 +583,7 @@ class FusionSearchSpace {
 
 HloInstruction* FusionSearchSpace::FuseOperandsRecursively(
     HloInstruction* instr, HloComputation::Builder& builder,
-    const se::GpuComputeCapability& gpu_version) {
+    const se::GpuComputeCapability& gpu_version, SearchMode mode) {
   if (auto it = original_to_fused_.find(instr);
       it != original_to_fused_.end()) {
     // We have already processed this instruction. Return the corresponding
@@ -404,14 +591,32 @@ HloInstruction* FusionSearchSpace::FuseOperandsRecursively(
     return it->second;
   }
 
-  if (instr == original_dot_ || IncludeInSearchSpace(*instr, gpu_version)) {
+  if (mode == SearchMode::kEpilogue) {
     VLOG(10) << "Including in search space: " << instr->ToString();
-    // Found a candidate to fuse - recurse on its operands.
-    std::vector<HloInstruction*> new_operands;
-    new_operands.reserve(instr->operand_count());
-    for (HloInstruction* operand : instr->operands()) {
-      new_operands.push_back(
-          FuseOperandsRecursively(operand, builder, gpu_version));
+    std::vector<HloInstruction*> new_operands(instr->operand_count(), nullptr);
+    if (instr == original_dot_) {
+      for (int64_t i = 0; i < instr->operand_count(); ++i) {
+        new_operands[i] = FuseOperandsRecursively(
+            instr->mutable_operand(i), builder, gpu_version,
+            SearchMode::kPrologue);
+      }
+    } else {
+      // Visit the epilogue chain operand first so the dot's prologue is cloned
+      // before any shared epilogue side inputs.
+      for (int64_t i = 0; i < instr->operand_count(); ++i) {
+        HloInstruction* operand = instr->mutable_operand(i);
+        if (epilogue_chain_.contains(operand)) {
+          new_operands[i] = FuseOperandsRecursively(
+              operand, builder, gpu_version, SearchMode::kEpilogue);
+        }
+      }
+      for (int64_t i = 0; i < instr->operand_count(); ++i) {
+        if (new_operands[i] == nullptr) {
+          new_operands[i] = FuseOperandsRecursively(
+              instr->mutable_operand(i), builder, gpu_version,
+              SearchMode::kEpilogueSideInput);
+        }
+      }
     }
     HloInstruction* cloned = builder.AddInstruction(
         instr->CloneWithNewOperands(instr->shape(), new_operands));
@@ -420,16 +625,78 @@ HloInstruction* FusionSearchSpace::FuseOperandsRecursively(
     return cloned;
   }
 
-  // Boundary reached: create a parameter.
-  VLOG(10) << "Not including in search space: " << instr->ToString();
-  HloInstruction* param =
-      builder.AddInstruction(HloInstruction::CreateParameter(
-          inputs_.size(), instr->shape(),
-          absl::StrCat("parameter_", inputs_.size())));
-  inputs_.push_back(instr);
-  original_to_fused_[instr] = param;
-  fused_to_original_[param] = instr;
-  return param;
+  if (!IncludeInSearchSpace(*instr, gpu_version)) {
+    return MakeParameter(instr, builder);
+  }
+
+  if (mode == SearchMode::kPrologue) {
+    if (!CanFuseAsPrologue(*instr)) {
+      return MakeParameter(instr, builder);
+    }
+    VLOG(10) << "Including in search space: " << instr->ToString();
+    std::vector<HloInstruction*> new_operands;
+    new_operands.reserve(instr->operand_count());
+    for (HloInstruction* operand : instr->operands()) {
+      new_operands.push_back(FuseOperandsRecursively(
+          operand, builder, gpu_version, SearchMode::kPrologue));
+    }
+    HloInstruction* cloned = builder.AddInstruction(
+        instr->CloneWithNewOperands(instr->shape(), new_operands));
+    original_to_fused_[instr] = cloned;
+    fused_to_original_[cloned] = instr;
+    return cloned;
+  }
+
+  // SearchMode::kEpilogueSideInput:
+  // ShouldFuseUser only accepts effective parameters, broadcasts of effective
+  // parameters/scalars, or bitcast/reshape chains thereof. Preserve non-matching
+  // ops as a 1-level stub with parameter operands so ShouldFuseUser still sees
+  // a non-parameter opcode without cloning the entire upstream subgraph.
+  if (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape,
+                       HloOpcode::kBroadcast>(instr)) {
+    std::vector<HloInstruction*> new_operands;
+    new_operands.reserve(instr->operand_count());
+    for (HloInstruction* operand : instr->operands()) {
+      SearchMode child_mode = ShapeUtil::IsScalar(operand->shape())
+                                  ? SearchMode::kPrologue
+                                  : SearchMode::kEpilogueSideInput;
+      new_operands.push_back(
+          FuseOperandsRecursively(operand, builder, gpu_version, child_mode));
+    }
+    HloInstruction* cloned = builder.AddInstruction(
+        instr->CloneWithNewOperands(instr->shape(), new_operands));
+    original_to_fused_[instr] = cloned;
+    fused_to_original_[cloned] = instr;
+    return cloned;
+  }
+
+  if (ShapeUtil::IsScalar(instr->shape())) {
+    if (!CanFuseAsPrologue(*instr)) {
+      return MakeParameter(instr, builder);
+    }
+    std::vector<HloInstruction*> new_operands;
+    new_operands.reserve(instr->operand_count());
+    for (HloInstruction* operand : instr->operands()) {
+      new_operands.push_back(FuseOperandsRecursively(
+          operand, builder, gpu_version, SearchMode::kPrologue));
+    }
+    HloInstruction* cloned = builder.AddInstruction(
+        instr->CloneWithNewOperands(instr->shape(), new_operands));
+    original_to_fused_[instr] = cloned;
+    fused_to_original_[cloned] = instr;
+    return cloned;
+  }
+
+  std::vector<HloInstruction*> stub_operands;
+  stub_operands.reserve(instr->operand_count());
+  for (HloInstruction* operand : instr->operands()) {
+    stub_operands.push_back(MakeParameter(operand, builder));
+  }
+  HloInstruction* cloned = builder.AddInstruction(
+      instr->CloneWithNewOperands(instr->shape(), stub_operands));
+  original_to_fused_[instr] = cloned;
+  fused_to_original_[cloned] = instr;
+  return cloned;
 }
 
 // Returns true if all users of the parameter are bitcast or reshape
@@ -1464,13 +1731,13 @@ FusionSearchSpace::GetOrCreateOriginalInstruction(
 // it fuses tileable operands using BFS. Then it fuses tileable users and their
 // operands until it reaches the root of the search space.
 absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
-    FusionSearchSpace& fusion_search_space, absl::string_view name) {
+    FusionSearchSpace& fusion_search_space, mlir::MLIRContext& mlir_context,
+    absl::string_view name) {
   const se::DeviceDescription& device_description =
       fusion_search_space.device_description();
   HloInstruction* original_dot = fusion_search_space.original_dot();
   HloInstruction* dot =
       fusion_search_space.original_to_fused().at(original_dot);
-  mlir::MLIRContext mlir_context;
   if (!CanTile(mlir_context, *HloFusionAdaptor::ForInstruction(dot),
                device_description)) {
     return FusionDecision::Forbid("Cannot tile the dot instruction.");
@@ -1586,7 +1853,7 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateTileableFusion(
 // Creates a GEMM fusion around a dot-like instruction (kDot or kScaledDot).
 absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
     HloInstruction& dot, const se::DeviceDescription& device_description,
-    absl::string_view name) {
+    mlir::MLIRContext& mlir_context, absl::string_view name) {
   CHECK((HloPredicateIsOp<HloOpcode::kDot, HloOpcode::kScaledDot>(&dot)))
       << dot.ToString();
   VLOG(3) << "Creating dot fusion around dot: " << dot.ToString();
@@ -1594,20 +1861,27 @@ absl::StatusOr<std::variant<Fusion, FusionDecision>> CreateDotFusion(
   VLOG(3) << "Found fusion search space: \n"
           << fusion_search_space.entry()->ToString();
 
-  return CreateTileableFusion(fusion_search_space, name);
+  return CreateTileableFusion(fusion_search_space, mlir_context, name);
 }
 
 // Extracts into fused computations parts of HLO graph including dot()
 // operations that can target the triton GEMM emitter.
 class GemmFusionVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit GemmFusionVisitor(const se::DeviceDescription& device_description)
-      : device_description_(device_description) {}
+  GemmFusionVisitor(const se::DeviceDescription& device_description,
+                    mlir::MLIRContext& mlir_context)
+      : device_description_(device_description), mlir_context_(mlir_context) {}
   // Checks that a dot() should be targeting the triton GEMM emitter;
   // if so - fuses all its compatible inputs and outputs as a new computation
   // and replaces the original dot() with a call to the computation.
   absl::Status HandleDot(HloInstruction* dot) override {
     CHECK_EQ(dot->opcode(), HloOpcode::kDot);
+
+    if (ShouldPreferCublasLtForDot(*dot, device_description_)) {
+      VLOG(3) << "Fast autotune: preferring cuBLASLt for standard dot: "
+              << dot->ToString();
+      return absl::OkStatus();
+    }
 
     int64_t gemm_rewrite_size_threshold =
         dot->GetModule()
@@ -1631,7 +1905,7 @@ class GemmFusionVisitor : public DfsHloRewriteVisitor {
     std::string fusion_name = absl::StrCat("gemm_fusion_", dot->name());
     ABSL_ASSIGN_OR_RETURN(
         auto fusion_or_decision,
-        CreateDotFusion(*dot, device_description_,
+        CreateDotFusion(*dot, device_description_, mlir_context_,
                         absl::StrCat(fusion_name, "_computation")));
 
     if (std::holds_alternative<FusionDecision>(fusion_or_decision)) {
@@ -1650,7 +1924,7 @@ class GemmFusionVisitor : public DfsHloRewriteVisitor {
     std::string fusion_name = absl::StrCat("gemm_fusion_", scaled_dot->name());
     ABSL_ASSIGN_OR_RETURN(
         auto fusion_or_decision,
-        CreateDotFusion(*scaled_dot, device_description_,
+        CreateDotFusion(*scaled_dot, device_description_, mlir_context_,
                         absl::StrCat(fusion_name, "_computation")));
     if (std::holds_alternative<FusionDecision>(fusion_or_decision)) {
       VLOG(3) << "Not fusing: "
@@ -1699,20 +1973,35 @@ class GemmFusionVisitor : public DfsHloRewriteVisitor {
   }
 
   const se::DeviceDescription& device_description_;
+  mlir::MLIRContext& mlir_context_;
 };
 
 absl::StatusOr<bool> RunOnComputation(
     HloComputation* computation,
-    const se::DeviceDescription& device_description) {
-  GemmFusionVisitor visitor(device_description);
+    const se::DeviceDescription& device_description,
+    std::unique_ptr<mlir::MLIRContext>& mlir_context) {
   // Collect the dots up front: fusing an epilogue can remove an unvisited
   // operand (e.g. bitcast(other_dot)), hiding other dots from a DFS traversal.
   std::vector<HloInstruction*> dots;
   for (HloInstruction* instruction : computation->MakeInstructionPostOrder()) {
     if (HloPredicateIsOp<HloOpcode::kDot, HloOpcode::kScaledDot>(instruction)) {
+      if (ShouldPreferCublasLtForDot(*instruction, device_description)) {
+        VLOG(3) << "Fast autotune: preferring cuBLASLt for standard dot: "
+                << instruction->ToString();
+        continue;
+      }
       dots.push_back(instruction);
     }
   }
+  if (dots.empty()) {
+    return false;
+  }
+  if (mlir_context == nullptr) {
+    mlir_context = std::make_unique<mlir::MLIRContext>(
+        mlir::MLIRContext::Threading::DISABLED);
+    mlir_context->disableMultithreading();
+  }
+  GemmFusionVisitor visitor(device_description, *mlir_context);
   for (HloInstruction* dot : dots) {
     ABSL_RETURN_IF_ERROR(dot->Visit(&visitor));
   }
@@ -1727,11 +2016,14 @@ absl::StatusOr<bool> GemmFusion::RunImpl(
   ABSL_RETURN_IF_ERROR(EnsureTritonSupportsComputeCapability(
       device_description_.gpu_compute_capability()));
 
+  std::unique_ptr<mlir::MLIRContext> mlir_context;
+
   bool changed = false;
   for (HloComputation* computation :
        GetFusibleComputations(*module, execution_threads)) {
-    ABSL_ASSIGN_OR_RETURN(bool result,
-                          RunOnComputation(computation, device_description_));
+    ABSL_ASSIGN_OR_RETURN(
+        bool result,
+        RunOnComputation(computation, device_description_, mlir_context));
     changed |= result;
   }
   return changed;

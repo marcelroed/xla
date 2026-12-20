@@ -49,7 +49,8 @@ class HloAliasAnalysis {
   // passthrough instructions).
   static absl::StatusOr<std::unique_ptr<HloAliasAnalysis>> Run(
       const HloModule* module, const AliasInfo* alias_info,
-      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr);
+      HloDataflowAnalysis::PassthroughPredicate is_passthrough = nullptr,
+      bool skip_fusion_computations = false);
 
   std::string ToString() const;
 

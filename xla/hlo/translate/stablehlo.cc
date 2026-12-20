@@ -204,6 +204,17 @@ absl::Status ConvertStablehloToHloProto(mlir::ModuleOp module,
                                             /*run_canonicalizer=*/true);
 }
 
+absl::Status ConvertStablehloToHloProtoWithOptions(mlir::ModuleOp module,
+                                                   xla::HloProto* hlo_proto,
+                                                   bool use_tuple_args,
+                                                   bool return_tuple) {
+  if (!module) return absl::InvalidArgumentError("Module is null");
+
+  return ConvertStablehloToHloProtoInternal(module, hlo_proto, use_tuple_args,
+                                            return_tuple,
+                                            /*run_canonicalizer=*/true);
+}
+
 absl::Status ConvertStablehloWithManyArgsToHloProto(mlir::ModuleOp module,
                                                     xla::HloProto* hlo_proto,
                                                     bool use_tuple_args) {

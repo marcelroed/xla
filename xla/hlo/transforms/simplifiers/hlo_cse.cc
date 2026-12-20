@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -54,13 +56,14 @@ namespace {
 template <bool kIsLayoutSensitive>
 absl::StatusOr<bool> CombineConstants(
     HloComputation* computation,
-    absl::AnyInvocable<bool(const HloInstruction*)> should_combine_constant) {
+    absl::AnyInvocable<bool(const HloInstruction*)>& should_combine_constant) {
   // Map from the literal hash of a constant or the shape hash of an iota all
   // equivalent instructions. This avoids extreme quadratic behavior with many
-  // scalar constants.
+  // scalar constants. Lazily populated only when >= 2 eligible constants exist.
   absl::flat_hash_map<CseConstantKey<kIsLayoutSensitive>,
                       HloConstantInstruction*>
       constants;
+  HloConstantInstruction* first_constant = nullptr;
   int64_t combined = 0;
   auto inst_it = computation->instructions().begin();
   while (inst_it != computation->instructions().end()) {
@@ -70,20 +73,33 @@ absl::StatusOr<bool> CombineConstants(
     // invalidated due to deletion.
     ++inst_it;
 
+    auto* constant_inst = DynCast<HloConstantInstruction>(instruction);
+    if (constant_inst == nullptr) {
+      continue;
+    }
+
     if (should_combine_constant != nullptr &&
         !should_combine_constant(instruction)) {
       continue;
     }
 
+    if (first_constant == nullptr) {
+      first_constant = constant_inst;
+      continue;
+    }
+    if (constants.empty()) {
+      constants.emplace(CseConstantKey<kIsLayoutSensitive>{
+                            first_constant->literal(), first_constant->shape()},
+                        first_constant);
+    }
+
     HloInstruction* match = nullptr;
-    if (auto* constant_inst = DynCast<HloConstantInstruction>(instruction)) {
-      auto [it, did_insert] = constants.insert(
-          {CseConstantKey<kIsLayoutSensitive>{constant_inst->literal(),
-                                              constant_inst->shape()},
-           constant_inst});
-      if (!did_insert) {
-        match = it->second;
-      }
+    auto [it, did_insert] = constants.insert(
+        {CseConstantKey<kIsLayoutSensitive>{constant_inst->literal(),
+                                            constant_inst->shape()},
+         constant_inst});
+    if (!did_insert) {
+      match = it->second;
     }
 
     if (match != nullptr) {
@@ -126,7 +142,7 @@ bool IsFreshRaggedAllToAllOutputBuffer(const HloInstruction* instruction) {
 // operands of an instruction into account. For the purposes of CSEs, two
 // instructions that have different operands are never equivalent, so
 // disambiguating by operands is always useful - but not always sufficient.
-struct CseKey {
+struct CseInstructionRef {
   template <typename H>
   static H HashInstruction(H h, const HloInstruction* instruction,
                            bool hash_operands) {
@@ -145,15 +161,18 @@ struct CseKey {
       return H::combine(std::move(h), window_dims.size());
     };
 
-    auto result_accuracy_hash = [](H h, const ResultAccuracy& result_accuracy) {
+    if (instruction->has_result_accuracy()) {
+      const ResultAccuracy& result_accuracy = instruction->result_accuracy();
       if (result_accuracy.has_tolerance()) {
-        return H::combine(std::move(h), result_accuracy.tolerance().atol(),
-                          result_accuracy.tolerance().rtol(),
-                          result_accuracy.tolerance().ulps());
+        h = H::combine(std::move(h), result_accuracy.tolerance().atol(),
+                       result_accuracy.tolerance().rtol(),
+                       result_accuracy.tolerance().ulps());
+      } else {
+        h = H::combine(std::move(h), result_accuracy.mode());
       }
-      return H::combine(std::move(h), result_accuracy.mode());
-    };
-    h = result_accuracy_hash(std::move(h), instruction->result_accuracy());
+    } else {
+      h = H::combine(std::move(h), ResultAccuracy::DEFAULT);
+    }
 
     // Hash operands, ignoring operand order on commutative ops.
     if (hash_operands) {
@@ -184,11 +203,13 @@ struct CseKey {
       }
     }
 
-    for (auto c : instruction->called_computations()) {
-      h = H::combine(std::move(h), c->root_instruction()->opcode());
+    if (HloInstruction::MightHaveCalledComputations(instruction->opcode())) {
+      for (auto c : instruction->called_computations()) {
+        h = H::combine(std::move(h), c->root_instruction()->opcode());
+      }
     }
     switch (instruction->opcode()) {
-      case HloOpcode::kFusion:
+      case HloOpcode::kFusion: {
         // The return post-order for two equal computations will always be the
         // same, since it's determined purely by operand order, so we should
         // never expect to hash two equal computations to different values. Note
@@ -200,19 +221,78 @@ struct CseKey {
         // HloComputation::MakeInstructionPostOrder() can depend on insertion
         // order if dead instructions are present, which is why we use
         // MakeInstructionPostOrderFrom() on the root.
-        for (const HloInstruction* fused_instruction :
-             instruction->fused_instructions_computation()
-                 ->MakeInstructionPostOrderFrom(
-                     *instruction->fused_instructions_computation()
-                          ->root_instruction())) {
-          // Internal instructions of equivalent fusions belong to different
-          // HloComputations (whose IDs are encoded into
-          // HloInstruction::unique_id()), so we can only hash operand
-          // unique_ids for top-level instructions.
-          h = HashInstruction(std::move(h), fused_instruction,
-                              /*hash_operands=*/false);
+        const HloComputation* fused_comp =
+            instruction->fused_instructions_computation();
+        HloInstruction* fused_root = fused_comp->root_instruction();
+        // Zero-allocation fast path for small fusions without control
+        // dependencies (computes deterministic operand-order post-order on the
+        // stack without heap-allocating MakeInstructionPostOrderFrom). Depends
+        // only on the live subgraph reachable from fused_root so dead
+        // instructions cannot change the hash.
+        constexpr int kSmallFusionLimit = 32;
+        bool hashed_fast = false;
+        if (!fused_root->HasControlDependencies()) {
+          struct DfsFrame {
+            const HloInstruction* inst;
+            int64_t next_operand;
+          };
+          DfsFrame stack[kSmallFusionLimit];
+          const HloInstruction* visited[kSmallFusionLimit];
+          const HloInstruction* post_order[kSmallFusionLimit];
+          int stack_size = 0;
+          int visited_size = 0;
+          int post_order_size = 0;
+          bool fallback = false;
+          stack[stack_size++] = {fused_root, 0};
+          visited[visited_size++] = fused_root;
+          while (stack_size > 0) {
+            DfsFrame& top = stack[stack_size - 1];
+            const HloInstruction* curr = top.inst;
+            if (top.next_operand < curr->operand_count()) {
+              const HloInstruction* op = curr->operand(top.next_operand++);
+              bool seen = false;
+              for (int i = 0; i < visited_size; ++i) {
+                if (visited[i] == op) {
+                  seen = true;
+                  break;
+                }
+              }
+              if (!seen) {
+                if (op->HasControlDependencies() ||
+                    visited_size >= kSmallFusionLimit ||
+                    stack_size >= kSmallFusionLimit) {
+                  fallback = true;
+                  break;
+                }
+                visited[visited_size++] = op;
+                stack[stack_size++] = {op, 0};
+              }
+            } else {
+              post_order[post_order_size++] = curr;
+              --stack_size;
+            }
+          }
+          if (!fallback) {
+            for (int i = 0; i < post_order_size; ++i) {
+              h = HashInstruction(std::move(h), post_order[i],
+                                  /*hash_operands=*/false);
+            }
+            hashed_fast = true;
+          }
+        }
+        if (!hashed_fast) {
+          for (const HloInstruction* fused_instruction :
+               fused_comp->MakeInstructionPostOrderFrom(*fused_root)) {
+            // Internal instructions of equivalent fusions belong to different
+            // HloComputations (whose IDs are encoded into
+            // HloInstruction::unique_id()), so we can only hash operand
+            // unique_ids for top-level instructions.
+            h = HashInstruction(std::move(h), fused_instruction,
+                                /*hash_operands=*/false);
+          }
         }
         return H::combine(std::move(h), instruction->fusion_kind());
+      }
       case HloOpcode::kSlice:
         return H::combine(std::move(h), instruction->slice_starts(),
                           instruction->slice_strides());
@@ -271,33 +351,42 @@ struct CseKey {
   }
 
   template <typename H>
-  friend H AbslHashValue(H h, const CseKey& key) {
-    return HashInstruction(std::move(h), key.hlo, /*hash_operands=*/true);
+  friend H AbslHashValue(H h, const CseInstructionRef& ref) {
+    return HashInstruction(std::move(h), ref.hlo, /*hash_operands=*/true);
+  }
+  const HloInstruction* hlo;
+};
+
+struct CseKey {
+  static CseKey Create(HloInstruction* hlo) {
+    return CseKey{hlo, absl::Hash<CseInstructionRef>{}(CseInstructionRef{hlo})};
   }
   HloInstruction* hlo;
+  size_t hash;
+};
+
+struct CseKeyHash {
+  size_t operator()(const CseKey& key) const { return key.hash; }
 };
 
 }  // namespace
 
 /*static*/
 bool HloCSE::ShouldEliminateInstruction(const HloInstruction* instruction) {
-  const FrontendAttributes& frontend_attributes =
-      instruction->frontend_attributes();
+  const bool has_fe = instruction->has_frontend_attributes();
 
   // If the instruction has zero operands (constants, parameters, etc.) skip
   // over it.
   if (instruction->operand_count() == 0 &&
       instruction->opcode() != HloOpcode::kPartitionId &&
       instruction->opcode() != HloOpcode::kReplicaId &&
-      (!frontend_attributes.IsInitialized() ||
-       !frontend_attributes.map().contains(kXlaCseSafeZeroOperandAttr))) {
+      (!has_fe ||
+       !instruction->has_frontend_attribute(kXlaCseSafeZeroOperandAttr))) {
     return false;
   }
 
-  if (frontend_attributes.IsInitialized()) {
-    if (frontend_attributes.map().contains(kMustFuseAttr)) {
-      return false;
-    }
+  if (has_fe && instruction->has_frontend_attribute(kMustFuseAttr)) {
+    return false;
   }
 
   // Skip instructions which have side effects.
@@ -314,108 +403,220 @@ absl::StatusOr<bool> HloCSE::RunOnComputation(HloComputation* computation) {
     return false;
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      bool changed,
-      is_layout_sensitive_
-          ? CombineConstants<true>(computation,
-                                   std::move(should_combine_constant_))
-          : CombineConstants<false>(computation,
-                                    std::move(should_combine_constant_)));
-
-  const auto eq_instructions = [&](const HloInstruction* a,
-                                   const HloInstruction* b) {
-    if (a == b) {
-      return true;
-    }
-    const auto eq_shapes = [&] {
-      return is_layout_sensitive_
-                 ? ShapeUtil::Equal(a->shape(), b->shape())
-                 : ShapeUtil::Compatible(a->shape(), b->shape());
-    };
-    if (IsFreshRaggedAllToAllOutputBuffer(a) &&
-        IsFreshRaggedAllToAllOutputBuffer(b)) {
-      return eq_shapes();
-    }
-    if (a->opcode() != b->opcode() || a->opcode() != HloOpcode::kIota) {
-      return false;
-    }
-    return a->dimensions(0) == b->dimensions(0) && eq_shapes();
-  };
-  const auto eq_computations = [](const HloComputation* lhs,
-                                  const HloComputation* rhs) {
-    return *lhs == *rhs;
-  };
-
-  auto cse_equal = [&](const CseKey& lhs, const CseKey& rhs) {
-    return lhs.hlo->IdenticalIgnoringCommutativeOperandOrder(
-        *rhs.hlo, eq_instructions, eq_computations, is_layout_sensitive_,
-        /*sharding_sensitive=*/true);
-  };
-
-  // HLO instructions are grouped into equivalency classes by using the
-  // cse_equal predicate defined above. This set holds a representative
-  // instruction for each class.
-  absl::flat_hash_set<CseKey, absl::Hash<CseKey>, decltype(cse_equal)>
-      representatives(/*N=*/computation->instruction_count() + 1,
-                      absl::Hash<CseKey>{}, cse_equal);
-  // Removed instructions must not stay in `representatives`, otherwise an
-  // equivalent instruction visited later would be replaced with an instruction
-  // that is no longer part of the computation.
-  const auto erase_representative = [&](HloInstruction* removed) {
-    auto it = representatives.find(CseKey{removed});
-    if (it != representatives.end() && it->hlo == removed) {
-      representatives.erase(it);
-    }
-  };
-  for (auto instruction : computation->MakeInstructionPostOrder()) {
-    if (should_eliminate_instruction_ != nullptr
-            ? !should_eliminate_instruction_(instruction)
-            : !ShouldEliminateInstruction(instruction)) {
+  // Fast single-pass pre-scan over the computation with zero heap allocations:
+  // count constants and iotas, and record opcodes that appear at least twice
+  // (both overall and among instructions whose operands all have >= 2 users).
+  // Two instructions with different opcodes can never be CSE-equivalent, and
+  // the very first CSE pair (absent constant merging, >= 2 iotas, or
+  // ragged-all-to-all fresh output buffers) must consist of two same-opcode
+  // instructions whose operands all have user_count() >= 2.
+  int64_t constant_count = 0;
+  int64_t iota_count = 0;
+  bool has_ragged_all_to_all = false;
+  uint64_t seen_opcodes[4] = {};
+  uint64_t dup_opcodes[4] = {};
+  uint64_t seen_shared_opcodes[4] = {};
+  uint64_t dup_shared_opcodes[4] = {};
+  int64_t dup_opcode_instr_count = 0;
+  const bool has_custom_instr_filter =
+      (should_eliminate_instruction_ != nullptr) ||
+      (should_combine_constant_ != nullptr);
+  for (const HloInstruction* instruction : computation->instructions()) {
+    const HloOpcode opcode = instruction->opcode();
+    if (opcode == HloOpcode::kParameter) {
+      // Parameters have distinct parameter numbers and can never be CSE'd.
       continue;
     }
-
-    // Skip instructions that cannot be safely removed, regardless if they were
-    // requested to be removed or not.
-    if (!computation->IsSafelyRemovable(instruction,
-                                        ignore_control_dependencies_)) {
-      continue;
-    }
-
-    auto pair = representatives.insert(CseKey{instruction});
-    if (!pair.second) {
-      HloInstruction* equivalent_instruction = pair.first->hlo;
-      ABSL_RETURN_IF_ERROR(
-          instruction->ReplaceAllUsesWith(equivalent_instruction));
-      ABSL_RETURN_IF_ERROR(computation->RemoveInstructionAndUnusedOperands(
-          instruction,
-          /*cleanup=*/
-          [&](HloInstruction* removed) {
-            // `instruction` itself was not inserted into `representatives`.
-            if (removed != instruction) {
-              erase_representative(removed);
-            }
-          },
-          ignore_control_dependencies_));
-      VLOG(4) << "Replaced " << instruction->name() << " with "
-              << equivalent_instruction->name();
-      changed = true;
-      continue;
-    }
-    for (int64_t i = 0; i < instruction->operand_count(); ++i) {
-      HloInstruction* a = instruction->mutable_operand(i);
-      if (a->opcode() != HloOpcode::kIota) {
+    if (opcode == HloOpcode::kConstant) {
+      ++constant_count;
+      if (!has_custom_instr_filter && !instruction->has_frontend_attributes()) {
         continue;
       }
-      for (int64_t j = i + 1; j < instruction->operand_count(); ++j) {
-        HloInstruction* b = instruction->mutable_operand(j);
-        if (a == b || !eq_instructions(a, b)) {
-          continue;
+    } else if (opcode == HloOpcode::kIota) {
+      ++iota_count;
+      if (!has_custom_instr_filter && !instruction->has_frontend_attributes()) {
+        continue;
+      }
+    } else if (opcode == HloOpcode::kRaggedAllToAll) {
+      has_ragged_all_to_all = true;
+    }
+    const uint32_t op = static_cast<uint32_t>(opcode);
+    const uint64_t bit = uint64_t{1} << (op & 63);
+    const uint32_t word = op >> 6;
+    if ((seen_opcodes[word] & bit) != 0) {
+      if ((dup_opcodes[word] & bit) == 0) {
+        dup_opcodes[word] |= bit;
+        dup_opcode_instr_count += 2;
+      } else {
+        ++dup_opcode_instr_count;
+      }
+    } else {
+      seen_opcodes[word] |= bit;
+    }
+    bool all_operands_shared = true;
+    for (const HloInstruction* operand : instruction->operands()) {
+      if (operand->user_count() <= 1) {
+        all_operands_shared = false;
+        break;
+      }
+    }
+    if (all_operands_shared) {
+      if ((seen_shared_opcodes[word] & bit) != 0) {
+        dup_shared_opcodes[word] |= bit;
+      } else {
+        seen_shared_opcodes[word] |= bit;
+      }
+    }
+  }
+
+  bool changed = false;
+  if (constant_count >= 2) {
+    ABSL_ASSIGN_OR_RETURN(
+        changed, is_layout_sensitive_
+                     ? CombineConstants<true>(computation,
+                                              should_combine_constant_)
+                     : CombineConstants<false>(computation,
+                                               should_combine_constant_));
+  }
+
+  const bool has_dup_shared_opcode =
+      (dup_shared_opcodes[0] | dup_shared_opcodes[1] | dup_shared_opcodes[2] |
+       dup_shared_opcodes[3]) != 0;
+  const bool need_main_cse =
+      iota_count >= 2 ||
+      (dup_opcode_instr_count > 0 &&
+       (changed || has_ragged_all_to_all || has_dup_shared_opcode));
+
+  if (need_main_cse) {
+    const auto eq_instructions = [&](const HloInstruction* a,
+                                     const HloInstruction* b) {
+      if (a == b) {
+        return true;
+      }
+      const auto eq_shapes = [&] {
+        return is_layout_sensitive_
+                   ? ShapeUtil::Equal(a->shape(), b->shape())
+                   : ShapeUtil::Compatible(a->shape(), b->shape());
+      };
+      if (IsFreshRaggedAllToAllOutputBuffer(a) &&
+          IsFreshRaggedAllToAllOutputBuffer(b)) {
+        return eq_shapes();
+      }
+      if (a->opcode() != b->opcode() || a->opcode() != HloOpcode::kIota) {
+        return false;
+      }
+      return a->dimensions(0) == b->dimensions(0) && eq_shapes();
+    };
+    const auto eq_computations = [](const HloComputation* lhs,
+                                    const HloComputation* rhs) {
+      return *lhs == *rhs;
+    };
+
+    auto cse_equal = [&](const CseKey& lhs, const CseKey& rhs) {
+      if (lhs.hash != rhs.hash) {
+        return false;
+      }
+      return lhs.hlo->IdenticalIgnoringCommutativeOperandOrder(
+          *rhs.hlo, eq_instructions, eq_computations, is_layout_sensitive_,
+          /*sharding_sensitive=*/true);
+    };
+
+    // HLO instructions are grouped into equivalency classes by using the
+    // cse_equal predicate defined above. This set holds a representative
+    // instruction for each class.
+    absl::flat_hash_set<CseKey, CseKeyHash, decltype(cse_equal)>
+        representatives(/*N=*/std::min<int64_t>(dup_opcode_instr_count + 1, 256),
+                        CseKeyHash{}, cse_equal);
+    // Tracks instructions inserted into `representatives` (which may later gain
+    // new users if an equivalent instruction is replaced with them). In post-
+    // order, any instruction with an operand that has user_count() <= 1, is not
+    // an iota (when iota_count >= 2), and is not in `may_gain_users` can never
+    // match any past or future instruction, so we skip hashing and inserting it.
+    absl::flat_hash_set<const HloInstruction*> may_gain_users;
+    // Removed instructions must not stay in `representatives`, otherwise an
+    // equivalent instruction visited later would be replaced with an
+    // instruction that is no longer part of the computation.
+    const auto erase_representative = [&](HloInstruction* removed) {
+      if (!may_gain_users.erase(removed)) {
+        return;
+      }
+      auto it = representatives.find(CseKey::Create(removed));
+      if (it != representatives.end() && it->hlo == removed) {
+        representatives.erase(it);
+      }
+    };
+    for (auto instruction : computation->MakeInstructionPostOrder()) {
+      if (should_eliminate_instruction_ != nullptr
+              ? !should_eliminate_instruction_(instruction)
+              : !ShouldEliminateInstruction(instruction)) {
+        continue;
+      }
+
+      // Skip instructions that cannot be safely removed, regardless if they
+      // were requested to be removed or not.
+      if (!computation->IsSafelyRemovable(instruction,
+                                          ignore_control_dependencies_)) {
+        continue;
+      }
+
+      const uint32_t op = static_cast<uint32_t>(instruction->opcode());
+      if ((dup_opcodes[op >> 6] & (uint64_t{1} << (op & 63))) != 0) {
+        bool can_match = true;
+        if (instruction->operand_count() > 0 &&
+            instruction->opcode() != HloOpcode::kRaggedAllToAll) {
+          for (const HloInstruction* operand : instruction->operands()) {
+            if (operand->user_count() <= 1 &&
+                !(iota_count >= 2 && operand->opcode() == HloOpcode::kIota) &&
+                !may_gain_users.contains(operand)) {
+              can_match = false;
+              break;
+            }
+          }
         }
-        ABSL_RETURN_IF_ERROR(instruction->ReplaceOperandWith(j, a));
-        changed = true;
-        if (b->IsDead()) {
-          erase_representative(b);
-          ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(b));
+        if (can_match) {
+          auto pair = representatives.insert(CseKey::Create(instruction));
+          if (!pair.second) {
+            HloInstruction* equivalent_instruction = pair.first->hlo;
+            ABSL_RETURN_IF_ERROR(
+                instruction->ReplaceAllUsesWith(equivalent_instruction));
+            ABSL_RETURN_IF_ERROR(
+                computation->RemoveInstructionAndUnusedOperands(
+                    instruction,
+                    /*cleanup=*/
+                    [&](HloInstruction* removed) {
+                      // `instruction` itself was not inserted into
+                      // `representatives`.
+                      if (removed != instruction) {
+                        erase_representative(removed);
+                      }
+                    },
+                    ignore_control_dependencies_));
+            VLOG(4) << "Replaced " << instruction->name() << " with "
+                    << equivalent_instruction->name();
+            changed = true;
+            continue;
+          }
+          may_gain_users.insert(instruction);
+        }
+      }
+      if (iota_count >= 2) {
+        for (int64_t i = 0; i < instruction->operand_count(); ++i) {
+          HloInstruction* a = instruction->mutable_operand(i);
+          if (a->opcode() != HloOpcode::kIota) {
+            continue;
+          }
+          for (int64_t j = i + 1; j < instruction->operand_count(); ++j) {
+            HloInstruction* b = instruction->mutable_operand(j);
+            if (a == b || !eq_instructions(a, b)) {
+              continue;
+            }
+            ABSL_RETURN_IF_ERROR(instruction->ReplaceOperandWith(j, a));
+            changed = true;
+            if (b->IsDead()) {
+              erase_representative(b);
+              ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(b));
+            }
+          }
         }
       }
     }
@@ -430,7 +631,7 @@ absl::StatusOr<bool> HloCSE::RunOnComputation(HloComputation* computation) {
       HloInstruction* root = computation->root_instruction();
       for (const HloInstruction* hlo : root->operands()) {
         if (!root_to_unique_index.contains(hlo)) {
-          root_to_unique_index[hlo] = root_to_unique_index[hlo] = root_index;
+          root_to_unique_index[hlo] = root_index;
         }
         ++root_index;
       }

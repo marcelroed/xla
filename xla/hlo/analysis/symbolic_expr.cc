@@ -994,6 +994,34 @@ std::string SymbolicExpr::ToString(
 
 int64_t SymbolicExpr::Evaluate(
     absl::Span<const int64_t> variable_values) const {
+  switch (GetType()) {
+    case SymbolicExprType::kConstant:
+      return GetValue();
+    case SymbolicExprType::kVariable: {
+      int64_t var_id = GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+          << "Evaluate has not provided a value for VariableID " << var_id
+          << ".";
+      return variable_values[var_id];
+    }
+    default:
+      break;
+  }
+  SymbolicExpr lhs = GetLHS();
+  SymbolicExpr rhs = GetRHS();
+  if (!lhs.IsBinaryOp() && !rhs.IsBinaryOp()) {
+    auto eval_leaf = [&](SymbolicExpr leaf) -> int64_t {
+      if (leaf.GetType() == SymbolicExprType::kConstant) {
+        return leaf.GetValue();
+      }
+      int64_t var_id = leaf.GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+          << "Evaluate has not provided a value for VariableID " << var_id
+          << ".";
+      return variable_values[var_id];
+    };
+    return EvaluateBinaryOp(GetType(), eval_leaf(lhs), eval_leaf(rhs));
+  }
   EvaluateCache cache;
   return Evaluate(variable_values, cache);
 }
@@ -1005,6 +1033,37 @@ int64_t SymbolicExpr::Evaluate(absl::Span<const int64_t> variable_values,
 
 std::optional<int64_t> SymbolicExpr::SafeEvaluate(
     absl::Span<const int64_t> variable_values) const {
+  if (!*this) {
+    return std::nullopt;
+  }
+  switch (GetType()) {
+    case SymbolicExprType::kConstant:
+      return GetValue();
+    case SymbolicExprType::kVariable: {
+      int64_t var_id = GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+          << "SafeEvaluate has not provided a value for VariableID " << var_id
+          << " (variable_values.size() = " << variable_values.size() << ").";
+      return variable_values[var_id];
+    }
+    default:
+      break;
+  }
+  SymbolicExpr lhs = GetLHS();
+  SymbolicExpr rhs = GetRHS();
+  if (lhs && rhs && !lhs.IsBinaryOp() && !rhs.IsBinaryOp()) {
+    auto eval_leaf = [&](SymbolicExpr leaf) -> int64_t {
+      if (leaf.GetType() == SymbolicExprType::kConstant) {
+        return leaf.GetValue();
+      }
+      int64_t var_id = leaf.GetValue();
+      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+          << "SafeEvaluate has not provided a value for VariableID " << var_id
+          << " (variable_values.size() = " << variable_values.size() << ").";
+      return variable_values[var_id];
+    };
+    return SafeEvaluateBinaryOp(GetType(), eval_leaf(lhs), eval_leaf(rhs));
+  }
   llvm::SmallDenseMap<SymbolicExpr, std::optional<int64_t>, 16> cache;
   return SafeEvaluateImpl(*this, variable_values, cache);
 }
@@ -1141,6 +1200,12 @@ SymbolicExpr SymbolicExpr::Canonicalize() const {
 }
 
 SymbolicExpr SymbolicExpr::operator+(int64_t v) const {
+  if (v == 0) {
+    return *this;
+  }
+  if (GetType() == SymbolicExprType::kConstant) {
+    return CreateSymbolicConstant(GetValue() + v, GetContext());
+  }
   return *this + CreateSymbolicConstant(v, GetContext());
 }
 SymbolicExpr SymbolicExpr::operator+(SymbolicExpr other) const {
@@ -1149,10 +1214,16 @@ SymbolicExpr SymbolicExpr::operator+(SymbolicExpr other) const {
 }
 
 SymbolicExpr operator+(int64_t lhs, SymbolicExpr rhs) {
+  if (lhs == 0) {
+    return rhs;
+  }
   return CreateSymbolicConstant(lhs, rhs.GetContext()) + rhs;
 }
 
 SymbolicExpr SymbolicExpr::operator-() const {
+  if (GetType() == SymbolicExprType::kConstant) {
+    return CreateSymbolicConstant(-GetValue(), GetContext());
+  }
   return (*this * CreateSymbolicConstant(-1, GetContext())).Canonicalize();
 }
 SymbolicExpr SymbolicExpr::operator-(int64_t v) const { return *this + (-v); }
@@ -1161,6 +1232,15 @@ SymbolicExpr SymbolicExpr::operator-(SymbolicExpr other) const {
 }
 
 SymbolicExpr SymbolicExpr::operator*(int64_t v) const {
+  if (v == 1) {
+    return *this;
+  }
+  if (v == 0) {
+    return CreateSymbolicConstant(0, GetContext());
+  }
+  if (GetType() == SymbolicExprType::kConstant) {
+    return CreateSymbolicConstant(GetValue() * v, GetContext());
+  }
   return *this * CreateSymbolicConstant(v, GetContext());
 }
 SymbolicExpr SymbolicExpr::operator*(SymbolicExpr other) const {
@@ -1169,10 +1249,16 @@ SymbolicExpr SymbolicExpr::operator*(SymbolicExpr other) const {
 }
 
 SymbolicExpr operator*(int64_t lhs, SymbolicExpr rhs) {
+  if (lhs == 1) {
+    return rhs;
+  }
   return CreateSymbolicConstant(lhs, rhs.GetContext()) * rhs;
 }
 
 SymbolicExpr SymbolicExpr::operator%(int64_t v) const {
+  if (v == 1 || v == -1) {
+    return CreateSymbolicConstant(0, GetContext());
+  }
   return this->operator%(CreateSymbolicConstant(v, GetContext()));
 }
 SymbolicExpr SymbolicExpr::operator%(SymbolicExpr other) const {
@@ -1185,6 +1271,9 @@ SymbolicExpr SymbolicExpr::operator%(SymbolicExpr other) const {
 }
 
 SymbolicExpr SymbolicExpr::floorDiv(int64_t v) const {
+  if (v == 1) {
+    return *this;
+  }
   return this->floorDiv(CreateSymbolicConstant(v, GetContext()));
 }
 SymbolicExpr SymbolicExpr::floorDiv(SymbolicExpr other) const {
@@ -1196,6 +1285,9 @@ SymbolicExpr SymbolicExpr::floorDiv(SymbolicExpr other) const {
 }
 
 SymbolicExpr SymbolicExpr::ceilDiv(int64_t v) const {
+  if (v == 1) {
+    return *this;
+  }
   return this->ceilDiv(CreateSymbolicConstant(v, GetContext()));
 }
 SymbolicExpr SymbolicExpr::ceilDiv(SymbolicExpr other) const {

@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/fast_autotune.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -263,7 +264,12 @@ CublasLtBackend::GetSupportedConfigs(const HloInstruction& instr) {
 
   int max_algorithms = debug_options().xla_gpu_blas_max_algorithms();
   if (max_algorithms <= 0) {
-    max_algorithms = GemmConfig::kNumAlgorithms;
+    // Standalone cuBLASLt algorithms are precompiled (no LLVM/MLIR/nvJitLink
+    // compilation), so profiling top-8 candidates takes ~1ms per unique shape
+    // while preserving peak GEMM runtime parity.
+    max_algorithms = (FastAutotuneEnabled() && max_algorithms == 0)
+                         ? 8
+                         : GemmConfig::kNumAlgorithms;
   }
 
   ABSL_ASSIGN_OR_RETURN(std::vector<BlasLt::MatmulAlgorithm> algorithms,

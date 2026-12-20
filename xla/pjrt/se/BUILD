@@ -217,6 +217,7 @@ cc_library(
         ":stream_executor_executable",
         ":stream_executor_pjrt_abi_version",
         "//xla:executable_run_options",
+        "//xla:fast_autotune",
         "//xla:future",
         "//xla:literal",
         "//xla:shape_tree",

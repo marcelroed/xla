@@ -32,6 +32,7 @@ limitations under the License.
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_hlo_ordering.h"
@@ -44,6 +45,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/core/mlir_context_pool.h"
@@ -61,6 +63,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/tsl/platform/threadpool.h"
 
 namespace xla::gpu {
 
@@ -100,6 +103,7 @@ class ThunkEmitter {
       ThunkEmitterContext* absl_nonnull thunk_emitter_context,
       llvm_ir::LLVMCommandLineOptionsReleasableLock* absl_nonnull
           llvm_options_lock);
+  ~ThunkEmitter();
 
   ThunkEmitter(const ThunkEmitter&) = delete;
   ThunkEmitter& operator=(const ThunkEmitter&) = delete;
@@ -275,7 +279,22 @@ class ThunkEmitter {
       const HloCustomCallInstruction* instr,
       NativeCustomCallHandlerRef handler);
 
+  struct DeferredFusionCollector;
+
+  // Pre-computes fusion keys in parallel across the thread pool and dispatches
+  // unique kernel compilations heaviest-first before serial thunk emission.
+  void PrewarmFusions(const HloModule* module);
+
   Future<ThunkSequence> EmitFusion(const HloFusionInstruction* instr);
+
+  // Fast path of EmitFusion that writes synchronous cache hits directly to
+  // `ready_out` without constructing a Future<ThunkSequence>, records pending
+  // cached hits into `deferred_out` (when non-null) to avoid per-fusion
+  // Future::Map allocations, and otherwise sets `pending_out`.
+  absl::Status EmitFusionFast(
+      const HloFusionInstruction* instr, ThunkSequence* ready_out,
+      std::optional<Future<ThunkSequence>>* pending_out,
+      DeferredFusionCollector* deferred_out = nullptr);
 
   Future<ThunkSequence> EmitDynamicSliceCopyFusion(
       const HloFusionInstruction* instr, DynamicSliceCopyFusion copy);
@@ -372,6 +391,10 @@ class ThunkEmitter {
   absl::flat_hash_map<const HloInstruction*, std::shared_ptr<AsyncExecution>>
       hlo_async_executions_;
 
+  // Lazily builds and returns the module call graph (only needed on fusion
+  // cache misses that construct a FusionInterface).
+  const CallGraph& GetCallGraph();
+
   // Cache to store the call_graph.
   std::unique_ptr<CallGraph> call_graph_;
 
@@ -406,9 +429,24 @@ class ThunkEmitter {
   }
   AllocationOverrides allocation_overrides_;
 
-  // Stores HloFusionAnalysis objects to ensure they outlive any asynchronous
-  // operations that may hold references to them.
+  // Stores HloFusionAnalysis and FusionInterface objects to ensure they
+  // outlive any asynchronous operations that may hold references to them.
   std::vector<std::unique_ptr<HloFusionAnalysis>> analysis_garbage_collector_;
+  std::vector<std::unique_ptr<FusionInterface>> emitter_garbage_collector_;
+
+  // A null entry excludes a fusion from fast lookup. Store suffixes at
+  // stable addresses while collecting candidates for parallel prewarming.
+  const std::string* TritonConfigSuffix(const HloFusionInstruction* fusion);
+  absl::flat_hash_map<std::string, std::unique_ptr<std::string>>
+      triton_backend_config_cache_;
+
+  // Per-module cache for cuBLASLt matmul configs and canonical HLO keys.
+  struct GemmEmitterCache;
+  std::unique_ptr<GemmEmitterCache> gemm_emitter_cache_;
+
+  // Precomputed fusion keys and pre-dispatched unique kernel futures.
+  struct PrewarmedFusionState;
+  std::unique_ptr<PrewarmedFusionState> prewarmed_fusions_;
 };
 
 struct CompileModuleResults {
@@ -434,7 +472,9 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
     KernelCompiler* compiler,
     xla::cpu::TargetMachineOptions cpu_target_machine_options,
-    MlirContextPool* mlir_context_pool);
+    MlirContextPool* mlir_context_pool,
+    tsl::thread::ThreadPool* thread_pool = nullptr,
+    std::shared_ptr<InMemoryKernelCache> in_memory_kernel_cache = nullptr);
 
 }  // namespace xla::gpu
 

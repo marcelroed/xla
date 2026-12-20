@@ -189,6 +189,9 @@ InPlaceAliasMap BuildInPlaceAliasMap(const HloDataflowAnalysis& dataflow,
                                      const AliasInfo* alias_info) {
   InPlaceAliasMap in_place_aliases;
   for (const HloComputation* computation : dataflow.module().computations()) {
+    if (!dataflow.IsComputationIncluded(computation)) {
+      continue;
+    }
     for (const HloInstruction* instruction : computation->instructions()) {
       for (const auto& [operand_index, output_index] :
            alias_info->GetInPlaceInputOutputPairs(instruction)) {
@@ -441,6 +444,9 @@ std::string HloAliasAnalysis::ToString() const {
       absl::StrCat("HloAliasAnalysis, module ", module_->name(), "\n");
   StrAppend(&out, "  Buffers at each position:\n");
   for (const HloComputation* computation : module_->computations()) {
+    if (!dataflow_analysis_->IsComputationIncluded(computation)) {
+      continue;
+    }
     for (const HloInstruction* instruction : computation->instructions()) {
       StrAppend(&out, "    ", instruction->name(), ":\n");
       if (instruction->shape().IsTuple()) {
@@ -477,7 +483,8 @@ std::string HloAliasAnalysis::ToString() const {
 /* static */
 absl::StatusOr<std::unique_ptr<HloAliasAnalysis>> HloAliasAnalysis::Run(
     const HloModule* module, const AliasInfo* alias_info,
-    HloDataflowAnalysis::PassthroughPredicate is_passthrough) {
+    HloDataflowAnalysis::PassthroughPredicate is_passthrough,
+    bool skip_fusion_computations) {
   VLOG(2) << "HloAliasAnalysis::Run on module " << module->name();
   XLA_VLOG_LINES(2, module->ToString());
 
@@ -489,7 +496,8 @@ absl::StatusOr<std::unique_ptr<HloAliasAnalysis>> HloAliasAnalysis::Run(
           *module, /*ssa_form=*/true, /*bitcast_defines_value=*/false,
           /*execution_threads=*/{}, /*propagate_through_calls=*/true,
           /*precompute_uses=*/[](const HloValue&) { return true; },
-          /*propagate_through_control_flow=*/true, std::move(is_passthrough)));
+          /*propagate_through_control_flow=*/true, std::move(is_passthrough),
+          skip_fusion_computations));
 
   size_t num_values = alias_analysis->dataflow_analysis_->values().size();
   alias_analysis->buffers_ =

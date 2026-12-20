@@ -190,11 +190,24 @@ std::unique_ptr<HloReachabilityMap> HloReachabilityMap::Build(
   std::unique_ptr<HloReachabilityMap> result(
       new HloReachabilityMap(instructions, /*should_fill_with_zeros=*/false));
 
-  for (const HloInstruction* instruction : instructions) {
-    const Index index = result->GetIndex(instruction);
-    BitSet bit_set = result->BitSetFromIndex(index);
-    // Post order makes every input row final here. The first input row is
-    // copied, the others are unioned in; a row without inputs is cleared.
+  const size_t words_per_bitset = result->words_per_bitset_;
+  auto row_ptr = [&](Index idx) -> BitSet::Word* {
+    const uint64_t block = idx >> kRowsPerAllocationPowerLog2;
+    const uint64_t row_within_block = idx & (kRowsPerAllocation - 1);
+    return result->bit_storage_[block].get() +
+           row_within_block * words_per_bitset;
+  };
+  // Track leaf nodes (no operands or control predecessors) whose row contains
+  // only their own single bit, so dependents can set that bit directly without
+  // reading or ORing the leaf's full bitset row.
+  std::vector<uint8_t> is_singleton(instructions.size(), 0);
+
+  for (Index index = 0; index < instructions.size(); ++index) {
+    const HloInstruction* instruction = instructions[index];
+    DCHECK_EQ(index, result->GetIndex(instruction));
+    BitSet::Word* __restrict dst = row_ptr(index);
+    // Post order makes every input row final here, and every bit strictly above
+    // `input_index` in `input_set` is guaranteed zero.
     bool copied = false;
     auto add_input = [&](const HloInstruction* input) {
       const Index input_index = result->GetIndex(input);
@@ -202,29 +215,52 @@ std::unique_ptr<HloReachabilityMap> HloReachabilityMap::Build(
         return;
       }
       DCHECK_LT(input_index, index) << "post order puts inputs first";
-      BitSet input_set = result->BitSetFromIndex(input_index);
+      if (is_singleton[input_index]) {
+        if (!copied) {
+          std::memset(dst, 0, words_per_bitset * sizeof(BitSet::Word));
+          copied = true;
+        }
+        dst[input_index / BitSet::kBits] |=
+            (BitSet::Word{1} << (input_index % BitSet::kBits));
+        return;
+      }
+      const BitSet::Word* __restrict src = row_ptr(input_index);
+      const size_t in_words = (input_index / BitSet::kBits) + 1;
       if (copied) {
         // Rows are transitively closed, so an input that is already reachable
         // brings nothing new.
-        if (!bit_set.Get(input_index)) {
-          bit_set |= input_set;
+        if (!(dst[input_index / BitSet::kBits] &
+              (BitSet::Word{1} << (input_index % BitSet::kBits)))) {
+          for (size_t w = 0; w < in_words; ++w) {
+            dst[w] |= src[w];
+          }
         }
       } else {
-        bit_set.CopyBitSet(input_set);
+        std::memcpy(dst, src, in_words * sizeof(BitSet::Word));
+        if (in_words < words_per_bitset) {
+          std::memset(dst + in_words, 0,
+                      (words_per_bitset - in_words) * sizeof(BitSet::Word));
+        }
         copied = true;
       }
     };
-    for (const HloInstruction* operand : instruction->operands()) {
-      add_input(operand);
-    }
-    for (const HloInstruction* predecessor :
-         instruction->control_predecessors()) {
-      add_input(predecessor);
+    const auto operands = instruction->operands();
+    const auto& control_preds = instruction->control_predecessors();
+    if (operands.empty() && control_preds.empty()) {
+      is_singleton[index] = 1;
+    } else {
+      for (const HloInstruction* operand : operands) {
+        add_input(operand);
+      }
+      for (const HloInstruction* predecessor : control_preds) {
+        add_input(predecessor);
+      }
     }
     if (!copied) {
-      bit_set.SetToZero();
+      std::memset(dst, 0, words_per_bitset * sizeof(BitSet::Word));
     }
-    bit_set.Set(index);  // Instructions are reachable from themselves.
+    dst[index / BitSet::kBits] |=
+        (BitSet::Word{1} << (index % BitSet::kBits));  // Reachable from self.
   }
   return result;
 }

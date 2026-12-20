@@ -272,112 +272,147 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
     }
     absl::StrAppend(&discriminator, ":", config_str);
   }
+  // HloPrintOptions::Fingerprint() disables backend_config printing, so inner
+  // instruction backend configs (such as xtile::Tile block_k on dot /
+  // scaled_dot / ragged_dot) must be included in the discriminator to avoid
+  // aliasing kernels with identical outer block_level_fusion_config but
+  // different contracting tile sizes.
+  hlo_computation->ForEachInstructionPostOrder(
+      [&](const HloInstruction* instr) {
+        if (instr->has_backend_config() &&
+            !instr->raw_backend_config_string().empty()) {
+          absl::StrAppend(&discriminator, ",bc:",
+                          HloOpcodeString(instr->opcode()), "=",
+                          instr->raw_backend_config_string());
+        }
+      });
 
-  std::string fingerprint = emitters::GetComputationFingerprint(
-      hlo_computation, kernel_arguments.args(), discriminator);
+  std::string fingerprint =
+      thunk_emitter_context.kernel_cache().GetComputationFingerprint(
+          hlo_computation, kernel_arguments.args(), discriminator);
   auto generate = [&]() -> xla::Future<KernelReuseCache::Entry> {
     VLOG(3) << "Generating: " << suggested_kernel_name;
 
     const std::string sanitized_kernel_name =
         thunk_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
+    const std::string sanitized_kernel_impl_name =
+        thunk_emitter_context.GetSanitizedUniqueName(sanitized_kernel_name +
+                                                     "_impl");
 
-    return GenerateTritonKernelAndWrapper(
-               fusion, sanitized_kernel_name,
-               thunk_emitter_context.gpu_device_info(),
-               thunk_emitter_context.target_triple(),
-               thunk_emitter_context.data_layout(),
-               thunk_emitter_context.BorrowMlirContext(),
-               thunk_emitter_context.kernel_compiler())
-        .Map([analysis = &analysis_,
-              kernel_compiler = thunk_emitter_context.kernel_compiler(),
-              &gpu_device_info = thunk_emitter_context.gpu_device_info(),
-              fusion = &fusion, sanitized_kernel_name,
-              sanitized_kernel_impl_name =
-                  thunk_emitter_context.GetSanitizedUniqueName(
-                      sanitized_kernel_name + "_impl"),
-              fingerprint, kernel_arguments](
-                 TritonWrapperResult triton_wrapper_result) mutable
-                 -> xla::Future<KernelReuseCache::Entry> {
-          auto local_module = std::move(triton_wrapper_result.kernel_source)
-                                  .thread_safe_module();
+    auto emit_and_compile =
+        [this, &thunk_emitter_context, &fusion, sanitized_kernel_name,
+         sanitized_kernel_impl_name, fingerprint,
+         kernel_arguments]() mutable -> xla::Future<KernelReuseCache::Entry> {
+      return GenerateTritonKernelAndWrapper(
+                 fusion, sanitized_kernel_name,
+                 thunk_emitter_context.gpu_device_info(),
+                 thunk_emitter_context.target_triple(),
+                 thunk_emitter_context.data_layout(),
+                 thunk_emitter_context.BorrowMlirContext(),
+                 thunk_emitter_context.kernel_compiler())
+          .Map([analysis = &analysis_,
+                kernel_compiler = thunk_emitter_context.kernel_compiler(),
+                &gpu_device_info = thunk_emitter_context.gpu_device_info(),
+                fusion = &fusion, sanitized_kernel_name,
+                sanitized_kernel_impl_name, fingerprint, kernel_arguments](
+                   TritonWrapperResult triton_wrapper_result) mutable
+                   -> xla::Future<KernelReuseCache::Entry> {
+            auto local_module = std::move(triton_wrapper_result.kernel_source)
+                                    .thread_safe_module();
 
-          ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
-                                fusion->backend_config<GpuBackendConfig>());
-          absl::string_view fusion_kind =
-              gpu_backend_config.fusion_backend_config().kind();
+            ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
+                                  fusion->backend_config<GpuBackendConfig>());
+            absl::string_view fusion_kind =
+                gpu_backend_config.fusion_backend_config().kind();
 
-          LaunchDimensions launch_dimensions;
+            LaunchDimensions launch_dimensions;
 
-          // TODO(bchetioui,pifon): this list should be consolidated; why do we
-          // need so many different fusion kinds?
-          const std::vector<absl::string_view> kSupportedFusionKinds = {
-              kTritonFusionKind,
-              kTritonNestedGemmFusionKind,
-              kTritonCollectiveFusionKind,
-          };
+            // TODO(bchetioui,pifon): this list should be consolidated; why do
+            // we need so many different fusion kinds?
+            const std::vector<absl::string_view> kSupportedFusionKinds = {
+                kTritonFusionKind,
+                kTritonNestedGemmFusionKind,
+                kTritonCollectiveFusionKind,
+            };
 
-          if (!absl::c_linear_search(kSupportedFusionKinds, fusion_kind)) {
-            return Internal("Unsupported fusion kind: %s", fusion_kind);
-          }
+            if (!absl::c_linear_search(kSupportedFusionKinds, fusion_kind)) {
+              return Internal("Unsupported fusion kind: %s", fusion_kind);
+            }
 
-          std::optional<LaunchConfig> launch_config;
-          // Currently GetLaunchConfig will compute the same value as the
-          // extracted one. They are different only when warp specialization is
-          // enabled. Ideally we should always pass the thread_dims value
-          // extracted from the Triton compilation. However, we are keeping the
-          // old code path to maintain the current behavior and be safe.
-          if (fusion->GetModule()
-                  ->config()
-                  .debug_options()
-                  .xla_gpu_experimental_enable_triton_warp_specialization() ||
-              analysis->fusion_backend_config()
-                  .block_level_fusion_config()
-                  .is_warp_specialization_allowed()) {
-            launch_config =
-                GetLaunchConfig(analysis, triton_wrapper_result.thread_dims);
-          } else {
-            launch_config = GetLaunchConfig(analysis);
-          }
-          // This check should be enforced by `GenerateTritonKernelWrapper`.
-          CHECK(launch_config.has_value());
-          launch_dimensions = std::move(launch_config->launch_dimensions);
+            std::optional<LaunchConfig> launch_config;
+            // Currently GetLaunchConfig will compute the same value as the
+            // extracted one. They are different only when warp specialization
+            // is enabled. Ideally we should always pass the thread_dims value
+            // extracted from the Triton compilation. However, we are keeping
+            // the old code path to maintain the current behavior and be safe.
+            if (fusion->GetModule()
+                    ->config()
+                    .debug_options()
+                    .xla_gpu_experimental_enable_triton_warp_specialization() ||
+                analysis->fusion_backend_config()
+                    .block_level_fusion_config()
+                    .is_warp_specialization_allowed()) {
+              launch_config =
+                  GetLaunchConfig(analysis, triton_wrapper_result.thread_dims);
+            } else {
+              launch_config = GetLaunchConfig(analysis);
+            }
+            // This check should be enforced by `GenerateTritonKernelWrapper`.
+            CHECK(launch_config.has_value());
+            launch_dimensions = std::move(launch_config->launch_dimensions);
 
-          ABSL_ASSIGN_OR_RETURN(
-              llvm::Function * kernel,
-              RemoveUnusedTritonAbiArguments(local_module.getModuleUnlocked(),
-                                             sanitized_kernel_name,
-                                             sanitized_kernel_impl_name,
-                                             /*keep_scratch=*/false));
+            ABSL_ASSIGN_OR_RETURN(
+                llvm::Function * kernel,
+                RemoveUnusedTritonAbiArguments(local_module.getModuleUnlocked(),
+                                               sanitized_kernel_name,
+                                               sanitized_kernel_impl_name,
+                                               /*keep_scratch=*/false));
 
-          AnnotateAttrsIfUnset(kernel_arguments, *kernel);
-          PopulateNvvmAnnotations(local_module.getModuleUnlocked(), kernel,
-                                  triton_wrapper_result);
+            AnnotateAttrsIfUnset(kernel_arguments, *kernel);
+            PopulateNvvmAnnotations(local_module.getModuleUnlocked(), kernel,
+                                    triton_wrapper_result);
 
-          ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
-              gpu_device_info, launch_dimensions, kernel,
-              local_module.getModuleUnlocked()));
+            ABSL_RETURN_IF_ERROR(AnnotateKernelLaunchDimensions(
+                gpu_device_info, launch_dimensions, kernel,
+                local_module.getModuleUnlocked()));
 
-          GpuKernelSpec spec{std::move(sanitized_kernel_name),
-                             std::move(launch_dimensions),
-                             kernel_arguments,
-                             triton_wrapper_result.shmem_bytes,
-                             triton_wrapper_result.use_pdl,
-                             triton_wrapper_result.tma_metadata};
+            GpuKernelSpec spec{std::move(sanitized_kernel_name),
+                               std::move(launch_dimensions),
+                               kernel_arguments,
+                               triton_wrapper_result.shmem_bytes,
+                               triton_wrapper_result.use_pdl,
+                               triton_wrapper_result.tma_metadata};
 
-          return kernel_compiler
-              ->CompileToTargetBinary(LlvmKernelSource{std::move(local_module)},
-                                      fingerprint, spec)
-              .Map([spec = std::move(spec)](
-                       const std::vector<uint8_t>& cubin) mutable {
-                return KernelReuseCache::Entry{
-                    std::string{spec.name()},
-                    spec.launch_dimensions(),
-                    static_cast<int64_t>(*spec.scratch_bytes()),
-                    std::make_shared<const std::vector<uint8_t>>(cubin),
-                    spec.tma_metadata(),
-                    spec.use_pdl()};
-              });
+            return kernel_compiler
+                ->CompileToTargetBinary(
+                    LlvmKernelSource{std::move(local_module)}, fingerprint,
+                    spec)
+                .Map([spec = std::move(spec)](
+                         const std::vector<uint8_t>& cubin) mutable {
+                  return KernelReuseCache::Entry{
+                      std::string{spec.name()},
+                      spec.launch_dimensions(),
+                      static_cast<int64_t>(*spec.scratch_bytes()),
+                      std::make_shared<const std::vector<uint8_t>>(cubin),
+                      spec.tma_metadata(),
+                      spec.use_pdl()};
+                });
+          });
+    };
+
+    if (thunk_emitter_context.kernel_cache().thread_pool() == nullptr) {
+      return emit_and_compile();
+    }
+    auto [promise, future] = xla::MakePromise<KernelReuseCache::Entry>();
+    thunk_emitter_context.kernel_cache().Schedule(
+        [promise = std::move(promise),
+         emit_and_compile = std::move(emit_and_compile)]() mutable {
+          emit_and_compile().OnReady(
+              [promise = std::move(promise)](
+                  const absl::StatusOr<KernelReuseCache::Entry>&
+                      result) mutable { promise.Set(result); });
         });
+    return std::move(future);
   };
 
   return thunk_emitter_context.kernel_cache()

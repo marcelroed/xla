@@ -63,7 +63,6 @@ limitations under the License.
 namespace xla {
 
 namespace m = match;
-using hlo_query::ContainsInstrWithOpcode;
 using std::optional;
 
 // This function removes trivial compare hlo instructions inside the while body.
@@ -102,50 +101,58 @@ static absl::StatusOr<bool> TryRemoveTrivialCompare(HloInstruction* while_op) {
             return false;
           }
         }
-        for (HloInstruction* body_instr :
-             while_op->while_body()->instructions()) {
-          HloInstruction* constant;
-          if (Match(body_instr,
-                    m::Compare(m::GetTupleElement(m::Parameter(),
-                                                  indvar_index.value()),
-                               m::Constant(&constant).IsConstantScalar()))) {
-            std::optional<int64_t> constant_value =
-                LiteralUtil::LiteralAsScalarInt64(constant->literal());
-            if (constant_value.has_value() && init_value.has_value()) {
-              const int64_t min_i = *init_value;
-              const int64_t max_i = *last_value;
-              const int64_t rhs = *constant_value;
-              if (body_instr->comparison_direction() ==
-                  ComparisonDirection::kLt) {
-                if (min_i >= rhs) {
-                  // i >= min_i >= rhs, so (i < rhs) is always false.
-                  ABSL_RETURN_IF_ERROR(
-                      while_op->while_body()->ReplaceInstruction(
-                          body_instr, MakeScalarLike(body_instr, false)));
-                  return true;
-                }
-                if (max_i < rhs) {
-                  // i <= max_i < rhs, so (i < rhs) is always true.
-                  ABSL_RETURN_IF_ERROR(
-                      while_op->while_body()->ReplaceInstruction(
-                          body_instr, MakeScalarLike(body_instr, true)));
-                  return true;
-                }
-              } else if (body_instr->comparison_direction() ==
-                         ComparisonDirection::kGt) {
-                if (min_i > rhs) {
-                  // i >= min_i > rhs, so (i > rhs) is always true.
-                  ABSL_RETURN_IF_ERROR(
-                      while_op->while_body()->ReplaceInstruction(
-                          body_instr, MakeScalarLike(body_instr, true)));
-                  return true;
-                }
-                if (max_i <= rhs) {
-                  // i <= max_i <= rhs, so (i > rhs) is always false.
-                  ABSL_RETURN_IF_ERROR(
-                      while_op->while_body()->ReplaceInstruction(
-                          body_instr, MakeScalarLike(body_instr, false)));
-                  return true;
+        // Only scan users of GTEs extracting the induction variable from
+        // parameter 0, rather than scanning every instruction in the body.
+        HloInstruction* body_param =
+            while_op->while_body()->parameter_instruction(0);
+        for (HloInstruction* param_user : body_param->users()) {
+          if (param_user->opcode() != HloOpcode::kGetTupleElement ||
+              param_user->tuple_index() != indvar_index.value()) {
+            continue;
+          }
+          for (HloInstruction* body_instr : param_user->users()) {
+            HloInstruction* constant;
+            if (Match(body_instr,
+                      m::Compare(m::Op().Is(param_user),
+                                 m::Constant(&constant).IsConstantScalar()))) {
+              std::optional<int64_t> constant_value =
+                  LiteralUtil::LiteralAsScalarInt64(constant->literal());
+              if (constant_value.has_value() && init_value.has_value()) {
+                const int64_t min_i = *init_value;
+                const int64_t max_i = *last_value;
+                const int64_t rhs = *constant_value;
+                if (body_instr->comparison_direction() ==
+                    ComparisonDirection::kLt) {
+                  if (min_i >= rhs) {
+                    // i >= min_i >= rhs, so (i < rhs) is always false.
+                    ABSL_RETURN_IF_ERROR(
+                        while_op->while_body()->ReplaceInstruction(
+                            body_instr, MakeScalarLike(body_instr, false)));
+                    return true;
+                  }
+                  if (max_i < rhs) {
+                    // i <= max_i < rhs, so (i < rhs) is always true.
+                    ABSL_RETURN_IF_ERROR(
+                        while_op->while_body()->ReplaceInstruction(
+                            body_instr, MakeScalarLike(body_instr, true)));
+                    return true;
+                  }
+                } else if (body_instr->comparison_direction() ==
+                           ComparisonDirection::kGt) {
+                  if (min_i > rhs) {
+                    // i >= min_i > rhs, so (i > rhs) is always true.
+                    ABSL_RETURN_IF_ERROR(
+                        while_op->while_body()->ReplaceInstruction(
+                            body_instr, MakeScalarLike(body_instr, true)));
+                    return true;
+                  }
+                  if (max_i <= rhs) {
+                    // i <= max_i <= rhs, so (i > rhs) is always false.
+                    ABSL_RETURN_IF_ERROR(
+                        while_op->while_body()->ReplaceInstruction(
+                            body_instr, MakeScalarLike(body_instr, false)));
+                    return true;
+                  }
                 }
               }
             }
@@ -168,6 +175,116 @@ void CopyFrontendAttributes(HloInstruction* old_while_op,
 // the new one.
 void CopyMetadata(HloInstruction* old_while_op, HloInstruction* new_while_op) {
   new_while_op->set_metadata(old_while_op->metadata());
+}
+
+// Returns true when `while_cond` and `while_body` are exclusively called by a
+// single while instruction and have no schedule or parameter control
+// dependencies, allowing in-place parameter/root updates instead of cloning
+// the entire loop body.
+bool CanMutateWhileComputationsInPlace(const HloModule* module,
+                                       const HloComputation* while_cond,
+                                       const HloComputation* while_body) {
+  if (module->has_schedule() || while_body == while_cond ||
+      while_body->caller_instructions().size() != 1 ||
+      while_cond->caller_instructions().size() != 1) {
+    return false;
+  }
+  const HloInstruction* body_param = while_body->parameter_instruction(0);
+  const HloInstruction* cond_param = while_cond->parameter_instruction(0);
+  return !body_param->HasControlDependencies() &&
+         !cond_param->HasControlDependencies();
+}
+
+// Redirects all recorded `old_users` of `param` to `replacement` (whose shape
+// matches the old parameter shape while `param` now holds the new shape).
+absl::Status ReplaceParamUsesWithDifferentShape(
+    HloComputation* comp, HloInstruction* param, HloInstruction* replacement,
+    absl::Span<HloInstruction* const> old_users, bool param_is_root) {
+  for (HloInstruction* user : old_users) {
+    for (int64_t i = 0; i < user->operand_count(); ++i) {
+      if (user->operand(i) == param) {
+        ABSL_RETURN_IF_ERROR(
+            user->ReplaceOperandWithDifferentShape(i, replacement));
+      }
+    }
+  }
+  if (param_is_root) {
+    comp->set_root_instruction(replacement, /*accept_different_shape=*/true);
+  }
+  return absl::OkStatus();
+}
+
+// Rewrites parameter 0 of both `while_cond` and `while_body` in place to
+// `new_shape`, routing all pre-existing users through `wrap_param(comp, param,
+// old_ov)` and optionally updating `param`'s original value via
+// `update_param_ov(param, old_ov)`.
+template <typename WrapParamFn, typename UpdateOvFn>
+absl::Status RewriteWhileParamsInPlace(HloComputation* while_cond,
+                                       HloComputation* while_body,
+                                       const Shape& new_shape,
+                                       WrapParamFn&& wrap_param,
+                                       UpdateOvFn&& update_param_ov) {
+  for (HloComputation* comp : {while_cond, while_body}) {
+    HloInstruction* param = comp->parameter_instruction(0);
+    std::vector<HloInstruction*> old_users(param->users().begin(),
+                                           param->users().end());
+    const bool param_is_root = (param == comp->root_instruction());
+    std::shared_ptr<OriginalValue> old_ov = param->original_value();
+    *param->mutable_shape() = new_shape;
+    param->clear_sharding();
+    HloInstruction* wrapped_param = wrap_param(comp, param, old_ov);
+    update_param_ov(param, old_ov);
+    ABSL_RETURN_IF_ERROR(ReplaceParamUsesWithDifferentShape(
+        comp, param, wrapped_param, old_users, param_is_root));
+  }
+  return absl::OkStatus();
+}
+
+// Adds buffered `new_instrs` (and optional `root`) into `comp`, clearing
+// `new_instrs` afterward.
+HloInstruction* MaterializePendingInstructions(
+    HloComputation* comp, std::vector<std::unique_ptr<HloInstruction>>& pending,
+    std::unique_ptr<HloInstruction> root = nullptr,
+    const std::shared_ptr<OriginalValue>& ov = nullptr) {
+  for (auto& tmp : pending) {
+    comp->AddInstruction(std::move(tmp));
+  }
+  pending.clear();
+  HloInstruction* added =
+      root != nullptr ? comp->AddInstruction(std::move(root)) : nullptr;
+  if (added != nullptr && ov != nullptr) {
+    added->set_original_value(ov);
+  }
+  return added;
+}
+
+HloInstruction* CreateReplacementWhile(HloInstruction* old_while_op,
+                                       const Shape& new_shape,
+                                       HloComputation* while_cond,
+                                       HloComputation* while_body,
+                                       HloInstruction* new_init) {
+  auto* new_while_op =
+      old_while_op->parent()->AddInstruction(HloInstruction::CreateWhile(
+          new_shape, while_cond, while_body, new_init));
+  new_while_op->CopyBackendConfigFrom(old_while_op);
+  CopyFrontendAttributes(old_while_op, new_while_op);
+  CopyMetadata(old_while_op, new_while_op);
+  return new_while_op;
+}
+
+bool HasSendOrRecv(const HloComputation* comp) {
+  for (const HloInstruction* instr : comp->instructions()) {
+    switch (instr->opcode()) {
+      case HloOpcode::kSend:
+      case HloOpcode::kSendDone:
+      case HloOpcode::kRecv:
+      case HloOpcode::kRecvDone:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
 }
 
 // This is a utility function that removes the tuple indices whose bit is not
@@ -266,23 +383,154 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
   };
 
   // Create the new while condition, body, and init value.
-  absl::flat_hash_map<const HloInstruction*, std::unique_ptr<HloInstruction>>
-      while_cond_replacements = make_while_computation_replacements(while_cond);
-  std::unique_ptr<HloComputation> new_while_cond =
-      while_cond->CloneWithReplacements(&while_cond_replacements);
+  // When `while_cond` and `while_body` are exclusively owned by `while_op`,
+  // mutate them in-place to avoid cloning large loop bodies.
+  HloComputation* new_while_cond_ptr = nullptr;
+  HloComputation* new_while_body_ptr = nullptr;
+  bool mutated_in_place = false;
 
-  absl::flat_hash_map<const HloInstruction*, std::unique_ptr<HloInstruction>>
-      while_body_replacements = make_while_computation_replacements(while_body);
-  std::vector<HloInstruction*> new_while_body_root_elems;
-  new_while_body_root_elems.reserve(new_to_old_tuple_idx.size());
-  for (int64_t old_idx : new_to_old_tuple_idx) {
-    new_while_body_root_elems.push_back(
-        while_body_root->mutable_operand(old_idx));
+  if (CanMutateWhileComputationsInPlace(module, while_cond, while_body) &&
+      !while_body_root->HasControlDependencies() &&
+      while_body_root->user_count() == 0) {
+    auto collect_dead_subgraph =
+        [&](HloComputation* comp,
+            HloInstruction* skip_root) -> std::optional<
+            absl::flat_hash_set<HloInstruction*>> {
+      absl::flat_hash_set<HloInstruction*> dead_set;
+      std::vector<HloInstruction*> worklist;
+      HloInstruction* param = comp->parameter_instruction(0);
+      for (HloInstruction* user : param->users()) {
+        if (user == skip_root) {
+          continue;
+        }
+        if (user->opcode() != HloOpcode::kGetTupleElement) {
+          return std::nullopt;
+        }
+        if (!old_to_new_tuple_idx.contains(user->tuple_index())) {
+          if (dead_set.insert(user).second) {
+            worklist.push_back(user);
+          }
+        }
+      }
+      while (!worklist.empty()) {
+        HloInstruction* curr = worklist.back();
+        worklist.pop_back();
+        if (curr == comp->root_instruction() || curr == param ||
+            curr->HasControlDependencies() || curr->HasSideEffect()) {
+          return std::nullopt;
+        }
+        for (HloInstruction* user : curr->users()) {
+          if (user == skip_root) {
+            continue;
+          }
+          if (dead_set.insert(user).second) {
+            worklist.push_back(user);
+          }
+        }
+      }
+      return dead_set;
+    };
+
+    auto cond_dead = collect_dead_subgraph(while_cond, /*skip_root=*/nullptr);
+    auto body_dead = collect_dead_subgraph(while_body, while_body_root);
+    bool surviving_root_ok = cond_dead.has_value() && body_dead.has_value();
+    if (surviving_root_ok) {
+      for (int64_t old_idx : new_to_old_tuple_idx) {
+        if (body_dead->contains(while_body_root->operand(old_idx))) {
+          surviving_root_ok = false;
+          break;
+        }
+      }
+    }
+
+    if (surviving_root_ok) {
+      // Replace while_body's root tuple with the surviving elements.
+      std::vector<HloInstruction*> new_while_body_root_elems;
+      new_while_body_root_elems.reserve(new_to_old_tuple_idx.size());
+      for (int64_t old_idx : new_to_old_tuple_idx) {
+        new_while_body_root_elems.push_back(
+            while_body_root->mutable_operand(old_idx));
+      }
+      HloInstruction* new_body_root = while_body->AddInstruction(
+          HloInstruction::CreateTuple(new_while_body_root_elems));
+      CopyOriginalValue(while_body_root, new_body_root, old_to_new_tuple_idx);
+      while_body->set_root_instruction(new_body_root,
+                                       /*accept_different_shape=*/true);
+      ABSL_RETURN_IF_ERROR(while_body->RemoveInstruction(while_body_root));
+
+      auto finish_comp_in_place =
+          [&](HloComputation* comp,
+              absl::flat_hash_set<HloInstruction*>& dead_set) -> absl::Status {
+        std::vector<HloInstruction*> ready;
+        ready.reserve(dead_set.size());
+        for (HloInstruction* node : dead_set) {
+          if (node->user_count() == 0) {
+            ready.push_back(node);
+          }
+        }
+        for (HloInstruction* node : ready) {
+          dead_set.erase(node);
+        }
+        while (!ready.empty()) {
+          HloInstruction* node = ready.back();
+          ready.pop_back();
+          absl::InlinedVector<HloInstruction*, 4> operands(
+              node->operands().begin(), node->operands().end());
+          ABSL_RETURN_IF_ERROR(comp->RemoveInstruction(node));
+          for (HloInstruction* op : operands) {
+            if (op->user_count() == 0 && dead_set.erase(op) > 0) {
+              ready.push_back(op);
+            }
+          }
+        }
+        CHECK(dead_set.empty());
+
+        HloInstruction* param = comp->parameter_instruction(0);
+        for (HloInstruction* user : param->users()) {
+          CHECK_EQ(user->opcode(), HloOpcode::kGetTupleElement)
+              << user->ToString(print_no_metadata);
+          user->set_tuple_index(old_to_new_tuple_idx.at(user->tuple_index()));
+        }
+        *param->mutable_shape() = new_while_shape;
+        param->clear_sharding();
+        CopyOriginalValue(param, param, old_to_new_tuple_idx);
+        return absl::OkStatus();
+      };
+
+      ABSL_RETURN_IF_ERROR(finish_comp_in_place(while_cond, *cond_dead));
+      ABSL_RETURN_IF_ERROR(finish_comp_in_place(while_body, *body_dead));
+      new_while_cond_ptr = while_cond;
+      new_while_body_ptr = while_body;
+      mutated_in_place = true;
+    }
   }
-  while_body_replacements.emplace(
-      while_body_root, HloInstruction::CreateTuple(new_while_body_root_elems));
-  std::unique_ptr<HloComputation> new_while_body =
-      while_body->CloneWithReplacements(&while_body_replacements);
+
+  if (!mutated_in_place) {
+    absl::flat_hash_map<const HloInstruction*, std::unique_ptr<HloInstruction>>
+        while_cond_replacements =
+            make_while_computation_replacements(while_cond);
+    std::unique_ptr<HloComputation> new_while_cond =
+        while_cond->CloneWithReplacements(&while_cond_replacements);
+
+    absl::flat_hash_map<const HloInstruction*, std::unique_ptr<HloInstruction>>
+        while_body_replacements =
+            make_while_computation_replacements(while_body);
+    std::vector<HloInstruction*> new_while_body_root_elems;
+    new_while_body_root_elems.reserve(new_to_old_tuple_idx.size());
+    for (int64_t old_idx : new_to_old_tuple_idx) {
+      new_while_body_root_elems.push_back(
+          while_body_root->mutable_operand(old_idx));
+    }
+    while_body_replacements.emplace(
+        while_body_root,
+        HloInstruction::CreateTuple(new_while_body_root_elems));
+    std::unique_ptr<HloComputation> new_while_body =
+        while_body->CloneWithReplacements(&while_body_replacements);
+    new_while_cond_ptr =
+        module->AddEmbeddedComputation(std::move(new_while_cond));
+    new_while_body_ptr =
+        module->AddEmbeddedComputation(std::move(new_while_body));
+  }
 
   std::vector<HloInstruction*> new_while_init_elems;
   new_while_init_elems.reserve(new_to_old_tuple_idx.size());
@@ -300,25 +548,24 @@ static absl::StatusOr<HloInstruction*> RemoveDeadTupleIndices(
 
   // Create the new while op.
   auto* new_while_op = computation->AddInstruction(HloInstruction::CreateWhile(
-      new_while_shape,
-      module->AddEmbeddedComputation(std::move(new_while_cond)),
-      module->AddEmbeddedComputation(std::move(new_while_body)),
-      new_while_init));
+      new_while_shape, new_while_cond_ptr, new_while_body_ptr, new_while_init));
   new_while_op->CopyBackendConfigFrom(while_op);
   CopyFrontendAttributes(while_op, new_while_op);
   CopyMetadata(while_op, new_while_op);
 
   CopyOriginalValue(while_init, new_while_init, old_to_new_tuple_idx);
   CopyOriginalValue(while_op, new_while_op, old_to_new_tuple_idx);
-  CopyOriginalValue(while_body->parameter_instruction(0),
-                    new_while_op->while_body()->parameter_instruction(0),
-                    old_to_new_tuple_idx);
-  CopyOriginalValue(while_cond->parameter_instruction(0),
-                    new_while_op->while_condition()->parameter_instruction(0),
-                    old_to_new_tuple_idx);
-  CopyOriginalValue(while_body_root,
-                    new_while_op->while_body()->root_instruction(),
-                    old_to_new_tuple_idx);
+  if (!mutated_in_place) {
+    CopyOriginalValue(while_body->parameter_instruction(0),
+                      new_while_op->while_body()->parameter_instruction(0),
+                      old_to_new_tuple_idx);
+    CopyOriginalValue(while_cond->parameter_instruction(0),
+                      new_while_op->while_condition()->parameter_instruction(0),
+                      old_to_new_tuple_idx);
+    CopyOriginalValue(while_body_root,
+                      new_while_op->while_body()->root_instruction(),
+                      old_to_new_tuple_idx);
+  }
 
   // Create a tuple op that recreates the output of the old while op.  That is,
   // we transform to
@@ -1069,6 +1316,86 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
     return true;
   }
 
+  absl::flat_hash_map<int64_t, int64_t> old_to_new_tuple_idx;
+  for (int64_t i = 0, new_i = 0; i < while_shape.tuple_shapes().size(); ++i) {
+    if (!constant_tuple_indices.contains(i)) {
+      old_to_new_tuple_idx[i] = new_i++;
+    }
+  }
+
+  if (CanMutateWhileComputationsInPlace(module, while_cond, while_body)) {
+    auto add_constant_elems_in_comp = [&](HloComputation* comp,
+                                          HloInstruction* instr,
+                                          const std::shared_ptr<OriginalValue>&
+                                              old_ov) -> HloInstruction* {
+      CHECK(ShapeUtil::Compatible(instr->shape(), new_while_shape));
+      std::vector<HloInstruction*> tuple_elems;
+      tuple_elems.reserve(while_shape.tuple_shapes().size());
+      int64_t j = 0;
+      for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
+        if (constant_tuple_indices.contains(i)) {
+          tuple_elems.push_back(
+              comp == computation
+                  ? while_init->mutable_operand(i)
+                  : comp->AddInstruction(while_init->operand(i)->Clone()));
+        } else {
+          tuple_elems.push_back(
+              comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+                  while_shape.tuple_shapes(i), instr, j)));
+          ++j;
+        }
+      }
+      HloInstruction* tuple =
+          comp->AddInstruction(HloInstruction::CreateTuple(tuple_elems));
+      if (old_ov != nullptr) {
+        tuple->set_original_value(old_ov);
+      }
+      return tuple;
+    };
+
+    auto remove_constant_elems_in_comp =
+        [&](HloComputation* comp, HloInstruction* instr) -> HloInstruction* {
+      CHECK(ShapeUtil::Compatible(instr->shape(), while_shape));
+      std::vector<HloInstruction*> tuple_elems;
+      tuple_elems.reserve(new_while_shape.tuple_shapes().size());
+      for (int i = 0; i < while_shape.tuple_shapes().size(); ++i) {
+        if (!constant_tuple_indices.contains(i)) {
+          tuple_elems.push_back(
+              comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+                  while_shape.tuple_shapes(i), instr, i)));
+        }
+      }
+      HloInstruction* new_tuple =
+          comp->AddInstruction(HloInstruction::CreateTuple(tuple_elems));
+      CopyOriginalValue(instr, new_tuple, old_to_new_tuple_idx);
+      return new_tuple;
+    };
+
+    ABSL_RETURN_IF_ERROR(RewriteWhileParamsInPlace(
+        while_cond, while_body, new_while_shape,
+        [&](HloComputation* comp, HloInstruction* param,
+            const std::shared_ptr<OriginalValue>& old_ov) {
+          return add_constant_elems_in_comp(comp, param, old_ov);
+        },
+        [&](HloInstruction* param, const std::shared_ptr<OriginalValue>&) {
+          CopyOriginalValue(param, param, old_to_new_tuple_idx);
+        }));
+
+    HloInstruction* new_root =
+        remove_constant_elems_in_comp(while_body, while_body->root_instruction());
+    while_body->set_root_instruction(new_root, /*accept_different_shape=*/true);
+
+    HloInstruction* new_init =
+        remove_constant_elems_in_comp(computation, while_init);
+    HloInstruction* new_while_op = CreateReplacementWhile(
+        while_op, new_while_shape, while_cond, while_body, new_init);
+    CopyOriginalValue(while_op, new_while_op, old_to_new_tuple_idx);
+    HloInstruction* replacement = add_constant_elems_in_comp(
+        computation, new_while_op, while_op->original_value());
+    ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(while_op, replacement));
+    return true;
+  }
+
   std::unique_ptr<HloComputation> new_while_cond =
       while_cond->CloneWithReplacementPairs({
           while_cond->parameter_instruction(0),
@@ -1102,12 +1429,6 @@ static absl::StatusOr<bool> TryRemoveConstantParams(HloInstruction* while_op) {
       module->AddEmbeddedComputation(std::move(new_while_cond)),
       module->AddEmbeddedComputation(std::move(new_while_body)),
       add_new_instr(remove_constant_elems(while_init))));
-  absl::flat_hash_map<int64_t, int64_t> old_to_new_tuple_idx;
-  for (int64_t i = 0, new_i = 0; i < while_shape.tuple_shapes().size(); ++i) {
-    if (!constant_tuple_indices.contains(i)) {
-      old_to_new_tuple_idx[i] = new_i++;
-    }
-  }
   CopyOriginalValue(while_init, new_while_op->mutable_operand(0),
                     old_to_new_tuple_idx);
   CopyOriginalValue(while_op, new_while_op, old_to_new_tuple_idx);
@@ -1446,6 +1767,59 @@ static absl::StatusOr<bool> TryFlattenNestedTuples(HloInstruction* while_op) {
     return HloInstruction::CreateTuple(GetFlatTupleElems(instr, &new_instrs));
   };
 
+  if (CanMutateWhileComputationsInPlace(module, while_cond, while_body)) {
+    auto add_nested_in_comp = [&](HloComputation* comp, HloInstruction* instr,
+                                  const std::shared_ptr<OriginalValue>& old_ov) {
+      new_instrs.clear();
+      return MaterializePendingInstructions(comp, new_instrs, nested(instr),
+                                            old_ov);
+    };
+    auto add_flattened_in_comp = [&](HloComputation* comp,
+                                     HloInstruction* instr) {
+      new_instrs.clear();
+      return MaterializePendingInstructions(comp, new_instrs, flattened(instr));
+    };
+    auto flatten_original_value_from =
+        [&](const std::shared_ptr<OriginalValue>& old_ov,
+            HloInstruction* new_instr) {
+          if (old_ov != nullptr) {
+            auto new_original_value = std::make_shared<OriginalValue>(
+                new_instr->shape(), old_ov->call_hierarchy());
+            int64_t i = 0;
+            for (auto& [shape_index, original_array] :
+                 old_ov->tree().leaves()) {
+              *new_original_value->mutable_tree()->mutable_element({i++}) =
+                  original_array;
+            }
+            new_instr->set_original_value(new_original_value);
+          }
+        };
+
+    ABSL_RETURN_IF_ERROR(RewriteWhileParamsInPlace(
+        while_cond, while_body, flattened_shape, add_nested_in_comp,
+        [&](HloInstruction* param,
+            const std::shared_ptr<OriginalValue>& old_ov) {
+          flatten_original_value_from(old_ov, param);
+        }));
+
+    HloInstruction* old_root = while_body->root_instruction();
+    HloInstruction* flat_root = add_flattened_in_comp(while_body, old_root);
+    flatten_original_value(old_root, flat_root);
+    while_body->set_root_instruction(flat_root,
+                                     /*accept_different_shape=*/true);
+
+    HloInstruction* flat_init = add_flattened_in_comp(computation, while_init);
+    HloInstruction* new_while_op = CreateReplacementWhile(
+        while_op, flattened_shape, while_cond, while_body, flat_init);
+    flatten_original_value(while_init, flat_init);
+    flatten_original_value(while_op, new_while_op);
+    HloInstruction* nested_while = add_nested_in_comp(
+        computation, new_while_op, while_op->original_value());
+    ABSL_RETURN_IF_ERROR(
+        computation->ReplaceInstruction(while_op, nested_while));
+    return true;
+  }
+
   // Create a new while-condition computation, where parameter 0 has flat shape
   // but all uses of it go through the nested shape.
   std::unique_ptr<HloComputation> new_while_cond =
@@ -1699,6 +2073,49 @@ static absl::StatusOr<HloInstruction*> TryMergeInductionVariables(
     return add_new_instr(HloInstruction::CreateTuple(tuple_elems));
   };
 
+  if (CanMutateWhileComputationsInPlace(module, while_cond, while_body)) {
+    auto add_old_form_in_comp = [&](HloComputation* comp, HloInstruction* instr,
+                                    const std::shared_ptr<OriginalValue>&
+                                        old_ov) {
+      new_instrs.clear();
+      return MaterializePendingInstructions(
+          comp, new_instrs, convert_to_old_form(instr), old_ov);
+    };
+
+    ABSL_RETURN_IF_ERROR(RewriteWhileParamsInPlace(
+        while_cond, while_body, new_while_shape, add_old_form_in_comp,
+        [](HloInstruction*, const std::shared_ptr<OriginalValue>&) {}));
+
+    HloInstruction* old_root = while_body->root_instruction();
+    new_instrs.clear();
+    HloInstruction* new_root = MaterializePendingInstructions(
+        while_body, new_instrs,
+        convert_to_new_form(
+            old_root,
+            Cast<HloParameterInstruction>(while_body->parameter_instruction(0))),
+        old_root->original_value());
+    while_body->set_root_instruction(new_root, /*accept_different_shape=*/true);
+
+    new_instrs.clear();
+    HloInstruction* new_init = get_new_while_init(while_init);
+    MaterializePendingInstructions(computation, new_instrs);
+    HloInstruction* new_while = CreateReplacementWhile(
+        while_op, new_while_shape, while_cond, while_body, new_init);
+    if (auto original_value = while_init->original_value()) {
+      new_while->while_init()->set_original_value(original_value);
+    }
+    if (auto original_value = while_op->original_value()) {
+      new_while->set_original_value(original_value);
+    }
+    if (added_trip_counter) {
+      AppendToWhileLoopOriginalValue(new_while, {nullptr});
+    }
+    HloInstruction* replacement = add_old_form_in_comp(
+        computation, new_while, while_op->original_value());
+    ABSL_RETURN_IF_ERROR(computation->ReplaceInstruction(while_op, replacement));
+    return new_while;
+  }
+
   std::unique_ptr<HloComputation> new_while_cond =
       while_cond->CloneWithReplacementPairs({
           while_cond->parameter_instruction(0),
@@ -1793,6 +2210,9 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
   // instructions while we iterate.
   std::vector<HloInstruction*> while_ops;
   for (auto* comp : module->computations(execution_threads)) {
+    if (comp->IsFusionComputation()) {
+      continue;
+    }
     for (auto* instr : comp->instructions()) {
       if (instr->opcode() == HloOpcode::kWhile) {
         while_ops.push_back(instr);
@@ -1854,12 +2274,8 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
     // on the particular loop structure around the node matching on the send and
     // recv sides.  Other while simplifications require us to remove the loop
     // and replace it with a new one, so we can't do that either.
-    if (ContainsInstrWithOpcode(while_op->while_body(),
-                                {HloOpcode::kSend, HloOpcode::kSendDone,
-                                 HloOpcode::kRecv, HloOpcode::kRecvDone}) ||
-        ContainsInstrWithOpcode(while_op->while_condition(),
-                                {HloOpcode::kSend, HloOpcode::kSendDone,
-                                 HloOpcode::kRecv, HloOpcode::kRecvDone})) {
+    if (HasSendOrRecv(while_op->while_body()) ||
+        HasSendOrRecv(while_op->while_condition())) {
       VLOG(2) << "Not attempting to simplify while loop because it contains a "
                  "send/recv node: "
               << while_op->ToShortString();
@@ -1878,12 +2294,53 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
       continue;
     }
 
+    // Pre-scan the while body root once to find which integral types have at
+    // least 2 kAdd operands (a necessary condition for TryMergeInductionVariables
+    // to find >= 2 induction vars / trip counters), avoiding 6 full scans over
+    // large loop tuples when none qualify.
+    int add_counts[6] = {};
+    constexpr PrimitiveType kMergeTypes[6] = {S8, U8, S32, U32, S64, U64};
+    const HloInstruction* body_root = while_op->while_body()->root_instruction();
+    if (while_op->operand(0)->opcode() == HloOpcode::kTuple &&
+        body_root->opcode() == HloOpcode::kTuple) {
+      for (const HloInstruction* op : body_root->operands()) {
+        if (op->opcode() != HloOpcode::kAdd || !op->shape().IsArray()) {
+          continue;
+        }
+        switch (op->shape().element_type()) {
+          case S8:
+            ++add_counts[0];
+            break;
+          case U8:
+            ++add_counts[1];
+            break;
+          case S32:
+            ++add_counts[2];
+            break;
+          case U32:
+            ++add_counts[3];
+            break;
+          case S64:
+            ++add_counts[4];
+            break;
+          case U64:
+            ++add_counts[5];
+            break;
+          default:
+            break;
+        }
+      }
+    }
     bool merged_induction_vars = false;
     // Notably missing from this list are S16 and U16.  These don't currently
     // work because S/U16 literals are not implemented.
-    for (auto elem_ty : {S8, U8, S32, U32, S64, U64}) {
-      ABSL_ASSIGN_OR_RETURN(auto* new_while_op,
-                            TryMergeInductionVariables(while_op, elem_ty));
+    for (int type_idx = 0; type_idx < 6; ++type_idx) {
+      if (add_counts[type_idx] < 2) {
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          auto* new_while_op,
+          TryMergeInductionVariables(while_op, kMergeTypes[type_idx]));
       if (new_while_op) {
         while_op = new_while_op;
         changed = true;

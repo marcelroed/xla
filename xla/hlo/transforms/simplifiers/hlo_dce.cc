@@ -16,12 +16,10 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 
 #include <cstdint>
-#include <functional>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <set>
-#include <stack>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -127,9 +125,6 @@ absl::StatusOr<bool> RemoveMultiOutputFusionsUnusedOutputs(
     return false;
   }
 
-  // The order of the used outputs is relevant for the algorithm below.
-  std::set<int64_t> used_tuple_elements;
-
   // We only support this cleanup if all users of the fusion instruction are
   // GetTupleElement ops, and there is at least one user of
   // 'fusion_instruction'.
@@ -137,28 +132,60 @@ absl::StatusOr<bool> RemoveMultiOutputFusionsUnusedOutputs(
     return false;
   }
 
-  for (HloInstruction* gte : fusion_instruction->users()) {
-    if (gte->opcode() != HloOpcode::kGetTupleElement) {
+  HloInstruction* root = computation->root_instruction();
+  const int64_t num_outputs = root->operand_count();
+
+  // Fast path: track used tuple elements without allocating a std::set when
+  // all outputs are used (the common case for multi-output fusions).
+  std::set<int64_t> used_tuple_elements;
+  if (num_outputs <= 64) {
+    uint64_t used_mask = 0;
+    for (HloInstruction* gte : fusion_instruction->users()) {
+      if (gte->opcode() != HloOpcode::kGetTupleElement) {
+        return false;
+      }
+      used_mask |= (uint64_t{1} << gte->tuple_index());
+    }
+    const uint64_t all_outputs_mask =
+        num_outputs == 64 ? ~uint64_t{0}
+                          : ((uint64_t{1} << num_outputs) - 1);
+    if (used_mask == all_outputs_mask) {
       return false;
     }
-    used_tuple_elements.insert(gte->tuple_index());
-  }
-
-  // Any side effecting outputs to be kept.
-  HloInstruction* root = computation->root_instruction();
-  for (int64_t i = 0; i < root->operand_count(); ++i) {
-    if (used_tuple_elements.contains(i)) {
-      continue;
+    for (int64_t i = 0; i < num_outputs; ++i) {
+      const uint64_t bit = uint64_t{1} << i;
+      if ((used_mask & bit) != 0 || root->operand(i)->HasSideEffect()) {
+        used_mask |= bit;
+        used_tuple_elements.insert(i);
+      }
     }
-    if (root->operand(i)->HasSideEffect()) {
-      used_tuple_elements.insert(i);
+    if (used_mask == all_outputs_mask) {
+      return false;
     }
-  }
-
-  // If all outputs are used, nothing to clean up.
-  if (used_tuple_elements.size() ==
-      computation->root_instruction()->operand_count()) {
-    return false;
+  } else {
+    std::vector<uint8_t> is_used(num_outputs, 0);
+    int64_t used_count = 0;
+    for (HloInstruction* gte : fusion_instruction->users()) {
+      if (gte->opcode() != HloOpcode::kGetTupleElement) {
+        return false;
+      }
+      int64_t idx = gte->tuple_index();
+      if (!is_used[idx]) {
+        is_used[idx] = 1;
+        ++used_count;
+      }
+    }
+    if (used_count == num_outputs) {
+      return false;
+    }
+    for (int64_t i = 0; i < num_outputs; ++i) {
+      if (is_used[i] || root->operand(i)->HasSideEffect()) {
+        used_tuple_elements.insert(i);
+      }
+    }
+    if (static_cast<int64_t>(used_tuple_elements.size()) == num_outputs) {
+      return false;
+    }
   }
 
   std::vector<Shape> tuple_shapes;
@@ -224,28 +251,19 @@ absl::StatusOr<bool> RemoveMultiOutputFusionsUnusedOutputs(
   return true;
 }
 
-bool CanRemoveInstruction(
-    const HloInstruction* instruction,
-    bool remove_cross_partition_collective_ops,
-    const std::function<std::vector<HloInstruction*>(const HloComputation*)>&
-        computation_callers) {
+bool CanRemoveNonParamInstruction(const HloInstruction* instruction,
+                                  bool remove_cross_partition_collective_ops) {
   if (instruction->parent() == nullptr || !instruction->IsDead() ||
-      frontend::HasDisableWhileLoopDceAttr(instruction)) {
+      instruction->opcode() == HloOpcode::kParameter ||
+      instruction->HasControlDependencies()) {
     return false;
   }
 
-  if (!instruction->parent()->IsSafelyRemovable(
-          instruction,
-          /*ignore_control_dependency=*/false,
-          /*computation_callers=*/computation_callers)) {
+  const bool has_fe = instruction->has_frontend_attributes();
+  if (has_fe && frontend::HasDisableWhileLoopDceAttr(instruction)) {
     return false;
   }
-  // We cannot remove a parameter directly, because it may cause a
-  // renumbering of other parameters which may invalidate some of the
-  // pointers in the worklist.
-  if (instruction->opcode() == HloOpcode::kParameter) {
-    return false;
-  }
+
   if (instruction->IsCustomCall("Sharding") &&
       (instruction->operand(0)->IsRoot() ||
        instruction->operand(0)->opcode() == HloOpcode::kParameter ||
@@ -254,17 +272,20 @@ bool CanRemoveInstruction(
   }
   auto has_dce_side_effect_attr = [](const HloInstruction* inst,
                                      absl::string_view value) {
-    if (inst == nullptr) {
+    if (inst == nullptr || !inst->has_frontend_attributes()) {
       return false;
     }
     return inst->get_frontend_attribute(kDceSideEffectFrontendAttribute) ==
            value;
   };
+  const HloInstruction* async_chain_start =
+      instruction->IsAsynchronous() ? instruction->async_chain_start()
+                                    : nullptr;
   // Reverse postorder visits async-done before async-start. If "false" is
   // set on async-start, async-done must inspect async_chain_start().
   // otherwise only async-done will be removed, leaving a dangling async-start
-  if (has_dce_side_effect_attr(instruction, "false") ||
-      has_dce_side_effect_attr(instruction->async_chain_start(), "false")) {
+  if ((has_fe && has_dce_side_effect_attr(instruction, "false")) ||
+      has_dce_side_effect_attr(async_chain_start, "false")) {
     return false;
   }
   if (instruction->HasSideEffect()) {
@@ -285,8 +306,8 @@ bool CanRemoveInstruction(
     bool allow_custom_call =
         (instruction->IsCustomCall("tpu_custom_call") ||
          instruction->IsAsynchronous()) &&
-        (has_dce_side_effect_attr(instruction, "true") ||
-         has_dce_side_effect_attr(instruction->async_chain_start(), "true"));
+        ((has_fe && has_dce_side_effect_attr(instruction, "true")) ||
+         has_dce_side_effect_attr(async_chain_start, "true"));
     if (!allow_collective && !allow_while && !allow_custom_call) {
       return false;
     }
@@ -295,25 +316,57 @@ bool CanRemoveInstruction(
 }
 
 absl::StatusOr<bool> RemoveDeadRoots(
-    HloComputation* computation, bool remove_cross_partition_collective_ops,
-    const std::function<std::vector<HloInstruction*>(const HloComputation*)>&
-        computation_callers) {
+    HloComputation* computation, bool remove_cross_partition_collective_ops) {
+  // Single linear scan: collect dead non-parameter instructions directly into
+  // a worklist without building MakeInstructionPostOrder() or allocating a
+  // std::queue/flat_hash_set per dead root.
+  std::vector<HloInstruction*> worklist;
+  for (HloInstruction* instruction : computation->instructions()) {
+    if (instruction->IsDead() &&
+        instruction->opcode() != HloOpcode::kParameter) {
+      worklist.push_back(instruction);
+    }
+  }
+  if (worklist.empty()) {
+    return false;
+  }
+
   bool changed = false;
-  auto post_order = computation->MakeInstructionPostOrder();
-  for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
-    HloInstruction* instruction = *it;
-    if (!CanRemoveInstruction(instruction,
-                              remove_cross_partition_collective_ops,
-                              computation_callers)) {
+  std::vector<HloInstruction*> operands;
+  while (!worklist.empty()) {
+    HloInstruction* instruction = worklist.back();
+    worklist.pop_back();
+    if (!CanRemoveNonParamInstruction(instruction,
+                                      remove_cross_partition_collective_ops)) {
       continue;
+    }
+    if (instruction->opcode() == HloOpcode::kAfterAll) {
+      bool keep_after_all = false;
+      for (const HloInstruction* operand : instruction->operands()) {
+        const HloInstruction* source = operand;
+        if (operand->opcode() == HloOpcode::kGetTupleElement) {
+          source = operand->operand(0);
+        }
+        if (source->HasSideEffect() && operand->user_count() == 1) {
+          keep_after_all = true;
+          break;
+        }
+      }
+      if (keep_after_all) {
+        continue;
+      }
     }
     VLOG(1) << "Removing dead root " << instruction->ToString()
             << " and its unused operands";
-    ABSL_RETURN_IF_ERROR(computation->RemoveInstructionAndUnusedOperands(
-        instruction, /*cleanup=*/std::nullopt,
-        /*ignore_control_dependencies=*/false,
-        /*computation_callers=*/computation_callers));
+    operands.assign(instruction->operands().begin(),
+                    instruction->operands().end());
+    ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(instruction));
     changed = true;
+    for (HloInstruction* operand : operands) {
+      if (operand->IsDead() && operand->opcode() != HloOpcode::kParameter) {
+        worklist.push_back(operand);
+      }
+    }
   }
   return changed;
 }
@@ -337,10 +390,30 @@ absl::Status RemoveDeadParametersFromEntryComputationLayout(
 }
 
 absl::StatusOr<bool> RemoveDeadParameters(
-    HloComputation* computation,
-    const std::function<std::vector<HloInstruction*>(const HloComputation*)>&
-        computation_callers,
+    HloComputation* computation, CallGraph* call_graph,
     bool remove_dead_parameters_from_entry_computation) {
+  // Fast pre-scan: avoid copying parameter_instructions() when no parameter is
+  // dead.
+  bool has_dead_param = false;
+  for (const HloInstruction* parameter : computation->parameter_instructions()) {
+    if (parameter->IsDead()) {
+      has_dead_param = true;
+      break;
+    }
+  }
+  if (!has_dead_param) {
+    return false;
+  }
+
+  auto computation_callers =
+      [call_graph](
+          const HloComputation* comp) -> std::vector<HloInstruction*> {
+    if (call_graph == nullptr) {
+      return {};
+    }
+    return call_graph->GetComputationCallers(comp);
+  };
+
   bool changed = false;
   bool update_entry_computation_layout =
       computation->IsEntryComputation() &&
@@ -381,13 +454,16 @@ absl::StatusOr<bool> RemoveDeadParameters(
   return changed;
 }
 
-void PopulateAgenda(HloModule* module, std::stack<HloComputation*>& agenda,
+void PopulateAgenda(HloModule* module, std::vector<HloComputation*>& agenda,
                     absl::flat_hash_set<HloComputation*>& to_remove) {
   // Use computations from all execution threads when determining reachability.
+  const int64_t num_computations = module->computation_count();
+  to_remove.reserve(num_computations);
+  agenda.reserve(num_computations);
   for (HloComputation* computation : module->computations()) {
     to_remove.insert(computation);
   }
-  agenda.push(module->entry_computation());
+  agenda.push_back(module->entry_computation());
   to_remove.erase(module->entry_computation());
 }
 
@@ -398,15 +474,15 @@ void PopulateAgenda(HloModule* module, std::stack<HloComputation*>& agenda,
 // that's ok for the use case of fusion computations that should have a unique
 // calling instruction anyway.
 absl::StatusOr<bool> ProcessAgenda(
-    HloModule* module, std::stack<HloComputation*>& agenda,
+    HloModule* module, std::vector<HloComputation*>& agenda,
     absl::flat_hash_set<HloComputation*>& to_remove,
     const absl::flat_hash_set<absl::string_view>& execution_threads,
     bool remove_cross_partition_collective_ops, CallGraph* call_graph,
     bool remove_dead_parameters_from_entry_computation) {
   bool changed = false;
   while (!agenda.empty()) {
-    HloComputation* computation = agenda.top();
-    agenda.pop();
+    HloComputation* computation = agenda.back();
+    agenda.pop_back();
 
     if (execution_threads.empty() ||
         execution_threads.contains(computation->execution_thread())) {
@@ -428,7 +504,7 @@ absl::StatusOr<bool> ProcessAgenda(
         for (HloComputation* called_computation :
              instruction->called_computations()) {
           if (to_remove.erase(called_computation) > 0) {
-            agenda.push(called_computation);
+            agenda.push_back(called_computation);
           }
         }
       }
@@ -454,17 +530,14 @@ absl::StatusOr<bool> RemoveDanglingComputations(
       }
     }
   }
-  for (auto iterator = module->computations().begin();
-       iterator != module->computations().end(); ++iterator) {
-    // Only remove computations from the specified execution threads.
-    auto computation = *iterator;
-    if (to_remove.contains(computation)) {
-      if (execution_threads.empty() ||
-          execution_threads.contains(computation->execution_thread())) {
-        ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(
-            iterator.underlying_iterator().underlying_iterator()));
-        changed = true;
-      }
+  if (to_remove.empty()) {
+    return false;
+  }
+  for (HloComputation* computation : to_remove) {
+    if (execution_threads.empty() ||
+        execution_threads.contains(computation->execution_thread())) {
+      ABSL_RETURN_IF_ERROR(module->RemoveEmbeddedComputation(computation));
+      changed = true;
     }
   }
   return changed;
@@ -478,15 +551,6 @@ const HloPassFactory* const kHloDCERegistration =
 /*static*/ absl::StatusOr<bool> HloDCE::RunOnComputation(
     HloComputation* computation, bool remove_cross_partition_collective_ops,
     CallGraph* call_graph, bool remove_dead_parameters_from_entry_computation) {
-  auto computation_callers =
-      [call_graph](
-          const HloComputation* computation) -> std::vector<HloInstruction*> {
-    if (call_graph == nullptr) {
-      return {};
-    }
-    return call_graph->GetComputationCallers(computation);
-  };
-
   bool changed = false;
   ABSL_ASSIGN_OR_RETURN(bool fusion_changed,
                         RemoveMultiOutputFusionsUnusedOutputs(computation));
@@ -494,13 +558,12 @@ const HloPassFactory* const kHloDCERegistration =
 
   ABSL_ASSIGN_OR_RETURN(
       bool dead_roots_changed,
-      RemoveDeadRoots(computation, remove_cross_partition_collective_ops,
-                      computation_callers));
+      RemoveDeadRoots(computation, remove_cross_partition_collective_ops));
   changed |= dead_roots_changed;
 
   ABSL_ASSIGN_OR_RETURN(
       bool dead_parameters_changed,
-      RemoveDeadParameters(computation, computation_callers,
+      RemoveDeadParameters(computation, call_graph,
                            remove_dead_parameters_from_entry_computation));
   changed |= dead_parameters_changed;
 
@@ -520,7 +583,7 @@ absl::StatusOr<bool> HloDCE::RunImpl(
 
   bool changed = false;
 
-  std::stack<HloComputation*> agenda;
+  std::vector<HloComputation*> agenda;
   absl::flat_hash_set<HloComputation*> to_remove;
   PopulateAgenda(module, agenda, to_remove);
 

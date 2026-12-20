@@ -106,6 +106,7 @@ limitations under the License.
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
+#include "xla/fast_autotune.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
@@ -1995,6 +1996,143 @@ PjRtStreamExecutorRawClient::UpdateCompileOptions(
   return device_assignment;
 }
 
+namespace {
+
+// Fast, deterministic 128-bit structural fingerprint of an HloModule that
+// avoids printing and canonical-sorting the entire post-optimization HLO text
+// (which inlines all subcomputations under HloPrintOptions::ModuleFingerprint()
+// and takes hundreds of milliseconds on large fused modules).
+std::string ComputeFastModuleFingerprint128(const HloModule& module) {
+  uint64_t lo = 0x9e3779b97f4a7c15ULL;
+  uint64_t hi = 0xbf58476d1ce4e5b9ULL;
+  auto mix = [&](uint64_t v) {
+    lo = tsl::FingerprintCat64(lo, v);
+    hi = tsl::FingerprintCat64(hi, v ^ 0x517cc1b727220a95ULL);
+  };
+  auto hash_shape = [&](auto& self, const Shape& shape) -> void {
+    if (shape.IsArray()) {
+      mix(static_cast<uint64_t>(shape.element_type()) |
+          (static_cast<uint64_t>(shape.dimensions().size()) << 16));
+      for (int64_t dim : shape.dimensions()) {
+        mix(static_cast<uint64_t>(dim));
+      }
+      if (shape.has_layout()) {
+        const Layout& layout = shape.layout();
+        mix(static_cast<uint64_t>(layout.memory_space()) |
+            (static_cast<uint64_t>(layout.minor_to_major().size()) << 16));
+        for (int64_t dim : layout.minor_to_major()) {
+          mix(static_cast<uint64_t>(dim));
+        }
+      }
+      return;
+    }
+    if (shape.IsTuple()) {
+      mix(0x70000000ULL | static_cast<uint64_t>(shape.tuple_shapes().size()));
+      for (const Shape& subshape : shape.tuple_shapes()) {
+        self(self, subshape);
+      }
+      return;
+    }
+    mix(static_cast<uint64_t>(shape.element_type()));
+  };
+
+  mix(static_cast<uint64_t>(module.config().replica_count()));
+  mix(static_cast<uint64_t>(module.config().num_partitions()));
+  mix(module.has_schedule() ? 1ULL : 0ULL);
+  if (module.config().has_entry_computation_layout()) {
+    const ComputationLayout& layout = module.entry_computation_layout();
+    mix(static_cast<uint64_t>(layout.parameter_count()));
+    for (int i = 0; i < layout.parameter_count(); ++i) {
+      hash_shape(hash_shape, layout.parameter_shape(i));
+    }
+    hash_shape(hash_shape, layout.result_shape());
+  }
+
+  auto hash_instr = [&](const HloInstruction* instr) {
+    const HloOpcode op = instr->opcode();
+    mix((static_cast<uint64_t>(op) << 32) |
+        static_cast<uint64_t>(instr->operand_count()));
+    hash_shape(hash_shape, instr->shape());
+    switch (op) {
+      case HloOpcode::kParameter:
+        mix(static_cast<uint64_t>(instr->parameter_number()));
+        break;
+      case HloOpcode::kGetTupleElement:
+        mix(static_cast<uint64_t>(instr->tuple_index()));
+        break;
+      case HloOpcode::kFusion:
+        mix(static_cast<uint64_t>(instr->fusion_kind()));
+        break;
+      case HloOpcode::kCustomCall:
+        mix(tsl::Fingerprint64(instr->custom_call_target()));
+        break;
+      case HloOpcode::kConstant:
+        if (instr->shape().IsArray() &&
+            ShapeUtil::ElementsIn(instr->shape()) <= 16) {
+          const int64_t bytes = instr->literal().size_bytes();
+          if (bytes > 0) {
+            mix(tsl::Fingerprint64(absl::string_view(
+                static_cast<const char*>(instr->literal().untyped_data()),
+                bytes)));
+          }
+        }
+        break;
+      case HloOpcode::kBroadcast:
+      case HloOpcode::kTranspose:
+      case HloOpcode::kReduce:
+      case HloOpcode::kConcatenate:
+        for (int64_t d : instr->dimensions()) {
+          mix(static_cast<uint64_t>(d));
+        }
+        break;
+      case HloOpcode::kCompare:
+        mix(static_cast<uint64_t>(instr->comparison_direction()));
+        break;
+      case HloOpcode::kSlice:
+        for (int64_t s : instr->slice_starts()) {
+          mix(static_cast<uint64_t>(s));
+        }
+        for (int64_t s : instr->slice_limits()) {
+          mix(static_cast<uint64_t>(s));
+        }
+        for (int64_t s : instr->slice_strides()) {
+          mix(static_cast<uint64_t>(s));
+        }
+        break;
+      default:
+        break;
+    }
+    for (int64_t i = 0; i < instr->operand_count(); ++i) {
+      mix(static_cast<uint64_t>(instr->operand(i)->opcode()));
+    }
+    if (!instr->called_computations().empty()) {
+      mix(static_cast<uint64_t>(instr->called_computations().size()));
+    }
+  };
+
+  for (const HloComputation* comp :
+       module.MakeComputationPostOrder(/*dfs_postorder=*/true)) {
+    mix((static_cast<uint64_t>(comp->instruction_count()) << 16) |
+        (static_cast<uint64_t>(comp->num_parameters()) << 1) |
+        (comp->IsFusionComputation() ? 1ULL : 0ULL));
+    if (module.has_schedule() &&
+        module.schedule().is_computation_scheduled(comp)) {
+      for (const HloInstruction* instr :
+           module.schedule().sequence(comp).instructions()) {
+        hash_instr(instr);
+      }
+    } else {
+      for (const HloInstruction* instr : comp->instructions()) {
+        hash_instr(instr);
+      }
+    }
+  }
+  return absl::StrCat(absl::Hex(lo, absl::kZeroPad16),
+                      absl::Hex(hi, absl::kZeroPad16));
+}
+
+}  // namespace
+
 absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
     const XlaComputation& computation,
     const std::vector<const Shape*>& argument_layout_pointers,
@@ -2052,7 +2190,9 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CompileInternal(
   const int num_replicas = hlo_module.config().replica_count();
   const int num_partitions = hlo_module.config().num_partitions();
   const std::string name = hlo_module.name();
-  const std::string fingerprint = hlo_module.GetFingerprint128();
+  const std::string fingerprint =
+      ReadFastAutotuneEnabled() ? ComputeFastModuleFingerprint128(hlo_module)
+                                : hlo_module.GetFingerprint128();
 
   ABSL_ASSIGN_OR_RETURN(
       auto default_memory_space,

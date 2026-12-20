@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <variant>
@@ -352,7 +353,8 @@ class GpuExecutable : public HloModuleExecutable {
       std::vector<ConstantInfo> constants,
       absl::flat_hash_map<ShapeIndex, OutputInfo> output_info,
       bool enable_debug_info_manager, ModuleStats module_stats,
-      absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto,
+      std::optional<absl::StatusOr<std::vector<ThunkProto>>>
+          thunk_sequence_proto,
       se::ExecutableAbiVersion executable_abi_version,
       std::optional<xla::cpu::TargetMachineOptions> cpu_target_machine_options,
       BufferAssignmentProto buffer_assignment_proto,
@@ -493,7 +495,12 @@ class GpuExecutable : public HloModuleExecutable {
   // Static device assignment from the module config, if any.
   std::optional<DeviceAssignment> static_device_assignment_;
 
-  ModuleAnnotations module_annotations_;
+  // Lazily constructed on first execution when profiling or command buffer
+  // telemetry is active, avoiding whole-module HLO traversal during compile.
+  const ModuleAnnotations& GetModuleAnnotations() const;
+
+  mutable std::once_flag module_annotations_once_;
+  mutable std::optional<ModuleAnnotations> module_annotations_;
 
   int64_t debug_buffer_assignment_show_max_;
 
@@ -513,9 +520,13 @@ class GpuExecutable : public HloModuleExecutable {
   GpuExecutable(const GpuExecutable&) = delete;
   GpuExecutable& operator=(const GpuExecutable&) = delete;
 
-  // Stores the thunk sequence as a proto from before running the thunk pass.
-  // Might contain an error if the given thunk graph is not serializable.
-  absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto_;
+  // Stores the thunk sequence as a proto from before running thunk passes when
+  // eager capture is required (e.g. when debug thunk passes mutate thunks or
+  // pre-existing command buffers are present). When std::nullopt, `ToProto()`
+  // reconstructs the pre-command-buffer sequence lazily from `thunk_executor_`,
+  // recursively unwrapping CommandBufferThunks at top level and inside
+  // control-flow thunks.
+  std::optional<absl::StatusOr<std::vector<ThunkProto>>> thunk_sequence_proto_;
 
   se::ExecutableAbiVersion executable_abi_version_;
 

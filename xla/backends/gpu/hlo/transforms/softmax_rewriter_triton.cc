@@ -475,14 +475,20 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
 }
 
 // Returns `true` if the diamond passed as a parameter can be tiled correctly.
-absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
+absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond,
+                                    mlir::MLIRContext* mlir_context) {
   ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * normalization_fusion,
                         MakeFusionForDiamond(diamond));
-  mlir::MLIRContext mlir_context;
+  std::optional<mlir::MLIRContext> local_mlir_context;
+  if (mlir_context == nullptr) {
+    local_mlir_context.emplace(mlir::MLIRContext::Threading::DISABLED);
+    local_mlir_context->disableMultithreading();
+    mlir_context = &*local_mlir_context;
+  }
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(normalization_fusion);
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                        TilingSpace::Create(*fusion_adaptor, &mlir_context));
+                        TilingSpace::Create(*fusion_adaptor, mlir_context));
   absl::StatusOr<TiledHloComputation> tiled_computation_or =
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space));
   // We don't have concrete tile sizes here and don't validate Triton
@@ -700,7 +706,8 @@ SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
         DiamondDescriptor diamond{
             /*root=*/instr, /*producer=*/std::get<HloInstruction*>(producer)};
         // We filter out the diamonds that cannot be tiled correctly.
-        ABSL_ASSIGN_OR_RETURN(bool can_tile_diamond, CanTileDiamond(diamond));
+        ABSL_ASSIGN_OR_RETURN(bool can_tile_diamond,
+                              CanTileDiamond(diamond, mlir_context_));
         if (can_tile_diamond) {
           matched_diamonds.push_back(diamond);
         } else {
@@ -747,13 +754,28 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
 
+  if (diamonds.empty()) {
+    return false;
+  }
+
+  HloFusionAnalysisCache fusion_analysis_cache(device_info_);
+  GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
+      &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+      module->config()
+          .debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+      mlir_context_pool_);
+
   bool changed = false;
   // The diamonds must be emitted in reverse order, to make sure that producer
   // instructions are emitted correctly when the root of diamond n is exactly
   // the producer of diamond n+1.
   for (auto diamond = diamonds.rbegin(); diamond != diamonds.rend();
        ++diamond) {
-    auto fused_statusor = MaybeFuseNormalizationDiamond(*diamond);
+    auto fused_statusor = MaybeFuseDiamondImpl(
+        *diamond, indexing_performance_model, device_info_, shape_size_,
+        alias_info_, mlir_context_, use_cost_model_to_evaluate_fusions_,
+        thread_pool_);
     if (!fused_statusor.ok()) {
       VLOG(2) << "MaybeFuseNormalizationDiamond failed: "
               << fused_statusor.status();

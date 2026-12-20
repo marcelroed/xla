@@ -20,6 +20,8 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,8 +29,10 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -51,6 +55,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/runtime/while_thunk.h"
+#include "xla/runtime/buffer_access_tracker.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
 #include "xla/status_macros.h"
@@ -167,6 +172,7 @@ std::vector<ThunkWithRegionId> FlattenThunks(
   }
 
   std::vector<ThunkWithRegionId> thunks;
+  thunks.reserve(sequence.size());
   FlattenThunksImpl(sequence, locality_async_ids, inherited_region_id, thunks);
   return thunks;
 }
@@ -348,6 +354,10 @@ static absl::Status AppendCommands(ConversionContext& ctx,
 
 namespace {
 
+using SliceAllocationTracker =
+    BufferAccessTracker<size_t, std::numeric_limits<size_t>::max(),
+                        absl::InlinedVector<size_t, 4>, absl::btree_map>;
+
 // Simple list scheduler for thunks in a concurrent region. Generates a schedule
 // with two concurrent lanes (kMaxConcurrentOps). That is, at most two thunks
 // are executed concurrently. The schedule may execute thunks out of order to
@@ -355,6 +365,8 @@ namespace {
 class ConcurrentRegionScheduler {
  public:
   explicit ConcurrentRegionScheduler(absl::Span<Thunk*> thunks) {
+    thunks_.reserve(thunks.size());
+    scheduled_thunks_.reserve(thunks.size());
     InitializeSuccessors(thunks);
     InitializeInDegrees(thunks);
     Schedule(thunks);
@@ -383,16 +395,58 @@ class ConcurrentRegionScheduler {
  private:
   // Build map of successors from buffer conflicts among thunks.
   void InitializeSuccessors(absl::Span<Thunk*> thunks) {
-    // Pre-compute buffer read-write sets for all thunks in this sequence.
-    std::vector<BufferUse::ReadWriteSet> rw_sets(thunks.size());
-    for (size_t i = 0; i < thunks.size(); ++i) {
-      thunks[i]->Walk(
-          [&](auto* thunk) { rw_sets[i].AddAll(thunk->buffer_uses()); });
+    if (thunks.size() <= 1) {
+      return;
     }
-    for (size_t i = 0; i < thunks.size(); ++i) {
-      for (size_t j = i + 1; j < rw_sets.size(); ++j) {
-        if (rw_sets[j].HasConflicts(rw_sets[i])) {
-          AddSuccessor(thunks[i], thunks[j]);
+
+    absl::flat_hash_map<int64_t, SliceAllocationTracker> buffer_trackers;
+    std::vector<BufferUse> thunk_buffer_uses;
+    std::vector<size_t> candidate_preds;
+
+    for (size_t j = 0; j < thunks.size(); ++j) {
+      thunk_buffer_uses.clear();
+      candidate_preds.clear();
+      thunks[j]->Walk([&](const Thunk* thunk) {
+        auto uses = thunk->buffer_uses();
+        thunk_buffer_uses.insert(thunk_buffer_uses.end(), uses.begin(),
+                                 uses.end());
+      });
+
+      for (const BufferUse& use : thunk_buffer_uses) {
+        auto it = buffer_trackers.find(use.slice().index());
+        if (it == buffer_trackers.end()) {
+          continue;
+        }
+        it->second.QueryConflicts(
+            use.slice().offset(), use.slice().size(),
+            use.access() == BufferUse::MemoryAccess::kWrite, j,
+            [&](size_t pred) { candidate_preds.push_back(pred); });
+      }
+
+      if (candidate_preds.size() == 1) {
+        thunks_[thunks[candidate_preds[0]]].successors.push_back(thunks[j]);
+      } else if (!candidate_preds.empty()) {
+        absl::c_sort(candidate_preds);
+        size_t last = std::numeric_limits<size_t>::max();
+        for (size_t pred : candidate_preds) {
+          if (pred == last) {
+            continue;
+          }
+          last = pred;
+          thunks_[thunks[pred]].successors.push_back(thunks[j]);
+        }
+      }
+
+      for (const BufferUse& use : thunk_buffer_uses) {
+        if (use.access() == BufferUse::MemoryAccess::kRead) {
+          buffer_trackers[use.slice().index()].RecordRead(
+              use.slice().offset(), use.slice().size(), j);
+        }
+      }
+      for (const BufferUse& use : thunk_buffer_uses) {
+        if (use.access() == BufferUse::MemoryAccess::kWrite) {
+          buffer_trackers[use.slice().index()].RecordWrite(
+              use.slice().offset(), use.slice().size(), j);
         }
       }
     }
@@ -408,6 +462,9 @@ class ConcurrentRegionScheduler {
       if (start->execution_stream_id().is_locality_domain()) {
         locality_starts[start->async_execution_id().value()] = start;
       }
+    }
+    if (locality_starts.empty()) {
+      return;
     }
 
     // Preserve locality-domain structured concurrency while scheduling a
@@ -802,14 +859,33 @@ void AddLocalityDomainDependencies(
   const Command* latest_done = nullptr;
   absl::flat_hash_map<LocalityDomainStreamId, const Command*>
       latest_start_by_domain;
+  std::vector<const Command*> dependencies;
+  absl::flat_hash_set<const Command*> seen_dependencies;
 
   const size_t count =
       program_order.empty() ? commands.size() : program_order.size();
   for (size_t step = 0; step < count; ++step) {
     const size_t i = program_order.empty() ? step : program_order[step];
     Command* command = commands[i];
-    std::vector<const Command*> dependencies;
-    absl::flat_hash_set<const Command*> seen_dependencies;
+
+    const bool is_locality_start =
+        command->kind() == Thunk::Kind::kAsyncStart &&
+        static_cast<const AsyncStartThunk*>(command)
+            ->execution_stream_id()
+            .is_locality_domain();
+    auto done_it = is_locality_start ? done_to_start.end()
+                                     : done_to_start.find(command);
+
+    if (!is_locality_start && done_it == done_to_start.end()) {
+      if (latest_done != nullptr && latest_done != command) {
+        extra_resources[i].push_back(ResourceUse::Read(latest_done->token()));
+      }
+      parent_commands.push_back(command);
+      continue;
+    }
+
+    dependencies.clear();
+    seen_dependencies.clear();
     auto add_dependency = [&](const Command* dependency) {
       if (dependency != nullptr && dependency != command &&
           seen_dependencies.insert(dependency).second) {
@@ -817,10 +893,7 @@ void AddLocalityDomainDependencies(
       }
     };
 
-    if (command->kind() == Thunk::Kind::kAsyncStart &&
-        static_cast<const AsyncStartThunk*>(command)
-            ->execution_stream_id()
-            .is_locality_domain()) {
+    if (is_locality_start) {
       const auto* start = static_cast<const AsyncStartThunk*>(command);
       LocalityDomainStreamId domain_id =
           start->execution_stream_id().locality_domain_id();
@@ -833,8 +906,7 @@ void AddLocalityDomainDependencies(
         add_dependency(it->second);
       }
       latest_start_by_domain[domain_id] = start;
-    } else if (auto done_it = done_to_start.find(command);
-               done_it != done_to_start.end()) {
+    } else {
       add_dependency(done_it->second);
       for (const Command* parent : parent_commands) {
         add_dependency(parent);
@@ -842,9 +914,6 @@ void AddLocalityDomainDependencies(
       add_dependency(latest_done);
       parent_commands.push_back(command);
       latest_done = command;
-    } else {
-      add_dependency(latest_done);
-      parent_commands.push_back(command);
     }
 
     for (const Command* dependency : dependencies) {
@@ -862,7 +931,8 @@ absl::StatusOr<CommandExecutor> ConvertToCommands(
   CommandSequence cmd_sequence;
   ABSL_RETURN_IF_ERROR(AppendCommands(ctx, cmd_sequence, sequence, options));
   if (options.synchronization_mode !=
-      CommandExecutor::SynchronizationMode::kLHS) {
+          CommandExecutor::SynchronizationMode::kLHS &&
+      !ctx.locality_starts.empty()) {
     AddLocalityDomainDependencies(cmd_sequence, ctx.locality_done_to_start,
                                   ctx.program_order, ctx.extra_resources);
   }

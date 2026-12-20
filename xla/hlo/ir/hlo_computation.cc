@@ -31,6 +31,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/optimization.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -97,7 +98,88 @@ enum class CallersType : uint8_t {
 };
 constexpr uintptr_t kCallerTypeMask = 0b1;
 
-enum class VisitState { kNew = 0, kVisiting = 1, kVisited = 2 };
+enum class VisitState : uint8_t { kNew = 0, kVisiting = 1, kVisited = 2 };
+
+template <typename Stack, typename HasRareFn, typename Func>
+inline void RunPostOrderDfs(const HloComputation* computation,
+                            HloInstruction* root, uint8_t* visit_states,
+                            int visit_capacity, Stack& dfs_stack,
+                            HasRareFn&& has_rare, Func&& func) {
+  constexpr uint8_t kNew = static_cast<uint8_t>(VisitState::kNew);
+  constexpr uint8_t kVisiting = static_cast<uint8_t>(VisitState::kVisiting);
+  constexpr uint8_t kVisited = static_cast<uint8_t>(VisitState::kVisited);
+
+  const uint32_t root_id = static_cast<uint32_t>(root->local_id());
+  DCHECK_LT(static_cast<int>(root_id), visit_capacity);
+  if (visit_states[root_id] == kVisited) {
+    return;
+  }
+
+  dfs_stack.clear();
+  dfs_stack.push_back(root);
+  while (!dfs_stack.empty()) {
+    HloInstruction* current = dfs_stack.back();
+    DCHECK_EQ(current->parent(), computation)
+        << "Instruction " << current->name()
+        << " is not in the current computation (" << computation->name()
+        << ").";
+
+    const uint32_t h = static_cast<uint32_t>(current->local_id());
+    DCHECK_LT(static_cast<int>(h), visit_capacity);
+    const uint8_t state = visit_states[h];
+    if (state != kNew) {
+      dfs_stack.pop_back();
+      if (state != kVisited) {
+        visit_states[h] = kVisited;
+        func(current);
+      }
+      continue;
+    }
+
+    const HloInstruction::InstructionVector& operands = current->operands();
+    const bool current_has_rare = has_rare(current);
+    if (operands.empty() && ABSL_PREDICT_TRUE(!current_has_rare)) {
+      dfs_stack.pop_back();
+      visit_states[h] = kVisited;
+      func(current);
+      continue;
+    }
+
+    visit_states[h] = kVisiting;
+    const size_t stack_size_before = dfs_stack.size();
+
+    // Add the operands to the stack in reverse order so the first operand is
+    // processed first. This will produce a more natural ordering and a nicer
+    // result for things like HLO stringification.
+    for (int64_t i = static_cast<int64_t>(operands.size()) - 1; i >= 0; --i) {
+      HloInstruction* operand = operands[i];
+      const uint32_t op_id = static_cast<uint32_t>(operand->local_id());
+      DCHECK_LT(static_cast<int>(op_id), visit_capacity);
+      if (visit_states[op_id] != kVisited) {
+        dfs_stack.push_back(operand);
+      }
+    }
+
+    // Add control predecessors to the stack.
+    if (ABSL_PREDICT_FALSE(current_has_rare)) {
+      for (HloInstruction* pred : current->control_predecessors()) {
+        const uint32_t pred_id = static_cast<uint32_t>(pred->local_id());
+        DCHECK_LT(static_cast<int>(pred_id), visit_capacity);
+        if (visit_states[pred_id] != kVisited) {
+          dfs_stack.push_back(pred);
+        }
+      }
+    }
+
+    // If no unvisited children were pushed, `current` is immediately ready to
+    // be emitted without a second stack peek + state lookup iteration.
+    if (dfs_stack.size() == stack_size_before) {
+      dfs_stack.pop_back();
+      visit_states[h] = kVisited;
+      func(current);
+    }
+  }
+}
 
 }  // namespace
 
@@ -119,11 +201,10 @@ static std::ostream& operator<<(std::ostream& os, const VisitState& state) {
 class HloComputation::VisitMap {
  public:
   VisitMap() = default;
-  explicit VisitMap(int capacity) : size_(capacity) {
-    int num_words = (capacity + 31) / 32;
-    bits_.resize(num_words);
-    bit_ptr_ = bits_.empty() ? nullptr : bits_.data();
-  }
+  explicit VisitMap(int capacity)
+      : states_(capacity, static_cast<uint8_t>(VisitState::kNew)),
+        state_ptr_(states_.empty() ? nullptr : states_.data()),
+        size_(capacity) {}
 
   // A handle is a dense index used to identify a particular node.
   using Handle = uint32_t;
@@ -131,27 +212,25 @@ class HloComputation::VisitMap {
   // Returns the current VisitState for the instruction with handle "h"
   VisitState GetState(Handle h) const {
     DCHECK_LT(h, size_);
-    uint32_t word = (h / 32);
-    uint32_t shift = (h % 32) << 1;
-    return static_cast<VisitState>((bit_ptr_[word] >> shift) & 0x3);
+    return static_cast<VisitState>(state_ptr_[h]);
   }
 
   // Sets the VisitState for the instruction with Handle "h" to "new_state"
   void SetState(Handle h, VisitState new_state) {
     DCHECK_LT(h, size_);
-    uint32_t word = (h / 32);
-    uint32_t shift = (h % 32) << 1;
-    uint64_t mask = ~(3ull << shift);
-    uint64_t val = static_cast<uint64_t>(new_state);
-    bit_ptr_[word] = (bit_ptr_[word] & mask) | (val << shift);
+    state_ptr_[h] = static_cast<uint8_t>(new_state);
   }
 
+  uint8_t* data() { return state_ptr_; }
+  int size() const { return size_; }
+
  private:
-  // bits_ stores VisitState entries (2 bits per entry, packed 32 entries per
-  // 64-bit word)
-  absl::InlinedVector<uint64_t, 1> bits_;
-  uint64_t* bit_ptr_ = nullptr;  //
-  int size_ = 0;  // Number of entries.  bits_ holds at least 2 * this many bits
+  // One byte per entry avoids bit-shifting/masking/RMW in the hot DFS loop and
+  // keeps up to 256 instructions entirely inline on the stack (zero heap
+  // allocation for fusion and small subcomputations).
+  absl::InlinedVector<uint8_t, 256> states_;
+  uint8_t* state_ptr_ = nullptr;
+  int size_ = 0;
 };
 
 absl::StatusOr<HloInstruction*> HloComputation::Builder::AddParameter(
@@ -1030,55 +1109,18 @@ void HloComputation::ComputeInstructionPostOrder(
     HloInstruction* root, VisitMap& visited,
     std::vector<HloInstruction*>& post_order,
     std::vector<HloInstruction*>* dfs_stack_scratch) const {
-  ForEachInstructionPostOrderImpl(
-      [&post_order](HloInstruction* hlo) { post_order.push_back(hlo); }, root,
-      visited, dfs_stack_scratch);
+  RunPostOrderDfs(
+      this, root, visited.data(), visited.size(), *dfs_stack_scratch,
+      [](const HloInstruction* instr) { return instr->has_rare(); },
+      [&post_order](HloInstruction* hlo) { post_order.push_back(hlo); });
 }
 
 void HloComputation::ForEachInstructionPostOrderImpl(
     absl::FunctionRef<void(HloInstruction*)> func, HloInstruction* root,
     VisitMap& visited, std::vector<HloInstruction*>* dfs_stack_scratch) const {
-  auto* dfs_stack = dfs_stack_scratch;
-  dfs_stack->clear();
-
-  // Pushes instruction to dfs stack only if it was not already processed.
-  auto dfs_stack_push = [&](HloInstruction* instr) {
-    VisitState state = visited.GetState(instr->local_id_);
-    if (state != VisitState::kVisited) {
-      dfs_stack->push_back(instr);
-    }
-  };
-
-  dfs_stack_push(root);
-  while (!dfs_stack->empty()) {
-    HloInstruction* current = dfs_stack->back();
-    DCHECK_EQ(current->parent(), this)
-        << "Instruction " << current->name()
-        << " is not in the current computation (" << name() << ").";
-
-    VisitMap::Handle h = current->local_id_;
-    VisitState state = visited.GetState(h);
-    if (state == VisitState::kNew) {
-      visited.SetState(h, VisitState::kVisiting);
-    } else {
-      dfs_stack->pop_back();
-      if (state != VisitState::kVisited) {
-        visited.SetState(h, VisitState::kVisited);
-        func(current);
-      }
-      continue;
-    }
-
-    // Add the operands to the stack in reverse order so the first operand is
-    // processed first. This will produce a more natural ordering and a nicer
-    // result for things like HLO stringification.
-    const HloInstruction::InstructionVector& operands = current->operands();
-    absl::c_for_each(tsl::gtl::make_range(operands.rbegin(), operands.rend()),
-                     dfs_stack_push);
-
-    // Add control predecessors to the stack.
-    absl::c_for_each(current->control_predecessors(), dfs_stack_push);
-  }
+  RunPostOrderDfs(
+      this, root, visited.data(), visited.size(), *dfs_stack_scratch,
+      [](const HloInstruction* instr) { return instr->has_rare(); }, func);
 }
 
 std::vector<HloInstruction*> HloComputation::MakeInstructionPostOrderFrom(
@@ -1087,29 +1129,45 @@ std::vector<HloInstruction*> HloComputation::MakeInstructionPostOrderFrom(
   post_order.reserve(instruction_count());
   VisitMap visited(instructions_.size());
 
-  std::vector<HloInstruction*> dfs_stack_scratch;
-  dfs_stack_scratch.reserve(instruction_count());
-  ComputeInstructionPostOrder(&postorder_root, visited, post_order,
-                              &dfs_stack_scratch);
+  absl::InlinedVector<HloInstruction*, 64> dfs_stack_scratch;
+  if (instruction_count() > 64) {
+    dfs_stack_scratch.reserve(instruction_count());
+  }
+  RunPostOrderDfs(
+      this, &postorder_root, visited.data(), visited.size(), dfs_stack_scratch,
+      [](const HloInstruction* instr) { return instr->has_rare(); },
+      [&post_order](HloInstruction* hlo) { post_order.push_back(hlo); });
   return post_order;
 }
 
 std::vector<HloInstruction*> HloComputation::MakeInstructionPostOrder() const {
   std::vector<HloInstruction*> post_order;
+  if (instruction_count() == 0) {
+    return post_order;
+  }
   post_order.reserve(instruction_count());
   VisitMap visited(instructions_.size());
-  std::vector<HloInstruction*> dfs_stack_scratch;
-  dfs_stack_scratch.reserve(instruction_count());
+  absl::InlinedVector<HloInstruction*, 64> dfs_stack_scratch;
+  if (instruction_count() > 64) {
+    dfs_stack_scratch.reserve(instruction_count());
+  }
+  auto has_rare = [](const HloInstruction* instr) { return instr->has_rare(); };
+  auto emit = [&post_order](HloInstruction* hlo) { post_order.push_back(hlo); };
 
-  for (const auto& instruction : instructions()) {
+  for (const HloInstructionInfo& info : instructions_) {
+    HloInstruction* instruction = info.inst();
+    if (instruction == nullptr) {
+      continue;
+    }
     // We don't consider users outside any computation as real users. This can
     // happen when creating new instructions for replacement when cloning
     // computations.
-    if (absl::c_all_of(instruction->users(), [](const HloInstruction* user) {
+    if (instruction->user_count() == 0 ||
+        absl::c_all_of(instruction->users(), [](const HloInstruction* user) {
           return user->parent() == nullptr;
         })) {
-      ComputeInstructionPostOrder(instruction, visited, post_order,
-                                  &dfs_stack_scratch);
+      RunPostOrderDfs(this, instruction, visited.data(), visited.size(),
+                      dfs_stack_scratch, has_rare, emit);
     }
   }
   CHECK_EQ(instruction_count(), post_order.size())
@@ -1182,18 +1240,29 @@ HloComputation::MakeInstructionPostOrderWithReshapeFirst() const {
 
 void HloComputation::ForEachInstructionPostOrder(
     absl::FunctionRef<void(HloInstruction*)> func) const {
+  if (instruction_count() == 0) {
+    return;
+  }
   VisitMap visited(instructions_.size());
-  std::vector<HloInstruction*> dfs_stack_scratch;
-  dfs_stack_scratch.reserve(instruction_count());
-  for (const auto& instruction : instructions()) {
+  absl::InlinedVector<HloInstruction*, 64> dfs_stack_scratch;
+  if (instruction_count() > 64) {
+    dfs_stack_scratch.reserve(instruction_count());
+  }
+  auto has_rare = [](const HloInstruction* instr) { return instr->has_rare(); };
+  for (const HloInstructionInfo& info : instructions_) {
+    HloInstruction* instruction = info.inst();
+    if (instruction == nullptr) {
+      continue;
+    }
     // We don't consider users outside any computation as real users. This can
     // happen when creating new instructions for replacement when cloning
     // computations.
-    if (absl::c_all_of(instruction->users(), [](const HloInstruction* user) {
+    if (instruction->user_count() == 0 ||
+        absl::c_all_of(instruction->users(), [](const HloInstruction* user) {
           return user->parent() == nullptr;
         })) {
-      ForEachInstructionPostOrderImpl(func, instruction, visited,
-                                      &dfs_stack_scratch);
+      RunPostOrderDfs(this, instruction, visited.data(), visited.size(),
+                      dfs_stack_scratch, has_rare, func);
     }
   }
 }
@@ -1375,7 +1444,9 @@ std::string HloComputation::ToString() const {
 }
 
 std::string HloComputation::ToString(const HloPrintOptions& options) const {
-  return ToString(options, MakeInstructionPostOrder());
+  StringPrinter printer;
+  Print(&printer, options);
+  return std::move(printer).ToString();
 }
 
 std::string HloComputation::ToString(
@@ -2176,8 +2247,11 @@ absl::Status HloComputation::ReplaceInstructionWithDifferentShape(
 
 std::vector<HloInstruction*> HloComputation::CollectUnreachableRoots() const {
   std::vector<HloInstruction*> unreachable_roots;
-  for (auto* instruction : instructions()) {
-    if (instruction->IsDead() && instruction->control_successors().empty()) {
+  for (const HloInstructionInfo& info : instructions_) {
+    HloInstruction* instruction = info.inst();
+    if (instruction != nullptr && instruction->IsDead() &&
+        (!instruction->has_rare() ||
+         instruction->control_successors().empty())) {
       unreachable_roots.push_back(instruction);
     }
   }
@@ -2410,7 +2484,7 @@ std::unique_ptr<HloComputation> HloComputation::CloneInContext(
   postorder.reserve(instruction_count());
   absl::flat_hash_map<const HloInstruction*, VisitState> visited;
   visited.reserve(instruction_count());
-  std::vector<const HloInstruction*> dfs_stack;
+  absl::InlinedVector<const HloInstruction*, 64> dfs_stack;
   for (const auto& instr : instructions()) {
     const HloInstruction* new_instr = replace(instr);
     if (!new_instr) {
@@ -2755,6 +2829,7 @@ absl::Status HloComputation::AcceptOrdered(
   }
   TF_RET_CHECK(order.size() == instruction_count());
   absl::flat_hash_set<const HloInstruction*> visited;
+  visited.reserve(order.size());
   for (HloInstruction* instruction : order) {
     VLOG(3) << "Visiting ordered: " << instruction->ToString();
     TF_RET_CHECK(visited.insert(instruction).second)

@@ -76,6 +76,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/IR/register.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"
 #include "xla/mlir_hlo/stablehlo_ext/transforms/passes.h"
+#include "xla/service/hlo.pb.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/sdy_round_trip/pipelines.h"
 #include "xla/service/spmd/shardy/stablehlo_round_trip/stablehlo_export.h"
@@ -129,6 +130,7 @@ absl::Status MlirToXlaComputation(
   mlir::BaseScopedDiagnosticHandler diagnostic_handler(context);
   {
     mlir::PassManager pm(context);
+    pm.enableVerifier(tsl::kIsDebugBuild);
 
     // TODO(b/420837831): Remove this once we don't need to fall back to GSPMD.
     if (exec_build_options && exec_build_options->use_shardy_partitioner() &&
@@ -198,11 +200,11 @@ absl::Status MlirToXlaComputation(
     use_tuple_args = false;
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> hlo_module,
-                        xla::ConvertStablehloToHloWithOptions(
-                            module, use_tuple_args, return_tuple));
+  xla::HloProto hlo_proto;
+  ABSL_RETURN_IF_ERROR(xla::ConvertStablehloToHloProtoWithOptions(
+      module, &hlo_proto, use_tuple_args, return_tuple));
 
-  xla_computation = XlaComputation(hlo_module->ToProto());
+  xla_computation = XlaComputation(std::move(*hlo_proto.mutable_hlo_module()));
   return absl::OkStatus();
 }
 
@@ -459,6 +461,7 @@ absl::StatusOr<std::string> SerializeUsingVersionedStablehlo(
 absl::Status UpgradeVersionedStablehlo(mlir::ModuleOp mlir_module) {
   // Upgrade if VHLO
   mlir::PassManager pm(mlir_module->getContext());
+  pm.enableVerifier(tsl::kIsDebugBuild);
   mlir::stablehlo::createStablehloDeserializePipeline(pm);
   if (!mlir::succeeded(pm.run(mlir_module))) {
     return xla::InvalidArgument("Failed to upgrade versioned StableHLO.");
