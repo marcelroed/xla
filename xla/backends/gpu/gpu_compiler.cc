@@ -186,6 +186,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/topk_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/triton_fusion_numerics_verifier.h"
+#include "xla/backends/gpu/hlo/transforms/while_recurrence_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/windowed_einsum_handler.h"
 #include "xla/backends/gpu/hlo/utils/determinism.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
@@ -1357,6 +1358,15 @@ absl::Status RunOptimizationPasses(
   const int64_t dot_merger_threshold_bytes =
       int64_t{debug_options.xla_gpu_dot_merger_threshold_mb()} << 20;
   const bool disable_preprocess = EnvVarIsOne("XLA_DISABLE_PREPROCESS");
+  // Match individual matrix products before merging sibling dots. The
+  // emitter uses one stage and bounds tiles for Ampere-class shared memory.
+  if (ReadFastAutotuneEnabled() && !disable_preprocess &&
+      !EnvVarIsOne("XLA_DISABLE_WHILE_RECURRENCE_FUSION") &&
+      gpu_version.IsCuda() && IsTritonGemmEnabled(debug_options, gpu_version) &&
+      gpu_target_config.device_description.shared_memory_per_block() >=
+          48 * 1024) {
+    pipeline.AddPass<WhileRecurrenceFusion>();
+  }
   if (dot_merger_threshold_bytes > 0 &&
       (!ReadFastAutotuneEnabled() || !disable_preprocess)) {
     // Do not merge dots when they are assigned different stream ids.
