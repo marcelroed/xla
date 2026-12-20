@@ -143,7 +143,8 @@ bool IsTrivialInlineableHelperCall(const HloInstruction* instr) {
     return false;
   }
   for (const HloInstruction* sub : callee->instructions()) {
-    if (sub->HasSideEffect()) {
+    if (sub->HasSideEffect() || sub->IsAsynchronous() ||
+        DynCast<HloChannelInstruction>(sub) != nullptr) {
       return false;
     }
     switch (sub->opcode()) {

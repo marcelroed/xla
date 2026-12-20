@@ -72,23 +72,17 @@ absl::StatusOr<HloInstruction*> CreateBoundaryCopy(HloComputation* comp,
   return comp->DeepCopyInstruction(inst, &indices_to_copy);
 }
 
-bool IsUnsupportedOpForSplit(const HloInstruction* inst) {
+// Ops that are never safe to split into isolated GPU MultiModule submodules
+// (host transfers, P2P send/recv, already-async collectives, or pre-SPMD
+// sharding/Shardy annotations).
+bool IsAlwaysUnsupportedOpForSplit(const HloInstruction* inst) {
   switch (inst->opcode()) {
-    case HloOpcode::kAllReduce:
     case HloOpcode::kAllReduceStart:
     case HloOpcode::kAllReduceDone:
-    case HloOpcode::kAllGather:
     case HloOpcode::kAllGatherStart:
     case HloOpcode::kAllGatherDone:
-    case HloOpcode::kReduceScatter:
-    case HloOpcode::kAllToAll:
-    case HloOpcode::kRaggedAllToAll:
-    case HloOpcode::kCollectiveBroadcast:
-    case HloOpcode::kCollectivePermute:
     case HloOpcode::kCollectivePermuteStart:
     case HloOpcode::kCollectivePermuteDone:
-    case HloOpcode::kReplicaId:
-    case HloOpcode::kPartitionId:
     case HloOpcode::kSend:
     case HloOpcode::kSendDone:
     case HloOpcode::kRecv:
@@ -112,6 +106,30 @@ bool IsUnsupportedOpForSplit(const HloInstruction* inst) {
     default:
       return false;
   }
+}
+
+// Synchronous post-SPMD collective / device-ID ops that are safe to split when
+// `skip_collectives_` is false (because HloModuleStitcher assigns fresh unique
+// channel_ids to every stitched clone).
+bool IsCollectiveOpForSplit(const HloInstruction* inst) {
+  switch (inst->opcode()) {
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kAllToAll:
+    case HloOpcode::kRaggedAllToAll:
+    case HloOpcode::kCollectiveBroadcast:
+    case HloOpcode::kCollectivePermute:
+    case HloOpcode::kReplicaId:
+    case HloOpcode::kPartitionId:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsUnsupportedOpForSplit(const HloInstruction* inst) {
+  return IsAlwaysUnsupportedOpForSplit(inst) || IsCollectiveOpForSplit(inst);
 }
 
 template <typename Predicate>
@@ -141,6 +159,18 @@ bool ContainsUnsupportedOpsForSplit(
     const HloComputation* comp,
     absl::flat_hash_map<const HloComputation*, bool>& cache) {
   return ContainsMatchingOp(comp, IsUnsupportedOpForSplit, cache);
+}
+
+bool ContainsAlwaysUnsupportedOpsForSplit(
+    const HloComputation* comp,
+    absl::flat_hash_map<const HloComputation*, bool>& cache) {
+  return ContainsMatchingOp(comp, IsAlwaysUnsupportedOpForSplit, cache);
+}
+
+bool ContainsCollectiveOpsForSplit(
+    const HloComputation* comp,
+    absl::flat_hash_map<const HloComputation*, bool>& cache) {
+  return ContainsMatchingOp(comp, IsCollectiveOpForSplit, cache);
 }
 
 int CountEffectiveInstructions(
@@ -210,7 +240,9 @@ absl::StatusOr<bool> CleanupDeadInstructions(HloComputation* comp) {
     HloInstruction* inst = *it;
     if (inst == comp->root_instruction() ||
         inst->opcode() == HloOpcode::kParameter || !inst->IsDead() ||
-        inst->HasSideEffect() || !inst->control_successors().empty()) {
+        inst->HasSideEffect() || inst->IsAsynchronous() ||
+        DynCast<HloChannelInstruction>(inst) != nullptr ||
+        !inst->control_successors().empty()) {
       continue;
     }
     ABSL_RETURN_IF_ERROR(inst->DropAllControlDeps());
@@ -400,7 +432,9 @@ bool IsMatchableInternalOp(const HloInstruction* inst) {
     default:
       break;
   }
-  if (inst->HasSideEffect() || inst->HasControlDependencies()) {
+  if (inst->HasSideEffect() || inst->HasControlDependencies() ||
+      inst->IsAsynchronous() ||
+      DynCast<HloChannelInstruction>(inst) != nullptr) {
     return false;
   }
   if (!inst->called_computations().empty()) {
@@ -1821,7 +1855,9 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
 
   // Filter callees before mutating the module.
   absl::flat_hash_set<const HloComputation*> splittable_callees;
+  absl::flat_hash_map<const HloComputation*, bool> always_unsupported_cache;
   absl::flat_hash_map<const HloComputation*, bool> unsupported_cache;
+  absl::flat_hash_map<const HloComputation*, bool> collective_cache;
   absl::flat_hash_map<const HloComputation*, bool> dot_or_conv_cache;
   const int additional_min_insts = std::max(min_instruction_count_, 64);
   for (const auto& [callee, count] : call_counts) {
@@ -1854,6 +1890,13 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
               << count << ", no dot/conv)";
       continue;
     }
+    if (constrain_layouts_ &&
+        ContainsAlwaysUnsupportedOpsForSplit(callee,
+                                             always_unsupported_cache)) {
+      VLOG(1) << "HloModuleSplitter: skip " << callee->name() << " (count="
+              << count << ", always-unsupported op inside callee)";
+      continue;
+    }
     if (skip_collectives_ &&
         ContainsUnsupportedOpsForSplit(callee, unsupported_cache)) {
       VLOG(1) << "HloModuleSplitter: skip " << callee->name() << " (count="
@@ -1878,6 +1921,9 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
       pruned_outputs_map;
   if (constrain_layouts_) {
     for (const HloComputation* callee : splittable_callees) {
+      if (ContainsCollectiveOpsForSplit(callee, collective_cache)) {
+        continue;
+      }
       const HloInstruction* root = callee->root_instruction();
       if (root->opcode() != HloOpcode::kTuple || root->operand_count() <= 1) {
         continue;
@@ -2030,7 +2076,8 @@ absl::StatusOr<bool> HloModuleSplitter::RunImpl(
         }
         custom_call->set_raw_backend_config_string(map_it->second->name());
 
-        if (map_it->second->entry_computation()->HasSideEffect()) {
+        if (map_it->second->entry_computation()->HasSideEffect() ||
+            ContainsCollectiveOpsForSplit(callee, collective_cache)) {
           custom_call->set_custom_call_has_side_effect(true);
         }
         custom_call->set_frontend_attributes(inst->frontend_attributes());

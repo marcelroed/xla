@@ -30,8 +30,10 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/preprocess_utils.h"
@@ -96,7 +98,9 @@ bool IsPureComputation(
   // Insert false transiently to guard against any unexpected recursion.
   cache[comp] = false;
   for (const HloInstruction* inst : comp->instructions()) {
-    if (inst->HasSideEffect() || HasControlDeps(inst)) {
+    if (inst->HasSideEffect() || inst->IsAsynchronous() ||
+        DynCast<HloChannelInstruction>(inst) != nullptr ||
+        HasControlDeps(inst)) {
       return false;
     }
     for (const HloComputation* called : inst->called_computations()) {
@@ -546,6 +550,8 @@ WhileHoistPlan FindHoistableInvariants(
       continue;
     }
     if (HasControlDeps(inst) || inst->HasSideEffect() ||
+        inst->IsAsynchronous() ||
+        DynCast<HloChannelInstruction>(inst) != nullptr ||
         !IsSafeToHoistFromZeroTripWhile(inst)) {
       continue;
     }

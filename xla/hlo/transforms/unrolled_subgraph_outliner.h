@@ -58,6 +58,10 @@ struct UnrolledSubgraphOutlinerConfig {
   bool inline_trivial_helper_calls = true;
   // Maximum outlining rounds (distinct repeated block groups) per module.
   int max_rounds = 8;
+  // When true, allows synchronous post-SPMD collective ops (AllReduce,
+  // AllGather, ReduceScatter, AllToAll, RaggedAllToAll, CollectiveBroadcast,
+  // CollectivePermute) inside outlined blocks, matching them modulo channel_id.
+  bool outline_collectives = false;
 };
 
 // Summary of a single discovered repeated isomorphic block group (both before

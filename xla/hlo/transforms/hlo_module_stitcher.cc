@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/hlo_module_stitcher.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,9 +29,11 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -115,13 +118,71 @@ HloInstruction* RelayoutToShape(HloComputation* comp, HloInstruction* value,
   return comp->AddInstruction(HloInstruction::CreateTuple(elements));
 }
 
+int64_t ComputeNextChannelId(const HloModule& module) {
+  int64_t max_channel_id = 0;
+  for (const HloComputation* comp : module.computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (const auto* ch = DynCast<HloChannelInstruction>(inst);
+          ch != nullptr && ch->channel_id().has_value()) {
+        max_channel_id = std::max(max_channel_id, *ch->channel_id());
+      }
+    }
+  }
+  return max_channel_id + 1;
+}
+
+bool MustPreserveDuringStitchPrune(const HloInstruction* inst) {
+  return inst->HasSideEffect() || inst->IsAsynchronous() ||
+         DynCast<HloChannelInstruction>(inst) != nullptr;
+}
+
+// Reassigns every channel_id present in a stitched clone (both top-level
+// inlined instructions and any cloned subcomputations, including async-wrapped
+// collectives and while bodies) to fresh globally unique IDs while preserving
+// shared IDs within the same clone (e.g., paired start/done or send/recv).
+void RemapClonedChannelIds(const std::vector<HloInstruction*>& top_level,
+                           const HloCloneContext& context,
+                           int64_t* next_channel_id) {
+  absl::flat_hash_map<int64_t, int64_t> remap;
+  auto remap_inst = [&](HloInstruction* inst) {
+    if (auto* ch = DynCast<HloChannelInstruction>(inst);
+        ch != nullptr && ch->channel_id().has_value()) {
+      auto [it, inserted] = remap.try_emplace(*ch->channel_id(), 0);
+      if (inserted) {
+        it->second = (*next_channel_id)++;
+      }
+      ch->set_channel_id(it->second);
+    }
+  };
+  for (HloInstruction* inst : top_level) {
+    remap_inst(inst);
+  }
+  std::vector<HloComputation*> cloned_comps;
+  cloned_comps.reserve(context.cloned_computations().size());
+  for (const auto& [src_comp, cloned_comp] : context.cloned_computations()) {
+    if (cloned_comp != nullptr) {
+      cloned_comps.push_back(cloned_comp);
+    }
+  }
+  std::sort(cloned_comps.begin(), cloned_comps.end(),
+            [](const HloComputation* a, const HloComputation* b) {
+              return a->unique_id() < b->unique_id();
+            });
+  for (HloComputation* comp : cloned_comps) {
+    for (HloInstruction* inst : comp->MakeInstructionPostOrder()) {
+      remap_inst(inst);
+    }
+  }
+}
+
 // Inlines `sub_module`'s entry computation directly into `comp` at `inst`,
 // pruning dead root-tuple outputs at this call site before cloning whenever all
 // users of `inst` are plain `kGetTupleElement` instructions.
 absl::Status InlineStitchedSubmodule(
     HloModule* module, HloComputation* comp, HloInstruction* inst,
     HloModule* sub_module,
-    absl::flat_hash_map<StackFrameId, StackFrameId>& frame_id_map) {
+    absl::flat_hash_map<StackFrameId, StackFrameId>& frame_id_map,
+    int64_t* next_channel_id) {
   HloComputation* sub_entry = sub_module->entry_computation();
   for (int i = 0; i < inst->operand_count(); ++i) {
     const Shape& expected_shape = sub_entry->parameter_instruction(i)->shape();
@@ -177,7 +238,7 @@ absl::Status InlineStitchedSubmodule(
       mark_live(sub_root->operand(idx));
     }
     for (const HloInstruction* sub_inst : sub_post_order) {
-      if (sub_inst->HasSideEffect()) {
+      if (MustPreserveDuringStitchPrune(sub_inst)) {
         mark_live(sub_inst);
       }
     }
@@ -225,6 +286,8 @@ absl::Status InlineStitchedSubmodule(
       ABSL_RETURN_IF_ERROR(cp->AddControlDependencyTo(new_inst));
     }
   }
+
+  RemapClonedChannelIds(cloned_top_level, context, next_channel_id);
 
   const StackFrames& src_frames = sub_module->stack_frames();
   StackFrames& dst_frames = module->mutable_stack_frames();
@@ -275,7 +338,7 @@ absl::Status InlineStitchedSubmodule(
       }
     }
     for (HloInstruction* cloned_inst : cloned_top_level) {
-      if (cloned_inst->HasSideEffect()) {
+      if (MustPreserveDuringStitchPrune(cloned_inst)) {
         for (HloInstruction* succ : inst->control_successors()) {
           ABSL_RETURN_IF_ERROR(cloned_inst->AddControlDependencyTo(succ));
         }
@@ -354,7 +417,8 @@ absl::Status SimplifyTuplesAndDce(HloComputation* comp) {
       HloInstruction* inst = *it;
       if (inst == comp->root_instruction() ||
           inst->opcode() == HloOpcode::kParameter || !inst->IsDead() ||
-          inst->HasSideEffect() || !inst->control_successors().empty()) {
+          MustPreserveDuringStitchPrune(inst) ||
+          !inst->control_successors().empty()) {
         continue;
       }
       ABSL_RETURN_IF_ERROR(inst->DropAllControlDeps());
@@ -395,6 +459,7 @@ absl::StatusOr<bool> HloModuleStitcher::RunImpl(
 
   bool changed = false;
   bool any_inlined = false;
+  int64_t next_channel_id = ComputeNextChannelId(*module);
   absl::flat_hash_map<const HloModule*,
                       absl::flat_hash_map<StackFrameId, StackFrameId>>
       per_submodule_frame_maps;
@@ -444,8 +509,8 @@ absl::StatusOr<bool> HloModuleStitcher::RunImpl(
           inst->get_frontend_attribute(kMultiModuleInlineAttr) == "true";
 
       if (should_inline) {
-        ABSL_RETURN_IF_ERROR(InlineStitchedSubmodule(module, comp, inst,
-                                                     sub_module, frame_id_map));
+        ABSL_RETURN_IF_ERROR(InlineStitchedSubmodule(
+            module, comp, inst, sub_module, frame_id_map, &next_channel_id));
         comp_inlined_any = true;
         any_inlined = true;
         changed = true;
@@ -457,6 +522,7 @@ absl::StatusOr<bool> HloModuleStitcher::RunImpl(
       if (cloned_sub_entry == nullptr) {
         cloned_sub_entry = module->DeepCloneComputation(sub_entry, &context);
       }
+      RemapClonedChannelIds(/*top_level=*/{}, context, &next_channel_id);
       // Intern the submodule's stack frames into the parent module and remap
       // cloned instructions' stack_frame_ids.
       InternClonedComputationsStackFrames(context, sub_module->stack_frames(),
