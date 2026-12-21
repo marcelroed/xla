@@ -693,15 +693,18 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
       target_config().device_description.gpu_compute_capability()
           .cuda_compute_capability();
   const bool is_hopper_plus = cuda_cc != nullptr && cuda_cc->IsAtLeastHopper();
-  size_t target_top = is_hopper_plus ? 4 : 2;
+  const bool is_ampere_datacenter =
+      cuda_cc != nullptr && cuda_cc->IsAmpere() && !cuda_cc->IsAda();
+  size_t target_top = is_hopper_plus ? 4 : (is_ampere_datacenter ? 3 : 2);
   if (cublas_competes && IsStandardGemmForTop1(dot)) {
-    target_top = is_hopper_plus ? 2 : 1;
+    target_top = is_hopper_plus ? 2 : (is_ampere_datacenter ? 2 : 1);
   } else if (IsNarrowingFloatConvertGemm(dot)) {
-    target_top = is_hopper_plus ? 4 : 2;
+    target_top = is_hopper_plus ? 4 : (is_ampere_datacenter ? 3 : 2);
   } else if (is_small_or_skinny) {
-    target_top = is_hopper_plus ? 5 : 3;
+    target_top = is_hopper_plus ? 5 : (is_ampere_datacenter ? 4 : 3);
   }
-  const char* max_same_mnk = is_hopper_plus ? "3" : "1";
+  const char* max_same_mnk =
+      is_hopper_plus ? "3" : (is_ampere_datacenter ? "2" : "1");
   if (configs.size() > target_top) {
     bool pruned_by_cost_model = false;
     absl::StatusOr<MlirContextPool::BorrowedObject> mlir_context =
