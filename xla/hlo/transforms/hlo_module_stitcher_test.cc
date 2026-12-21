@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/hlo/transforms/hlo_module_stitcher.h"
 
+#include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
@@ -24,7 +27,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -650,6 +655,104 @@ ENTRY sub_entry {
               ElementsAre(pred_op));
   EXPECT_THAT(succ_op->control_predecessors(),
               UnorderedElementsAre(stitched_same, stitched_relayout_copy));
+}
+
+TEST_F(HloModuleStitcherTest, ReassignsUniqueChannelIdsAcrossStitchedClones) {
+  constexpr absl::string_view kMainHlo = R"hlo(
+HloModule main_module
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f32[4,8]{1,0} parameter(0)
+  w0 = f32[4,8]{1,0} parameter(1)
+  w1 = f32[4,8]{1,0} parameter(2)
+  c0 = f32[4,8]{1,0} custom-call(p0, w0),
+      custom_call_target="_xla_multi_module_call",
+      custom_call_has_side_effect=true,
+      backend_config="sub_coll",
+      frontend_attributes={_xla_multi_module_inline="true"}
+  c1 = f32[4,8]{1,0} custom-call(c0, w1),
+      custom_call_target="_xla_multi_module_call",
+      custom_call_has_side_effect=true,
+      backend_config="sub_coll",
+      frontend_attributes={_xla_multi_module_inline="true"}
+  ROOT ar_main = f32[4,8]{1,0} all-reduce(c1), replica_groups={{0,1}},
+      channel_id=5, use_global_device_ids=true, to_apply=add_f32
+}
+)hlo";
+
+  constexpr absl::string_view kSubHlo = R"hlo(
+HloModule sub_coll
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+async_rs_comp {
+  p0 = f32[8,8]{1,0} parameter(0)
+  ROOT rs = f32[4,8]{1,0} reduce-scatter(p0), dimensions={0},
+      replica_groups={{0,1}}, channel_id=2, use_global_device_ids=true,
+      to_apply=add_f32
+}
+
+ENTRY sub_entry {
+  x = f32[4,8]{1,0} parameter(0)
+  w = f32[4,8]{1,0} parameter(1)
+  ag_start = (f32[4,8]{1,0}, f32[8,8]{1,0}) all-gather-start(w),
+      dimensions={0}, replica_groups={{0,1}}, channel_id=1,
+      use_global_device_ids=true
+  ag_done = f32[8,8]{1,0} all-gather-done(ag_start)
+  rs_start = ((f32[8,8]{1,0}), f32[4,8]{1,0}) async-start(ag_done),
+      calls=async_rs_comp
+  rs_done = f32[4,8]{1,0} async-done(rs_start)
+  ar_start = f32[4,8]{1,0} all-reduce-start(rs_done), replica_groups={{0,1}},
+      channel_id=3, use_global_device_ids=true, to_apply=add_f32
+  ar_done = f32[4,8]{1,0} all-reduce-done(ar_start)
+  ROOT out = f32[4,8]{1,0} add(x, ar_done)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> main_module,
+                       ParseAndReturnVerifiedModule(kMainHlo));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sub_module,
+                       ParseAndReturnVerifiedModule(kSubHlo));
+
+  absl::flat_hash_map<std::string, HloModule*> optimized_modules = {
+      {"sub_coll", sub_module.get()},
+  };
+  HloModuleStitcher stitcher(optimized_modules, /*inline_stitched_calls=*/true);
+  EXPECT_THAT(stitcher.Run(main_module.get()),
+              absl_testing::IsOkAndHolds(true));
+
+  // Every collective across main (1) + 2 inlined clones (2 * 3 = 6) must have
+  // a globally unique channel_id, with all stitched IDs > 5 (main's max).
+  std::set<int64_t> seen_channel_ids;
+  int collective_count = 0;
+  for (const HloComputation* comp : main_module->computations()) {
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (const auto* ch = DynCast<HloChannelInstruction>(inst);
+          ch != nullptr && ch->channel_id().has_value()) {
+        ++collective_count;
+        EXPECT_TRUE(seen_channel_ids.insert(*ch->channel_id()).second)
+            << "Duplicate channel_id " << *ch->channel_id() << " on "
+            << inst->ToString();
+      }
+    }
+  }
+  EXPECT_EQ(collective_count, 7);
+  EXPECT_EQ(seen_channel_ids.size(), 7);
+  EXPECT_EQ(seen_channel_ids.count(5), 1);
+
+  HloVerifier verifier(/*layout_sensitive=*/true,
+                       /*allow_mixed_precision=*/false);
+  EXPECT_TRUE(verifier.Run(main_module.get()).status().ok());
 }
 
 }  // namespace

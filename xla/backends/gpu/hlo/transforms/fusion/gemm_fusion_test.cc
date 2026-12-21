@@ -819,7 +819,7 @@ class GemmRoutingTest : public GemmFusionTest {
   }
 };
 
-TEST_F(GemmRoutingTest, SameBatchedDotOutsideLoopKeepsLibraryPreference) {
+TEST_F(GemmRoutingTest, SmallBatchedDotOutsideLoopIsFused) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
     ENTRY main {
       a = f32[4,4,16,16] parameter(0)
@@ -829,7 +829,36 @@ TEST_F(GemmRoutingTest, SameBatchedDotOutsideLoopKeepsLibraryPreference) {
       ROOT f = f32[4,4,16,128] convert(d)
     }
   )hlo"));
+  EXPECT_THAT(GemmFusion(device_info_).Run(module.get()), IsOkAndHolds(true));
+  ASSERT_OK(module->Verify());
+}
+
+TEST_F(GemmRoutingTest, LargeBatchedDotOutsideLoopKeepsLibraryPreference) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      a = bf16[4,4,256,256] parameter(0)
+      x = bf16[4,4,256,256] parameter(1)
+      ROOT d = bf16[4,4,256,256] dot(a, x), lhs_batch_dims={0,1}, rhs_batch_dims={0,1}, lhs_contracting_dims={3}, rhs_contracting_dims={2}
+    }
+  )hlo"));
   EXPECT_THAT(GemmFusion(device_info_).Run(module.get()),
+              IsOkAndHolds(!FastAutotuneEnabled()));
+  ASSERT_OK(module->Verify());
+}
+
+TEST_F(GemmRoutingTest, BlackwellStandardDotPrefersCublasLt) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p0 = bf16[1024,1024] parameter(0)
+      p1 = bf16[1024,1024] parameter(1)
+      ROOT d = bf16[1024,1024] dot(p0, p1),
+          lhs_contracting_dims={1}, rhs_contracting_dims={0}
+    }
+  )hlo"));
+  se::DeviceDescription blackwell_info = device_info_;
+  blackwell_info.set_gpu_compute_capability(
+      se::CudaComputeCapability::Blackwell());
+  EXPECT_THAT(GemmFusion(blackwell_info).Run(module.get()),
               IsOkAndHolds(!FastAutotuneEnabled()));
   ASSERT_OK(module->Verify());
 }

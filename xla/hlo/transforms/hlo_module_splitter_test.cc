@@ -427,5 +427,96 @@ ENTRY entry {
   EXPECT_EQ(frame.line, 20);
 }
 
+TEST_F(HloModuleSplitterTest, SplitsPostSpmdCollectivesWhenAllowed) {
+  const char* hlo_string = R"(
+HloModule module
+
+add_f32 {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+layer {
+  x = f32[4,8] parameter(0)
+  w = f32[4,8] parameter(1)
+  w_ag = f32[8,8] all-gather(w), dimensions={0}, replica_groups={{0,1}},
+    channel_id=1, use_global_device_ids=true
+  d = f32[4,8] dot(x, w_ag), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT ar = f32[4,8] all-reduce(d), replica_groups={{0,1}}, channel_id=2,
+    use_global_device_ids=true, to_apply=add_f32
+}
+
+ENTRY entry {
+  x = f32[4,8] parameter(0)
+  w0 = f32[4,8] parameter(1)
+  w1 = f32[4,8] parameter(2)
+  c0 = f32[4,8] call(x, w0), to_apply=layer,
+    frontend_attributes={compilation_unit="true"}
+  ROOT c1 = f32[4,8] call(c0, w1), to_apply=layer,
+    frontend_attributes={compilation_unit="true"}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto mod_skip, ParseAndReturnVerifiedModule(hlo_string));
+  HloModuleSplitter splitter_skip(/*min_call_count=*/2,
+                                  /*min_instruction_count=*/0,
+                                  /*skip_collectives=*/true,
+                                  /*constrain_layouts=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed_skip, splitter_skip.Run(mod_skip.get()));
+  EXPECT_FALSE(changed_skip);
+  EXPECT_TRUE(splitter_skip.submodules().empty());
+
+  ASSERT_OK_AND_ASSIGN(auto mod_allow,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  HloModuleSplitter splitter_allow(/*min_call_count=*/2,
+                                   /*min_instruction_count=*/0,
+                                   /*skip_collectives=*/false,
+                                   /*constrain_layouts=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed_allow, splitter_allow.Run(mod_allow.get()));
+  EXPECT_TRUE(changed_allow);
+  ASSERT_EQ(splitter_allow.submodules().size(), 1);
+  // Every _xla_multi_module_call wrapping collectives must carry
+  // custom_call_has_side_effect=true so main's CSE/DCE never merges or drops it.
+  int mm_calls = 0;
+  for (const HloInstruction* inst :
+       mod_allow->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCustomCall &&
+        inst->custom_call_target() == "_xla_multi_module_call") {
+      ++mm_calls;
+      EXPECT_TRUE(inst->HasSideEffect());
+    }
+  }
+  EXPECT_EQ(mm_calls, 2);
+}
+
+TEST_F(HloModuleSplitterTest, AlwaysSkipsShardingCustomCallsEvenWhenCollectivesAllowed) {
+  const char* hlo_string = R"(
+HloModule module
+
+layer {
+  x = f32[4,8] parameter(0)
+  ROOT s = f32[4,8] custom-call(x), custom_call_target="Sharding"
+}
+
+ENTRY entry {
+  x = f32[4,8] parameter(0)
+  c0 = f32[4,8] call(x), to_apply=layer,
+    frontend_attributes={compilation_unit="true"}
+  ROOT c1 = f32[4,8] call(c0), to_apply=layer,
+    frontend_attributes={compilation_unit="true"}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(auto mod, ParseAndReturnVerifiedModule(hlo_string));
+  HloModuleSplitter splitter(/*min_call_count=*/2,
+                             /*min_instruction_count=*/0,
+                             /*skip_collectives=*/false,
+                             /*constrain_layouts=*/true);
+  ASSERT_OK_AND_ASSIGN(bool changed, splitter.Run(mod.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_TRUE(splitter.submodules().empty());
+}
+
 }  // namespace
 }  // namespace xla

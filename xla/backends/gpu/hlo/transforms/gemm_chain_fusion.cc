@@ -520,10 +520,19 @@ bool IsProfitable(const Chain& chain, const se::DeviceDescription& device_info,
   }
   const auto* cuda_cc =
       device_info.gpu_compute_capability().cuda_compute_capability();
-  const double flops_per_core =
-      (cuda_cc != nullptr && cuda_cc->IsAtLeastHopper())
-          ? 7.5e12
-          : kDotFlopsPerCorePerSecond;
+  double flops_per_core = kDotFlopsPerCorePerSecond;
+  if (cuda_cc != nullptr) {
+    if (cuda_cc->HasTcgen05()) {
+      // Blackwell datacenter (B200/GB200: ~2250 TFLOP/s BF16 / 148 SMs).
+      flops_per_core = 15.0e12;
+    } else if (cuda_cc->IsAtLeastHopper()) {
+      // Hopper (H100/H200: ~989 TFLOP/s BF16 / 132 SMs).
+      flops_per_core = 7.5e12;
+    } else if (cuda_cc->IsAmpere() && !cuda_cc->IsAda()) {
+      // Ampere datacenter (A100: ~312 TFLOP/s BF16 / 108 SMs).
+      flops_per_core = 2.9e12;
+    }
+  }
   const double flops_per_second = flops_per_core * device_info.core_count();
   const double unfused_seconds =
       library_flops / (kLibrarySpeedup * flops_per_second) +

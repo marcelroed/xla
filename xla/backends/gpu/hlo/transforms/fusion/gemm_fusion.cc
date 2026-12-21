@@ -275,8 +275,41 @@ bool IsSmallLoopGemmWithConvert(const HloInstruction& dot) {
                         });
 }
 
-// Route standard Ampere through Hopper dots to precompiled cuBLASLt
-// kernels. Leave quantized inputs available for Triton dequantization.
+// Small/skinny batched GEMMs (e.g. intra-chunk recurrence/attention state dots
+// with min(M, N, K) <= 128 and batch > 1) frequently carry fusible convert,
+// slice, or elementwise prologues/epilogues where Triton GEMM fusion beats
+// standalone cuBLASLt on both Ampere and Blackwell while adding very few unique
+// shapes to autotuning.
+bool IsSmallBatchedDot(const HloDotInstruction& dot) {
+  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
+  if (dnums.lhs_batch_dimensions_size() == 0) {
+    return false;
+  }
+  const Shape& lhs_shape = dot.operand(0)->shape();
+  const Shape& rhs_shape = dot.operand(1)->shape();
+  int64_t batch = 1;
+  for (int64_t dim : dnums.lhs_batch_dimensions()) {
+    batch *= lhs_shape.dimensions(dim);
+  }
+  if (batch <= 1) {
+    return false;
+  }
+  int64_t k = 1;
+  for (int64_t dim : dnums.lhs_contracting_dimensions()) {
+    k *= lhs_shape.dimensions(dim);
+  }
+  if (k <= 0) {
+    return false;
+  }
+  const int64_t denom = batch * k;
+  const int64_t m = ShapeUtil::ElementsIn(lhs_shape) / denom;
+  const int64_t n = ShapeUtil::ElementsIn(rhs_shape) / denom;
+  return m <= 128 || n <= 128 || k <= 128;
+}
+
+// Route standard Ampere+ (including Hopper and Blackwell) dots to precompiled
+// cuBLASLt kernels. Leave quantized inputs, widening/narrowing float converts,
+// and small/skinny batched GEMMs available for Triton fusion.
 bool ShouldPreferCublasLtForDot(
     const HloInstruction& instr,
     const se::DeviceDescription& device_description) {
@@ -287,8 +320,7 @@ bool ShouldPreferCublasLtForDot(
   }
   const auto* cuda_cc =
       device_description.gpu_compute_capability().cuda_compute_capability();
-  if (cuda_cc == nullptr || !cuda_cc->IsAtLeastAmpere() ||
-      cuda_cc->IsAtLeastBlackwell()) {
+  if (cuda_cc == nullptr || !cuda_cc->IsAtLeastAmpere()) {
     return false;
   }
   const HloModule* module = instr.GetModule();
@@ -324,7 +356,8 @@ bool ShouldPreferCublasLtForDot(
   if (!IsStandardCublasLtAlgorithm(dot->precision_config().algorithm())) {
     return false;
   }
-  return !IsSmallLoopGemmWithConvert(*dot) &&
+  return !IsSmallBatchedDot(*dot) &&
+         !IsSmallLoopGemmWithConvert(*dot) &&
          !HasQuantizedDequantProducer(dot->operand(0)) &&
          !HasQuantizedDequantProducer(dot->operand(1)) &&
          !HasLargeWideningFloatConvertProducer(dot->operand(0)) &&

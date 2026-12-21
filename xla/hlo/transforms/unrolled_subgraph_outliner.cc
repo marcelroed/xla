@@ -76,6 +76,21 @@ bool IsHeavyComputeOpcode(HloOpcode op) {
          op == HloOpcode::kReduce;
 }
 
+bool IsOutlineableCollective(const HloInstruction* inst) {
+  switch (inst->opcode()) {
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kAllToAll:
+    case HloOpcode::kRaggedAllToAll:
+    case HloOpcode::kCollectiveBroadcast:
+    case HloOpcode::kCollectivePermute:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Returns true for cheap elementwise, cast, view, broadcast, and iota ops that
 // PriorityFusion can freely fuse or rematerialize without pinning extra HBM
 // across a compilation_unit call boundary.
@@ -257,6 +272,49 @@ uint64_t InstructionOpSignature(const HloInstruction* inst) {
     case HloOpcode::kGetTupleElement:
       h = StableHash(h, static_cast<uint64_t>(inst->tuple_index()));
       break;
+    case HloOpcode::kAllReduce:
+    case HloOpcode::kAllGather:
+    case HloOpcode::kReduceScatter:
+    case HloOpcode::kAllToAll:
+    case HloOpcode::kRaggedAllToAll:
+    case HloOpcode::kCollectiveBroadcast: {
+      const auto* coll = Cast<HloCollectiveInstruction>(inst);
+      h = StableHash(h, static_cast<uint64_t>(coll->constrain_layout()));
+      h = StableHash(h, static_cast<uint64_t>(coll->channel_id().has_value()));
+      for (const ReplicaGroup& rg : coll->replica_groups()) {
+        h = StableHash(h, static_cast<uint64_t>(rg.replica_ids_size()));
+        h = StableHash(h, rg.replica_ids());
+      }
+      if (const auto* ag = DynCast<HloAllGatherInstruction>(inst)) {
+        h = StableHash(h, static_cast<uint64_t>(ag->all_gather_dimension()));
+        h = StableHash(h, static_cast<uint64_t>(ag->use_global_device_ids()));
+      } else if (const auto* rs = DynCast<HloReduceScatterInstruction>(inst)) {
+        h = StableHash(h, static_cast<uint64_t>(rs->scatter_dimension()));
+        h = StableHash(h, static_cast<uint64_t>(rs->use_global_device_ids()));
+      } else if (const auto* ar = DynCast<HloAllReduceInstruction>(inst)) {
+        h = StableHash(h, static_cast<uint64_t>(ar->use_global_device_ids()));
+      } else if (const auto* a2a = DynCast<HloAllToAllInstruction>(inst)) {
+        h = StableHash(h, static_cast<uint64_t>(
+                              a2a->split_dimension().value_or(-1)));
+      }
+      if ((inst->opcode() == HloOpcode::kAllReduce ||
+           inst->opcode() == HloOpcode::kReduceScatter) &&
+          inst->to_apply() != nullptr &&
+          inst->to_apply()->root_instruction() != nullptr) {
+        h = StableHash(h, static_cast<uint64_t>(
+                              inst->to_apply()->root_instruction()->opcode()));
+      }
+      break;
+    }
+    case HloOpcode::kCollectivePermute: {
+      const auto* cp = Cast<HloCollectivePermuteInstruction>(inst);
+      h = StableHash(h, static_cast<uint64_t>(cp->channel_id().has_value()));
+      for (const auto& [src, dst] : cp->source_target_pairs()) {
+        h = StableHash(h, static_cast<uint64_t>(src));
+        h = StableHash(h, static_cast<uint64_t>(dst));
+      }
+      break;
+    }
     default:
       break;
   }
@@ -264,7 +322,8 @@ uint64_t InstructionOpSignature(const HloInstruction* inst) {
 }
 
 bool InstructionsStructurallyCompatible(const HloInstruction* a,
-                                        const HloInstruction* b) {
+                                        const HloInstruction* b,
+                                        bool outline_collectives) {
   if (a->opcode() != b->opcode()) {
     return false;
   }
@@ -274,7 +333,12 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
   if (a->operand_count() != b->operand_count()) {
     return false;
   }
-  if (a->HasSideEffect() || b->HasSideEffect()) {
+  const bool is_outlineable_collective = IsOutlineableCollective(a);
+  if (is_outlineable_collective) {
+    if (!outline_collectives) {
+      return false;
+    }
+  } else if (a->HasSideEffect() || b->HasSideEffect()) {
     return false;
   }
   if (a->HasControlDependencies() || b->HasControlDependencies()) {
@@ -303,6 +367,13 @@ bool InstructionsStructurallyCompatible(const HloInstruction* a,
         return false;
       }
     }
+  }
+  if (is_outlineable_collective) {
+    return Cast<HloChannelInstruction>(a)
+        ->IdenticalSlowPathIgnoringChannelIdValues(
+            *b, [](const HloComputation* ca, const HloComputation* cb) {
+              return ca->Equal(*cb, /*is_layout_sensitive=*/false);
+            });
   }
   switch (a->opcode()) {
     case HloOpcode::kParameter:
@@ -675,7 +746,8 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
   absl::flat_hash_set<const HloInstruction*> global_claimed;
 
   for (size_t k = 0; k < k_count; ++k) {
-    if ((k > 0 && !InstructionsStructurallyCompatible(seeds[0], seeds[k])) ||
+    if ((k > 0 && !InstructionsStructurallyCompatible(
+                      seeds[0], seeds[k], config.outline_collectives)) ||
         !global_claimed.insert(seeds[k]).second) {
       return std::nullopt;
     }
@@ -696,7 +768,8 @@ std::optional<CandidateBlock> EvaluateSeedBucket(
       if (global_claimed.contains(u) || !local_seen.insert(u).second) {
         return false;
       }
-      if (k > 0 && !InstructionsStructurallyCompatible(cand[0], u)) {
+      if (k > 0 && !InstructionsStructurallyCompatible(
+                       cand[0], u, config.outline_collectives)) {
         return false;
       }
     }

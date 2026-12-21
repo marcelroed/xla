@@ -2172,6 +2172,50 @@ absl::Status GpuCompiler::RunCollectiveScheduleLinearizerPasses(
       .status();
 }
 
+namespace {
+
+constexpr absl::string_view kGpuSkipSpmdStageAttr = "_xla_gpu_skip_spmd_stage";
+constexpr absl::string_view kGpuHadSplittableLateCallAttr =
+    "_xla_gpu_had_splittable_late_call";
+constexpr int kGpuMultiModuleMinInstructionCount = 24;
+
+bool GpuMultiModuleEnabled();
+bool HasSplittableLateCall(const HloModule& module);
+absl::Status CanonicalizeForGpuModuleSplitting(HloModule* module);
+bool HasLayoutChangingCopy(const HloModule& module);
+
+bool ConsumeModuleFrontendAttr(HloModule* module, absl::string_view key) {
+  if (!module->frontend_attributes().map().contains(key)) {
+    return false;
+  }
+  FrontendAttributes attrs = module->frontend_attributes();
+  attrs.mutable_map()->erase(std::string(key));
+  module->set_frontend_attributes(std::move(attrs));
+  return true;
+}
+
+void SetModuleFrontendAttr(HloModule* module, absl::string_view key,
+                           absl::string_view value) {
+  FrontendAttributes attrs = module->frontend_attributes();
+  (*attrs.mutable_map())[std::string(key)] = std::string(value);
+  module->set_frontend_attributes(std::move(attrs));
+}
+
+bool IsCollectiveOrAsyncOpForPostStitchCse(const HloInstruction* instruction) {
+  return instruction->IsAsynchronous() ||
+         instruction->opcode() == HloOpcode::kCopyStart ||
+         instruction->opcode() == HloOpcode::kCopyDone ||
+         instruction->opcode() == HloOpcode::kAllReduceStart ||
+         instruction->opcode() == HloOpcode::kAllReduceDone ||
+         instruction->opcode() == HloOpcode::kAllGatherStart ||
+         instruction->opcode() == HloOpcode::kAllGatherDone ||
+         instruction->opcode() == HloOpcode::kCollectivePermuteStart ||
+         instruction->opcode() == HloOpcode::kCollectivePermuteDone ||
+         DynCast<HloChannelInstruction>(instruction) != nullptr;
+}
+
+}  // namespace
+
 // Runs optimization passes on the given HLO module.
 absl::Status GpuCompiler::OptimizeHloModule(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
@@ -2182,19 +2226,8 @@ absl::Status GpuCompiler::OptimizeHloModule(
   const se::DeviceDescription& device_description =
       gpu_topology.gpu_target_config().device_description;
 
-  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
-                        mlir_context_pool_.GetOrCreate());
-  mlir::MLIRContext* mlir_context = borrowed_context->get();
-
   CheckNotScheduled(hlo_module);
   LogDebugOptions(hlo_module);
-
-  MaybeOwningThreadPool thread_pool = CreateMaybeOwningThreadPool(
-      /*parallelism=*/hlo_module->config()
-          .debug_options()
-          .xla_gpu_force_compilation_parallelism(),
-      /*default_thread_pool=*/options.thread_pool,
-      /*default_parallelism=*/tsl::port::MaxParallelism());
 
   const se::GpuComputeCapability gpu_version =
       device_description.gpu_compute_capability();
@@ -2203,31 +2236,283 @@ absl::Status GpuCompiler::OptimizeHloModule(
                                     hlo_module->config().debug_options(),
                                     gpu_version.IsCuda());
 
-  const HloHostDeviceTypeCallWrapper::Options host_device_type_options{
-      /*set_backend_config_fn=*/SetHostDeviceType,
-      /*clear_backend_config_device_type=*/ClearBackendConfigDeviceType,
-  };
-  HloPassContext pass_context;
-  ABSL_RETURN_IF_ERROR(pass_context.Set(device_description));
-  ABSL_RETURN_IF_ERROR(pass_context.Set(gpu_topology));
-  ABSL_RETURN_IF_ERROR(pass_context.Set(host_device_type_options));
-  ABSL_ASSIGN_OR_RETURN(
-      HloPipelineProto pipeline_proto,
-      GetDefaultCompilationPipeline(hlo_module->config(), pass_context));
-  ABSL_RETURN_IF_ERROR(RunHloPassPipeline(hlo_module, pipeline_proto,
-                                          pass_context, compilation_stats));
+  const bool skip_spmd_stage =
+      ConsumeModuleFrontendAttr(hlo_module, kGpuSkipSpmdStageAttr);
 
-  {
-    HloPassPipeline pipeline("host-compute", compilation_stats);
-    pipeline.AddPass<HostComputeAsyncifier>(BackendConfigDeviceTypeIsHost);
-    pipeline.AddPass<HostOffloadingPrepare>(
-        HostOffloadingPrepare::Rewrite::kConvertToCustomCall);
-    ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+  if (!skip_spmd_stage) {
+    const HloHostDeviceTypeCallWrapper::Options host_device_type_options{
+        /*set_backend_config_fn=*/SetHostDeviceType,
+        /*clear_backend_config_device_type=*/ClearBackendConfigDeviceType,
+    };
+    HloPassContext pass_context;
+    ABSL_RETURN_IF_ERROR(pass_context.Set(device_description));
+    ABSL_RETURN_IF_ERROR(pass_context.Set(gpu_topology));
+    ABSL_RETURN_IF_ERROR(pass_context.Set(host_device_type_options));
+    ABSL_ASSIGN_OR_RETURN(
+        HloPipelineProto pipeline_proto,
+        GetDefaultCompilationPipeline(hlo_module->config(), pass_context));
+    ABSL_RETURN_IF_ERROR(RunHloPassPipeline(hlo_module, pipeline_proto,
+                                            pass_context, compilation_stats));
+
+    {
+      HloPassPipeline pipeline("host-compute", compilation_stats);
+      pipeline.AddPass<HostComputeAsyncifier>(BackendConfigDeviceTypeIsHost);
+      pipeline.AddPass<HostOffloadingPrepare>(
+          HostOffloadingPrepare::Rewrite::kConvertToCustomCall);
+      ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
+    }
+
+    // Dump the HLO module after SPMD partitioning. There should be no more
+    // Python callbacks at this point.
+    DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
+
+    const bool had_splittable_late_call =
+        ConsumeModuleFrontendAttr(hlo_module, kGpuHadSplittableLateCallAttr);
+    const DebugOptions& debug_opts = hlo_module->config().debug_options();
+    const bool is_spmd_multi_partition =
+        hlo_module->config().num_partitions() > 1 &&
+        hlo_module->config().use_spmd_partitioning();
+
+    // Post-SPMD preprocessing, outlining, and MultiModule splitting for
+    // multi-GPU SPMD compilations. At this point all sdy.* / Sharding custom
+    // calls have been partitioned away and all shapes are concrete per-rank
+    // local shapes, before layout assignment / fusion / autotuning.
+    if (is_spmd_multi_partition && !options.early_exit_with_layouts &&
+        !debug_opts.xla_disable_all_hlo_passes()) {
+      if (!EnvVarIsOne("XLA_DISABLE_PREPROCESS") && ReadFastAutotuneEnabled()) {
+        if (!EnvVarIsOne("XLA_DISABLE_PREOPT_CLEANUP")) {
+          PreoptHloCleanupPass preopt_cleanup;
+          ABSL_RETURN_IF_ERROR(preopt_cleanup.Run(hlo_module).status());
+        }
+        if (!EnvVarIsOne("XLA_DISABLE_SCAN_TAPE_REMAT")) {
+          ScanTapeRematPass scan_tape_remat;
+          ABSL_RETURN_IF_ERROR(scan_tape_remat.Run(hlo_module).status());
+        }
+        if (hlo_module->computation_count() > 2 &&
+            HasSameSizeNonFusionComputations(*hlo_module)) {
+          HloPassPipeline dedup_pipeline("post-spmd-pre-outline-dedup",
+                                         compilation_stats);
+          dedup_pipeline.AddPass<HloComputationDeduplicator>(
+              /*mark_fusion_duplications=*/false,
+              /*deduplicate_large_computations=*/true);
+          dedup_pipeline.AddPass<HloDCE>();
+          ABSL_RETURN_IF_ERROR(
+              dedup_pipeline
+                  .Run(hlo_module, {HloInstruction::kMainExecutionThread})
+                  .status());
+        }
+        if (GpuMultiModuleEnabled() &&
+            (EnvVarIsOne("XLA_ENABLE_OUTLINE_UNROLLED") ||
+             had_splittable_late_call)) {
+          UnrolledSubgraphOutlinerConfig outliner_config;
+          outliner_config.min_occurrences = 2;
+          outliner_config.outline_collectives =
+              !EnvVarIsOne("XLA_DISABLE_SPLIT_COLLECTIVES");
+          UnrolledSubgraphOutliner outliner(outliner_config);
+          ABSL_RETURN_IF_ERROR(outliner.Run(hlo_module).status());
+        }
+      }
+
+      if (GpuMultiModuleEnabled() && HasSplittableLateCall(*hlo_module)) {
+        constexpr int kGpuMultiModuleMinCallCount = 2;
+        ABSL_RETURN_IF_ERROR(CanonicalizeForGpuModuleSplitting(hlo_module));
+
+        const bool skip_collectives =
+            EnvVarIsOne("XLA_DISABLE_SPLIT_COLLECTIVES");
+        HloModuleSplitter splitter(kGpuMultiModuleMinCallCount,
+                                   kGpuMultiModuleMinInstructionCount,
+                                   skip_collectives,
+                                   /*constrain_layouts=*/true);
+        ABSL_ASSIGN_OR_RETURN(bool split, splitter.Run(hlo_module));
+        if (split) {
+          std::vector<std::unique_ptr<HloModule>> submodules =
+              std::move(splitter.submodules());
+          VLOG(1) << "GPU MultiModule (post-SPMD): split "
+                  << hlo_module->name() << " into main + " << submodules.size()
+                  << " submodule(s)";
+
+          const size_t num_submodules = submodules.size();
+          if (num_submodules > 0) {
+            const int configured_parallelism =
+                debug_opts.xla_gpu_force_compilation_parallelism();
+            const int max_total_threads =
+                configured_parallelism > 0 ? configured_parallelism
+                                           : tsl::port::MaxParallelism();
+            const int num_outer_threads =
+                configured_parallelism == 1
+                    ? 1
+                    : std::min<int>(
+                          static_cast<int>(num_submodules),
+                          std::min<int>(8, std::max<int>(1,
+                                                         max_total_threads)));
+            const int inner_parallelism =
+                std::max<int>(1, max_total_threads / num_outer_threads);
+
+            CompileOptions sub_options = options;
+            sub_options.thread_pool = nullptr;
+
+            std::vector<absl::Status> sub_statuses(num_submodules);
+            auto optimize_sub = [&](size_t idx) {
+              HloModule* target = submodules[idx].get();
+              SetModuleFrontendAttr(target, kGpuSkipSpmdStageAttr, "true");
+              if (num_outer_threads > 1) {
+                target->mutable_config()
+                    .mutable_debug_options()
+                    .set_xla_gpu_force_compilation_parallelism(
+                        inner_parallelism);
+              }
+              std::unique_ptr<CompilationStats> sub_stats =
+                  CompilationStats::MakeNoopStats();
+              const CompileOptions& opts_for_sub =
+                  (num_outer_threads <= 1) ? options : sub_options;
+              sub_statuses[idx] = OptimizeHloModule(
+                  target, stream_exec, opts_for_sub, gpu_topology, alias_info,
+                  sub_stats.get());
+            };
+
+            if (num_outer_threads <= 1) {
+              for (size_t i = 0; i < num_submodules; ++i) {
+                optimize_sub(i);
+              }
+            } else {
+              tsl::thread::ThreadPool outer_pool(
+                  tsl::Env::Default(), "gpu_multi_module", num_outer_threads);
+              tsl::BlockingCounter counter(static_cast<int>(num_submodules));
+              for (size_t i = 0; i < num_submodules; ++i) {
+                outer_pool.Schedule([&, i]() {
+                  optimize_sub(i);
+                  counter.DecrementCount();
+                });
+              }
+              counter.Wait();
+            }
+
+            for (const absl::Status& status : sub_statuses) {
+              ABSL_RETURN_IF_ERROR(status);
+            }
+          }
+
+          // Optimize `main` post-SPMD on the main thread after submodules have
+          // warmed the autotune and kernel caches.
+          SetModuleFrontendAttr(hlo_module, kGpuSkipSpmdStageAttr, "true");
+          ABSL_RETURN_IF_ERROR(OptimizeHloModule(hlo_module, stream_exec,
+                                                 options, gpu_topology,
+                                                 alias_info,
+                                                 compilation_stats));
+
+          absl::flat_hash_map<std::string, HloModule*> optimized_modules_map;
+          optimized_modules_map.reserve(submodules.size());
+          for (const auto& sub : submodules) {
+            optimized_modules_map[sub->name()] = sub.get();
+          }
+          HloModuleStitcher stitcher(optimized_modules_map,
+                                     /*inline_stitched_calls=*/true);
+          ABSL_RETURN_IF_ERROR(stitcher.Run(hlo_module).status());
+
+          bool has_inlineable_non_fusion_call = false;
+          for (const HloComputation* comp :
+               hlo_module->MakeNonfusionComputations()) {
+            for (const HloInstruction* inst : comp->instructions()) {
+              if (inst->opcode() == HloOpcode::kCall &&
+                  !inst->has_frontend_attribute("_xla_stream_annotation")) {
+                has_inlineable_non_fusion_call = true;
+                break;
+              }
+            }
+            if (has_inlineable_non_fusion_call) {
+              break;
+            }
+          }
+          if (has_inlineable_non_fusion_call) {
+            CallInliner post_stitch_inliner(
+                /*single_call_site=*/false,
+                /*composites_to_preserve=*/{},
+                /*override_policy=*/
+                [](const CallGraph&, const HloInstruction* call) {
+                  if (call->has_frontend_attribute("_xla_stream_annotation")) {
+                    return CallInliner::InlineOverridePolicy::kProhibitInline;
+                  }
+                  return CallInliner::InlineOverridePolicy::
+                      kAllowIgnoreFrontendAttributes;
+                });
+            ABSL_RETURN_IF_ERROR(
+                post_stitch_inliner
+                    .Run(hlo_module, {HloInstruction::kMainExecutionThread})
+                    .status());
+          }
+          TupleSimplifier post_stitch_tuple_simplifier;
+          ABSL_RETURN_IF_ERROR(
+              post_stitch_tuple_simplifier
+                  .Run(hlo_module, {HloInstruction::kMainExecutionThread})
+                  .status());
+          HloDCE post_stitch_dce;
+          ABSL_RETURN_IF_ERROR(post_stitch_dce.Run(hlo_module).status());
+
+          if (HasLayoutChangingCopy(*hlo_module)) {
+            HloPassPipeline fixup("post-stitch-layout-copy-fixup",
+                                  compilation_stats);
+            fixup.AddPass<CopyToTransposeRewriter>();
+            fixup.AddPass<FusionWrapper>(device_description);
+            fixup.AddPass<HloDCE>();
+            ABSL_RETURN_IF_ERROR(
+                fixup.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+                    .status());
+          }
+
+          HloCSE post_stitch_cse(
+              /*is_layout_sensitive=*/true,
+              /*ignore_control_dependencies=*/false,
+              /*should_eliminate_computation=*/
+              [](const HloComputation* computation) {
+                return !computation->IsFusionComputation();
+              },
+              /*should_eliminate_instruction=*/
+              [](const HloInstruction* instruction) {
+                if (IsCollectiveOrAsyncOpForPostStitchCse(instruction) ||
+                    instruction->has_frontend_attribute(
+                        "_xla_stream_annotation") ||
+                    instruction->has_frontend_attribute(
+                        "_scheduling_group_id")) {
+                  return false;
+                }
+                return HloCSE::ShouldEliminateInstruction(instruction);
+              });
+          ABSL_ASSIGN_OR_RETURN(
+              bool post_stitch_cse_changed,
+              post_stitch_cse.Run(hlo_module,
+                                  {HloInstruction::kMainExecutionThread}));
+          if (post_stitch_cse_changed) {
+            TupleSimplifier post_cse_tuple_simplifier;
+            ABSL_RETURN_IF_ERROR(
+                post_cse_tuple_simplifier
+                    .Run(hlo_module, {HloInstruction::kMainExecutionThread})
+                    .status());
+            HloDCE post_cse_dce;
+            ABSL_RETURN_IF_ERROR(post_cse_dce.Run(hlo_module).status());
+          }
+
+          // Re-run collective schedule linearizer across the unified stitched
+          // module if online convolution autotuning is active.
+          if (RequiresCollectiveScheduleLinearizer(hlo_module, stream_exec)) {
+            ABSL_RETURN_IF_ERROR(RunCollectiveScheduleLinearizerPasses(
+                hlo_module, stream_exec, compilation_stats));
+          }
+          return absl::OkStatus();
+        }
+      }
+    }
   }
 
-  // Dump the HLO module after SPMD partitioning. There should be no more Python
-  // callbacks at this point.
-  DumpHloModuleIfEnabled(*hlo_module, "after_spmd_partitioner");
+  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
+                        mlir_context_pool_.GetOrCreate());
+  mlir::MLIRContext* mlir_context = borrowed_context->get();
+
+  MaybeOwningThreadPool thread_pool = CreateMaybeOwningThreadPool(
+      /*parallelism=*/hlo_module->config()
+          .debug_options()
+          .xla_gpu_force_compilation_parallelism(),
+      /*default_thread_pool=*/options.thread_pool,
+      /*default_parallelism=*/tsl::port::MaxParallelism());
 
   if (ReadFastAutotuneEnabled() && hlo_module->computation_count() > 2 &&
       HasSameSizeNonFusionComputations(*hlo_module)) {
@@ -3032,8 +3317,6 @@ bool HasSplittableLateCall(const HloModule& module) {
   return false;
 }
 
-constexpr int kGpuMultiModuleMinInstructionCount = 24;
-
 bool IsProtectedWrapperCall(const HloInstruction* call) {
   return call->is_composite() || call->has_backend_config() ||
          call->get_frontend_attribute("inlineable") == "false" ||
@@ -3240,6 +3523,10 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
       gpu_topology.gpu_target_config().device_description;
   std::unique_ptr<GpuAliasInfo> alias_info = GetAliasInfo(device_description);
 
+  const bool is_spmd_multi_partition =
+      module->config().num_partitions() > 1 &&
+      module->config().use_spmd_partitioning();
+
   // On single-partition compiles (e.g. 1x H200 with an explicit 1-device mesh),
   // JAX/Shardy still attaches Sharding / xla.sdy.FuncResultSharding custom
   // calls and trivial HloSharding annotations. Strip them before pre-opt
@@ -3247,9 +3534,7 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
   // XLA_LATE blocks split cleanly and while-tuple rebuilds never see stale
   // sharding annotations.
   if (!options.early_exit_with_layouts &&
-      !debug_opts.xla_disable_all_hlo_passes() &&
-      !(module->config().num_partitions() > 1 &&
-        module->config().use_spmd_partitioning())) {
+      !debug_opts.xla_disable_all_hlo_passes() && !is_spmd_multi_partition) {
     ShardingRemover sharding_remover;
     ABSL_ASSIGN_OR_RETURN(bool removed_sharding,
                           sharding_remover.Run(module.get()));
@@ -3277,10 +3562,11 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
   }
 
   // Automatic HLO pre-processing passes (scan redundant tape elimination +
-  // repeated unrolled block outlining) before MultiModule splitting and the
-  // main GPU optimization pipeline.
+  // repeated unrolled block outlining) before MultiModule splitting on
+  // single-partition compiles. Multi-partition SPMD modules run these passes
+  // post-SPMD inside OptimizeHloModule (after Shardy/GSPMD partitioning).
   if (!options.early_exit_with_layouts &&
-      !debug_opts.xla_disable_all_hlo_passes() &&
+      !debug_opts.xla_disable_all_hlo_passes() && !is_spmd_multi_partition &&
       !EnvVarIsOne("XLA_DISABLE_PREPROCESS") && ReadFastAutotuneEnabled()) {
     if (!EnvVarIsOne("XLA_DISABLE_PREOPT_CLEANUP")) {
       PreoptHloCleanupPass preopt_cleanup;
@@ -3296,14 +3582,19 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
       UnrolledSubgraphOutliner outliner;
       ABSL_RETURN_IF_ERROR(outliner.Run(module.get()).status());
     }
+  } else if (is_spmd_multi_partition && !options.early_exit_with_layouts &&
+             !debug_opts.xla_disable_all_hlo_passes() &&
+             HasSplittableLateCall(*module)) {
+    // Remember that the pre-SPMD module carried xla_late / compilation_unit
+    // calls (which pre-spmd-partitioner inlines for Shardy/GSPMD) so the
+    // post-SPMD stage can automatically re-outline repeated layer blocks.
+    SetModuleFrontendAttr(module.get(), kGpuHadSplittableLateCallAttr, "true");
   }
 
   bool did_multi_module = false;
   if (!options.early_exit_with_layouts &&
       !debug_opts.xla_disable_all_hlo_passes() && GpuMultiModuleEnabled() &&
-      !(module->config().num_partitions() > 1 &&
-        module->config().use_spmd_partitioning()) &&
-      HasSplittableLateCall(*module)) {
+      !is_spmd_multi_partition && HasSplittableLateCall(*module)) {
     constexpr int kGpuMultiModuleMinCallCount = 2;
     ABSL_RETURN_IF_ERROR(CanonicalizeForGpuModuleSplitting(module.get()));
 
@@ -3467,9 +3758,7 @@ absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
           },
           /*should_eliminate_instruction=*/
           [](const HloInstruction* instruction) {
-            if (instruction->IsAsynchronous() ||
-                instruction->opcode() == HloOpcode::kCopyStart ||
-                instruction->opcode() == HloOpcode::kCopyDone ||
+            if (IsCollectiveOrAsyncOpForPostStitchCse(instruction) ||
                 instruction->has_frontend_attribute(
                     "_xla_stream_annotation") ||
                 instruction->has_frontend_attribute("_scheduling_group_id")) {
